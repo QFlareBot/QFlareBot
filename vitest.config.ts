@@ -18,6 +18,7 @@ export default defineConfig({
       'packages/*/src/**/*.test.ts',
       'plugins/*/src/**/*.test.ts',
       'apps/*/scripts/**/*.test.mjs',
+      'docs/scripts/**/*.test.mjs',
       'scripts/**/*.test.mjs',
       'scripts/bootstrap/ui/src/**/*.test.ts',
     ],

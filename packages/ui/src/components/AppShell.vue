@@ -3,25 +3,46 @@
  * 布局：桌面左侧是浮在底色上的半透明侧栏；手机是顶栏 + 左侧抽屉。
  * 普通页面跟着文档滚动；插件页面独占剩余视口，只让 iframe 的文档滚动。
  */
-import { computed, ref } from 'vue'
+import { computed, nextTick, ref } from 'vue'
 import { useRoute } from 'vue-router'
+import { useFrameworkRelease } from '../composables/useFrameworkRelease.js'
+import { useStatus } from '../composables/useStatus.js'
+import FrameworkReleaseDialog from './shell/FrameworkReleaseDialog.vue'
 import MobileBar from './shell/MobileBar.vue'
 import NavDrawer from './shell/NavDrawer.vue'
 import SidePanel from './shell/SidePanel.vue'
 
 const drawerOpen = ref(false)
+const releaseOpen = ref(false)
 const route = useRoute()
 const embeddedPage = computed(() => route.meta.embeddedPage === true)
+const { status } = useStatus()
+const currentVersion = computed(() => status.value?.runtime)
+const { release, checking, checkFailed, updateAvailable, check } = useFrameworkRelease(currentVersion)
+
+async function showRelease() {
+  // 先让抽屉把焦点还给菜单按钮，关闭版本弹窗后才能回到原处。
+  if (drawerOpen.value) {
+    drawerOpen.value = false
+    await nextTick()
+  }
+  releaseOpen.value = true
+  void check()
+}
 </script>
 
 <template>
   <div class="app-shell md:flex" :class="{ 'app-shell--embedded': embeddedPage }">
     <aside class="sticky top-0 hidden h-dvh w-60 shrink-0 p-3 pr-0 md:block">
-      <div class="qb-glass h-full overflow-hidden rounded-[18px] shadow-card"><SidePanel /></div>
+      <div class="qb-glass h-full overflow-hidden rounded-[18px] shadow-card">
+        <SidePanel :update-available="updateAvailable === true" @version="showRelease" />
+      </div>
     </aside>
 
     <MobileBar class="md:hidden" :open="drawerOpen" @menu="drawerOpen = true" />
-    <NavDrawer v-model:open="drawerOpen"><SidePanel @navigate="drawerOpen = false" /></NavDrawer>
+    <NavDrawer v-model:open="drawerOpen">
+      <SidePanel :update-available="updateAvailable === true" @navigate="drawerOpen = false" @version="showRelease" />
+    </NavDrawer>
 
     <main class="app-main min-w-0 flex-1">
       <div
@@ -37,6 +58,16 @@ const embeddedPage = computed(() => route.meta.embeddedPage === true)
         </RouterView>
       </div>
     </main>
+
+    <FrameworkReleaseDialog
+      :open="releaseOpen"
+      :current-version="currentVersion"
+      :release="release"
+      :checking="checking"
+      :check-failed="checkFailed"
+      :update-available="updateAvailable"
+      @close="releaseOpen = false"
+    />
   </div>
 </template>
 

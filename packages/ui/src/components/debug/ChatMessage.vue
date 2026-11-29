@@ -4,7 +4,7 @@ import { Braces, CornerDownLeft, ExternalLink, Image, Quote } from 'lucide-vue-n
 import { computed, ref } from 'vue'
 import { previewMessage, type PreviewButton } from '../../lib/outgoing.js'
 import QCode from '../ui/QCode.vue'
-import MarkdownView from './MarkdownView.vue'
+import MarkdownView from '../MarkdownView.vue'
 
 const props = defineProps<{ message: unknown; label?: string }>()
 const emit = defineEmits<{ button: [button: PreviewButton] }>()

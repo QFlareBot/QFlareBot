@@ -7,9 +7,11 @@ import { useAuth } from '../../composables/useAuth.js'
 import { useStatus } from '../../composables/useStatus.js'
 import { useTheme } from '../../composables/useTheme.js'
 import BrandMark from '../BrandMark.vue'
+import FrameworkVersionButton from './FrameworkVersionButton.vue'
 import NavList from './NavList.vue'
 
-const emit = defineEmits<{ navigate: [] }>()
+defineProps<{ updateAvailable: boolean }>()
+const emit = defineEmits<{ navigate: []; version: [] }>()
 const { theme, toggle } = useTheme()
 const { logout } = useAuth()
 const { status } = useStatus()
@@ -37,7 +39,13 @@ const iconButton = 'flex size-9 shrink-0 cursor-pointer items-center justify-cen
     <div class="flex h-14 shrink-0 items-center gap-2.5 px-4">
       <BrandMark class="size-6 shrink-0" />
       <span class="text-sm font-semibold tracking-tight text-fg">QFlareBot</span>
-      <span class="ml-auto font-mono text-xs text-fg-subtle">{{ status?.runtime ? `v${status.runtime}` : '' }}</span>
+      <FrameworkVersionButton
+        v-if="status?.runtime"
+        :version="status.runtime"
+        :update-available="updateAvailable"
+        class="ml-auto"
+        @click="emit('version')"
+      />
     </div>
     <div class="min-h-0 flex-1 overflow-y-auto px-2 pb-2">
       <NavList @navigate="emit('navigate')" />

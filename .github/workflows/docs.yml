@@ -4,19 +4,24 @@ on:
   push:
     branches: [main]
     paths: ['docs/**', '.github/workflows/docs.yml']
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: docs
-  cancel-in-progress: true
-
 jobs:
   deploy:
-    # fork 没有发布密钥，只在主仓库跑
-    if: github.repository == 'QFlareBot/QFlareBot'
+    # fork 没有发布密钥；发版触发的构建只在正式版发布成功后跑
+    if: >-
+      github.repository == 'QFlareBot/QFlareBot' &&
+      (github.event_name != 'workflow_run' ||
+        (github.event.workflow_run.conclusion == 'success' && !contains(github.event.workflow_run.head_branch, '-')))
+    concurrency:
+      group: docs
+      cancel-in-progress: true
     runs-on: ubuntu-latest
     steps:
       # 第三方 action 一律钉到 commit sha（tag 可以被改指向），行尾注释是对应的版本
@@ -38,6 +43,32 @@ jobs:
 
       - run: pnpm build
         working-directory: docs
+
+      # 文档部署会覆盖站点产物，查不到新版本时优先沿用发布分支上的索引。
+      - name: 生成面板更新信息
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          index="$tmp/latest.json"
+          if ! timeout 20s gh api "repos/$GITHUB_REPOSITORY/releases/latest" |
+            node docs/scripts/latest-release.mjs > "$index"; then
+            echo "::warning::生成面板更新信息失败，尝试沿用上次发布的版本索引"
+            if ! timeout 20s git clone --depth 1 --no-checkout --branch main \
+              https://github.com/QFlareBot/qflarebot.github.io.git "$tmp/previous"; then
+              echo "::error::无法读取发布分支，为保留版本索引停止文档部署"
+              exit 1
+            fi
+            previous_index=$(git -C "$tmp/previous" ls-tree --name-only HEAD -- latest.json)
+            if [ -z "$previous_index" ]; then
+              echo "::notice::发布分支尚无版本索引，继续发布文档"
+              exit 0
+            fi
+            git -C "$tmp/previous" show HEAD:latest.json > "$index"
+          fi
+          mv "$index" docs/.vitepress/dist/latest.json
 
       # 根域名 qflarebot.github.io 只能由同名仓库发布，构建产物推过去；
       # DOCS_DEPLOY_KEY 是该仓库带写权限的 deploy key 私钥

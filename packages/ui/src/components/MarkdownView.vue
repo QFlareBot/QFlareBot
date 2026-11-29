@@ -1,7 +1,7 @@
 <script setup lang="ts">
-/** 按 QQ 的样子预览 markdown；只渲染成节点，不用 v-html */
+/** 轻量 Markdown 预览；只渲染成节点，不用 v-html */
 import { computed } from 'vue'
-import { parseMarkdown, type Inline } from '../../lib/miniMarkdown.js'
+import { parseMarkdown, type Inline } from '../lib/miniMarkdown.js'
 
 const props = defineProps<{ source: string }>()
 const blocks = computed(() => parseMarkdown(props.source))

@@ -23,7 +23,9 @@ export function trapTab(e: KeyboardEvent, root: HTMLElement): void {
   const first = list[0]!
   const last = list[list.length - 1]!
   const active = document.activeElement
-  if (e.shiftKey && (active === first || !root.contains(active))) {
+  // 初始焦点可以在标题这类不参与 Tab 顺序的元素上。
+  const beforeFirst = active && (first.compareDocumentPosition(active) & Node.DOCUMENT_POSITION_PRECEDING)
+  if (e.shiftKey && (active === first || !root.contains(active) || beforeFirst)) {
     e.preventDefault()
     last.focus()
   } else if (!e.shiftKey && active === last) {
