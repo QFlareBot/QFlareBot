@@ -1,4 +1,11 @@
-import type { BaseBindings, Projection, SendEmailBinding } from './types.js'
+import {
+  ADMIN_LOGIN_RATE_LIMIT,
+  ADMIN_LOGIN_RATE_LIMIT_PERIOD,
+  type BaseBindings,
+  type Projection,
+  type RateLimitBinding,
+  type SendEmailBinding,
+} from './types.js'
 
 /** 只描述本包会读写的字段，其余原样透传 */
 export interface WranglerConfig {
@@ -14,6 +21,7 @@ export interface WranglerConfig {
   images?: { binding: string; remote?: boolean }
   browser?: { binding: string; remote?: boolean }
   send_email?: Array<SendEmailBinding & { remote?: boolean }>
+  ratelimits?: RateLimitBinding[]
   vars?: Record<string, unknown>
   durable_objects?: { bindings?: Array<{ name: string; class_name: string; script_name?: string }> }
   migrations?: WranglerMigration[]
@@ -26,6 +34,26 @@ export interface WranglerConfig {
    */
   exports?: Record<string, { type?: string; storage?: string; state?: string; renamed_to?: string; transferred_to?: string }>
   [key: string]: unknown
+}
+
+/** 按登录限流绑定同步周期变量，未声明该绑定时清理旧值。 */
+export function applyAdminLoginRateLimitPeriod(config: Pick<WranglerConfig, 'ratelimits' | 'vars'>): string | undefined {
+  const binding = config.ratelimits?.find(({ name }) => name === ADMIN_LOGIN_RATE_LIMIT)
+  const vars = config.vars
+  if (binding) {
+    const period = String(binding.simple.period)
+    if (vars?.[ADMIN_LOGIN_RATE_LIMIT_PERIOD] !== period) {
+      config.vars = { ...vars, [ADMIN_LOGIN_RATE_LIMIT_PERIOD]: period }
+    }
+    return period
+  }
+
+  if (vars && Object.hasOwn(vars, ADMIN_LOGIN_RATE_LIMIT_PERIOD)) {
+    const cleaned = { ...vars }
+    delete cleaned[ADMIN_LOGIN_RATE_LIMIT_PERIOD]
+    config.vars = cleaned
+  }
+  return undefined
 }
 
 /** wrangler 的一条 DO 迁移（只列本包会读的字段） */
@@ -146,6 +174,7 @@ export function deriveBindings(config: WranglerConfig): DerivedBindings {
   if (config.images) bindings.images = { binding: config.images.binding }
   if (config.browser) bindings.browser = { binding: config.browser.binding }
   if (config.send_email?.length) bindings.sendEmail = config.send_email
+  if (config.ratelimits?.length) bindings.rateLimits = config.ratelimits
   return { bindings, warnings }
 }
 
@@ -295,7 +324,7 @@ export function generateWranglerConfig(opts: {
   projection: Projection
   /** 相对 wrangler 文件所在目录的 index.js 路径 */
   mainPath: string
-  /** 缺省时按 base 与环境变量现推（与 CLI 传进来的是同一套规则） */
+  /** 解析后的 KV、D1、R2 绑定。缺省时按 base 与环境变量现推。 */
   bindings?: BaseBindings
   /** 不致命的提醒（如 DO 存储后端不一致）追加到这里，由调用方打印 */
   warnings?: string[]
@@ -316,9 +345,7 @@ export function generateWranglerConfig(opts: {
   const workerName = process.env.CF_WORKER_NAME?.trim()
   if (workerName) {
     config.name = workerName
-    if (config.vars) {
-      config.vars = { ...config.vars, WORKER_NAME: workerName }
-    }
+    config.vars = { ...config.vars, WORKER_NAME: workerName }
   }
 
   // 动态补齐缺省的资源绑定 ID；没解析出来或显式跳过的可选资源整个剥离，避免校验失败。
@@ -348,6 +375,17 @@ export function generateWranglerConfig(opts: {
   } else {
     delete config.r2_buckets
   }
+
+  // 投影已经解析了限流配置，元数据里没有限流绑定时也要移除模板的声明。
+  const rateLimits = projection.metadata.bindings
+    .filter((binding) => binding.type === 'ratelimit')
+    .map(({ name, namespace_id, simple }) => ({ name, namespace_id, simple }))
+  if (rateLimits.length) {
+    config.ratelimits = rateLimits
+  } else {
+    delete config.ratelimits
+  }
+  applyAdminLoginRateLimitPeriod(config)
 
   // 自定义域名不在这里注入，交给用户在 Cloudflare 后台绑：wrangler deploy 只在配置声明了
   // routes 时才碰域名，而一旦声明就按它**整体替换**（replace_state）——注入一个，

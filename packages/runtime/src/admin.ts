@@ -1,7 +1,7 @@
 import { QQApiError, QQBotClient, createBindTask, createTokenProvider, pollBindResult, type WebhookPayload } from '@qqbot/api'
 import type { Logger, OutgoingMessage, SendOptions, SendResult, SendTarget } from '@qqbot/sdk'
 import { validateToolValue, type PluginToolPolicy } from '@qqbot/sdk'
-import { authenticate, constantTimeEqual, issueBridge, issueSession, SESSION_TTL_SEC } from './auth.js'
+import { authenticate, issueBridge } from './auth.js'
 import {
   checkPluginUpdate,
   dependentsOf,
@@ -282,8 +282,7 @@ function restoreSnapshot(registry: PluginRegistry, incoming: Snapshot, current: 
 }
 
 /**
- * 管理 API（需 `ADMIN_TOKEN`）。除 /login 外都要求 Bearer 管理密钥或会话令牌。
- * POST /admin/login                 用管理密钥换 7 天会话令牌
+ * 管理 API（需 `ADMIN_TOKEN`），使用 Bearer 管理密钥或会话令牌。构建机端点另支持 `BUILD_TOKEN`。
  * GET  /admin/status                运行状态、插件列表（含配置 schema / ui）、服务与提供者、24 小时事件统计（来自 Workers Logs）；
  *                                   配置里的 writeOnly 字段换成占位符，保存时原样交回即保留原值
  * GET  /admin/snapshot              读取快照（writeOnly 配置同样换成占位符）
@@ -341,14 +340,6 @@ export async function handleAdmin(request: Request, scope: RequestScope, deps: A
 
   const token = scope.env.ADMIN_TOKEN
   if (!token) return error('管理 API 未启用：请设置 ADMIN_TOKEN', 403)
-
-  if (method === 'POST' && sub === '/login') {
-    const body = await readJson<{ token?: unknown }>(request)
-    const given = typeof body?.token === 'string' ? body.token.trim() : ''
-    // 恒定时间比较：`!==` 的耗时随猜对的前缀长度变化
-    if (!given || !(await constantTimeEqual(given, token))) return error('管理密钥不正确', 401)
-    return json({ ok: true, session: await issueSession(token), expiresIn: SESSION_TTL_SEC })
-  }
 
   // 管理 API 只认请求头：面板、构建机、curl 都这么调，`?token=` 只留给插件页（见 routes.ts）
   if (!(await authenticate(request, token, { queryToken: false })).admin) return error('未授权', 401)

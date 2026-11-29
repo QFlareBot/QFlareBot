@@ -1,5 +1,13 @@
 import { collectDurableObjects } from './glue.js'
-import { KEPT_BINDING_TYPES, type BaseBindings, type DeployManifest, type VersionMetadata, type WorkerBinding } from './types.js'
+import {
+  ADMIN_LOGIN_RATE_LIMIT,
+  ADMIN_LOGIN_RATE_LIMIT_PERIOD,
+  KEPT_BINDING_TYPES,
+  type BaseBindings,
+  type DeployManifest,
+  type VersionMetadata,
+  type WorkerBinding,
+} from './types.js'
 import { PROVISIONED_PLACEHOLDER, retiredTombstones } from './wrangler.js'
 
 /** `workers/tag` 取投影哈希前缀（平台上限 100 字符） */
@@ -20,7 +28,12 @@ export function buildBindings(bindings: BaseBindings, manifest: DeployManifest):
     out.push({ type: 'r2_bucket', name: bindings.r2.binding, bucket_name: bindings.r2.bucketName })
   }
   for (const [name, text] of Object.entries(bindings.vars ?? {})) {
-    out.push({ type: 'plain_text', name, text })
+    if (name !== ADMIN_LOGIN_RATE_LIMIT_PERIOD) out.push({ type: 'plain_text', name, text })
+  }
+  // 只有部署了登录限流绑定才下发其周期，且周期以绑定配置为准。
+  const loginRateLimit = bindings.rateLimits?.find(({ name }) => name === ADMIN_LOGIN_RATE_LIMIT)
+  if (loginRateLimit) {
+    out.push({ type: 'plain_text', name: ADMIN_LOGIN_RATE_LIMIT_PERIOD, text: String(loginRateLimit.simple.period) })
   }
   if (bindings.images) out.push({ type: 'images', name: bindings.images.binding })
   if (bindings.browser) out.push({ type: 'browser', name: bindings.browser.binding })
@@ -31,6 +44,9 @@ export function buildBindings(bindings: BaseBindings, manifest: DeployManifest):
     if (email.destination_address !== undefined) binding.destination_address = email.destination_address
     else if (email.allowed_destination_addresses !== undefined) binding.allowed_destination_addresses = email.allowed_destination_addresses
     out.push(binding)
+  }
+  for (const { name, namespace_id, simple } of bindings.rateLimits ?? []) {
+    out.push({ type: 'ratelimit', name, namespace_id, simple })
   }
   for (const d of collectDurableObjects(manifest.plugins)) {
     out.push({ type: 'durable_object_namespace', name: d.exportName, class_name: d.exportName })

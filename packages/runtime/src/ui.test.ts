@@ -109,6 +109,85 @@ describe('登录与面板资源', () => {
     expect(await status.json()).toMatchObject({ ok: true, webhookPath: '/webhook', stats: null })
   })
 
+  it.each([
+    { label: '标准部署', workerName: 'qqbot', ip: '192.0.2.1' },
+    { label: '自建部署未配置 Worker 名', workerName: undefined, ip: '192.0.2.1' },
+    { label: '自建部署缺少来源 IP', workerName: undefined, ip: undefined },
+  ])('$label：同一 Worker 的不同域名共用登录额度', async ({ workerName, ip }) => {
+    const runtime = createRuntime({ plugins: [] })
+    const seen = new Set<string>()
+    const limit = vi.fn<RateLimit['limit']>(async ({ key }) => {
+      if (seen.has(key)) return { success: false }
+      seen.add(key)
+      return { success: true }
+    })
+    const env = createEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit }, WORKER_NAME: workerName })
+    const get = vi.spyOn(env.KV, 'get')
+    const login = (origin: string, clientIp: string | undefined, body: string) =>
+      new Request(`${origin}/admin/login`, { method: 'POST', headers: clientIp ? { 'cf-connecting-ip': clientIp } : {}, body })
+    const call = (request: Request) => runtime.fetch!(request, env, createExecutionContext())
+
+    expect((await call(login(BASE, ip, '{'))).status).toBe(401)
+    const request = login('https://bot-alias.test', ip, JSON.stringify({ token: SECRET }))
+    const blocked = await call(request)
+    expect(blocked.status).toBe(429)
+    expect(await blocked.json()).toMatchObject({ ok: false, error: '登录尝试过多，请稍后再试' })
+    expect(request.bodyUsed).toBe(false)
+    expect(get).not.toHaveBeenCalled()
+
+    const allowed = await call(login(BASE, '192.0.2.2', JSON.stringify({ token: SECRET })))
+    expect(allowed.status).toBe(200)
+    expect(await allowed.json()).toMatchObject({ ok: true, session: expect.any(String) })
+  })
+
+  it('共用限流命名空间的不同 Worker 名使用独立额度', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const limit = vi.fn<RateLimit['limit']>().mockResolvedValue({ success: true })
+    const login = (workerName: string) => runtime.fetch!(
+      new Request(`${BASE}/admin/login`, { method: 'POST', headers: { 'cf-connecting-ip': '192.0.2.1' } }),
+      createEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit }, WORKER_NAME: 'qqbot', CF_WORKER_NAME: workerName }),
+      createExecutionContext(),
+    )
+
+    await login('first')
+    await login('second')
+    expect(limit).toHaveBeenCalledTimes(2)
+    expect(limit.mock.calls[0]?.[0].key).not.toBe(limit.mock.calls[1]?.[0].key)
+  })
+
+  it.each([
+    { period: '10', retryAfter: '10' },
+    { period: '60', retryAfter: '60' },
+    { period: 10, retryAfter: '10' },
+    { period: undefined, retryAfter: null },
+    { period: 'unknown', retryAfter: null },
+  ])('登录超限时只根据有效窗口 $period 返回 Retry-After', async ({ period, retryAfter }) => {
+    const runtime = createRuntime({ plugins: [] })
+    const limit = vi.fn<RateLimit['limit']>().mockResolvedValue({ success: false })
+    const env = createEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit }, ADMIN_LOGIN_RATE_LIMIT_PERIOD: period })
+    const request = new Request(`${BASE}/admin/login`, { method: 'POST' })
+    const blocked = await runtime.fetch!(request, env, createExecutionContext())
+
+    expect(blocked.status).toBe(429)
+    expect(blocked.headers.get('retry-after')).toBe(retryAfter)
+    expect(await blocked.json()).toMatchObject({ ok: false, error: '登录尝试过多，请稍后再试' })
+  })
+
+  it('只限流管理路径下的登录 POST', async () => {
+    const runtime = createRuntime({ plugins: [], adminPath: '/manage' })
+    const limit = vi.fn<RateLimit['limit']>().mockResolvedValue({ success: false })
+    const env = createEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit } })
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
+    const headers = { authorization: `Bearer ${SECRET}` }
+
+    expect((await call('/manage/status', { headers })).status).toBe(200)
+    expect((await call('/manage/login', { headers })).status).toBe(404)
+    expect((await call('/admin/login', { method: 'POST' })).status).toBe(404)
+    expect(limit).not.toHaveBeenCalled()
+    expect((await call('/manage/login', { method: 'POST' })).status).toBe(429)
+    expect(limit).toHaveBeenCalledTimes(1)
+  })
+
   it('传入 ui 时根路径返回 index，带指纹的资源不可变缓存，SPA 回退，保留路径不受影响', async () => {
     const runtime = createRuntime({ plugins: [], ui })
     const env = createEnv()

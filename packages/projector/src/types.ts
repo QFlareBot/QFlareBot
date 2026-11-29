@@ -59,6 +59,15 @@ export interface SendEmailBinding {
   allowed_sender_addresses?: string[]
 }
 
+export interface RateLimitBinding {
+  name: string
+  namespace_id: string
+  simple: { limit: number; period: 10 | 60 }
+}
+
+export const ADMIN_LOGIN_RATE_LIMIT = 'ADMIN_LOGIN_RATE_LIMIT'
+export const ADMIN_LOGIN_RATE_LIMIT_PERIOD = 'ADMIN_LOGIN_RATE_LIMIT_PERIOD'
+
 export interface BaseBindings {
   kv: { binding: string; namespaceId: string }
   d1: { binding: string; databaseId: string }
@@ -66,6 +75,7 @@ export interface BaseBindings {
   images?: { binding: string }
   browser?: { binding: string }
   sendEmail?: SendEmailBinding[]
+  rateLimits?: RateLimitBinding[]
   vars?: Record<string, string>
 }
 
@@ -115,6 +125,7 @@ export type WorkerBinding =
   | { type: 'images'; name: string }
   | { type: 'browser'; name: string }
   | ({ type: 'send_email' } & SendEmailBinding)
+  | ({ type: 'ratelimit' } & RateLimitBinding)
   | { type: 'plain_text'; name: string; text: string }
   | { type: 'durable_object_namespace'; name: string; class_name: string }
 

@@ -4,7 +4,14 @@ import { makeProjection } from './__fixtures__/manifest.js'
 import { parseJsonc, stripJsonComments } from './jsonc.js'
 import { project } from './project.js'
 import type { BaseBindings } from './types.js'
-import { PROVISIONED_PLACEHOLDER, deriveBindings, generateWranglerConfig, resolveState, type WranglerConfig } from './wrangler.js'
+import {
+  PROVISIONED_PLACEHOLDER,
+  applyAdminLoginRateLimitPeriod,
+  deriveBindings,
+  generateWranglerConfig,
+  resolveState,
+  type WranglerConfig,
+} from './wrangler.js'
 
 describe('jsonc', () => {
   it('去掉行注释、块注释与尾随逗号，保留字符串内容', () => {
@@ -89,6 +96,7 @@ describe('deriveBindings', () => {
     expect(bindings).not.toHaveProperty('vars')
     expect(bindings).not.toHaveProperty('images')
     expect(bindings).not.toHaveProperty('browser')
+    expect(bindings).not.toHaveProperty('rateLimits')
     expect(warnings).toHaveLength(2)
   })
 
@@ -177,6 +185,79 @@ describe('投影邮件绑定', () => {
     const generated = generateWranglerConfig({ base, bindings, projection, mainPath: 'dist/index.js' })
     expect(generated.send_email).toEqual(base.send_email)
   })
+})
+
+it('从登录限流绑定返回周期，移除绑定时仅删除周期变量', () => {
+  const vars = { ADMIN_LOGIN_RATE_LIMIT_PERIOD: '60', ENV: 'prod' }
+  const config: Pick<WranglerConfig, 'ratelimits' | 'vars'> = {
+    vars,
+    ratelimits: [{ name: 'ADMIN_LOGIN_RATE_LIMIT', namespace_id: '101', simple: { limit: 5, period: 10 } }],
+  }
+
+  expect(applyAdminLoginRateLimitPeriod(config)).toBe('10')
+  expect(config.vars).toEqual({ ADMIN_LOGIN_RATE_LIMIT_PERIOD: '10', ENV: 'prod' })
+  expect(vars.ADMIN_LOGIN_RATE_LIMIT_PERIOD).toBe('60')
+
+  delete config.ratelimits
+  expect(applyAdminLoginRateLimitPeriod(config)).toBeUndefined()
+  expect(config.vars).toEqual({ ENV: 'prod' })
+})
+
+it('将种子登录限流配置同步到 Wrangler 和版本元数据', async () => {
+  const base = parseJsonc<WranglerConfig>(readFileSync(new URL('../../../apps/seed/wrangler.jsonc', import.meta.url), 'utf8'))
+  const { bindings } = deriveBindings(base)
+  const expected = { name: 'ADMIN_LOGIN_RATE_LIMIT', namespace_id: expect.stringMatching(/^[1-9]\d*$/), simple: { limit: 10, period: 60 } }
+  expect(bindings.rateLimits).toEqual([expected])
+
+  const projection = await project({
+    manifest: { core: { version: '1.0.0' }, plugins: [] },
+    fetchArtifact: async () => 'export {}',
+    compatibilityDate: '2026-09-01',
+    bindings,
+  })
+  const generated = generateWranglerConfig({ base, bindings, projection, mainPath: 'dist/index.js' })
+  expect(generated.ratelimits).toEqual([expected])
+  expect(generated.vars?.ADMIN_LOGIN_RATE_LIMIT_PERIOD).toBe('60')
+  expect(projection.metadata.bindings.filter((binding) => binding.type === 'ratelimit')).toEqual([{ type: 'ratelimit', ...expected }])
+  expect(projection.metadata.bindings.filter(({ name }) => name === 'ADMIN_LOGIN_RATE_LIMIT_PERIOD')).toEqual([
+    { type: 'plain_text', name: 'ADMIN_LOGIN_RATE_LIMIT_PERIOD', text: '60' },
+  ])
+})
+
+it.each([
+  {
+    action: '覆盖',
+    rateLimits: [{ name: 'ADMIN_LOGIN_RATE_LIMIT', namespace_id: '202', simple: { limit: 5, period: 10 as const } }],
+    period: '10',
+  },
+  { action: '清空', rateLimits: [] },
+  { action: '省略' },
+])('$action基础限流配置时，Wrangler 与版本元数据一致', async ({ rateLimits, period }) => {
+  const base: WranglerConfig = {
+    kv_namespaces: [{ binding: 'KV', id: 'kv-id' }],
+    ratelimits: [{ name: 'ADMIN_LOGIN_RATE_LIMIT', namespace_id: '101', simple: { limit: 10, period: 60 } }],
+    vars: { ADMIN_LOGIN_RATE_LIMIT_PERIOD: '60', ENV: 'prod' },
+  }
+  const { rateLimits: _baseRateLimits, ...baseBindings } = deriveBindings(base).bindings
+  const bindings: BaseBindings = rateLimits ? { ...baseBindings, rateLimits } : baseBindings
+  const projection = await project({
+    manifest: { core: { version: '1.0.0' }, plugins: [] },
+    fetchArtifact: async () => 'export {}',
+    compatibilityDate: '2026-09-01',
+    bindings,
+  })
+  const options = { base, projection, mainPath: 'dist/index.js' }
+
+  for (const generated of [generateWranglerConfig({ ...options, bindings }), generateWranglerConfig(options)]) {
+    expect(generated.ratelimits ?? []).toEqual(rateLimits ?? [])
+    expect(generated.vars).toEqual({ ENV: 'prod', ...(period ? { ADMIN_LOGIN_RATE_LIMIT_PERIOD: period } : {}) })
+  }
+  expect(projection.metadata.bindings.filter((binding) => binding.type === 'ratelimit')).toEqual(
+    (rateLimits ?? []).map((binding) => ({ type: 'ratelimit', ...binding })),
+  )
+  expect(projection.metadata.bindings.filter(({ name }) => name === 'ADMIN_LOGIN_RATE_LIMIT_PERIOD')).toEqual(
+    period ? [{ type: 'plain_text', name: 'ADMIN_LOGIN_RATE_LIMIT_PERIOD', text: period }] : [],
+  )
 })
 
 describe('generateWranglerConfig', () => {
@@ -456,16 +537,19 @@ describe('generateWranglerConfig', () => {
     }
   })
 
-  it('CF_WORKER_NAME 动态重写 Worker 脚本名与 vars.WORKER_NAME', () => {
+  it.each([
+    { label: '已声明 vars', vars: { WORKER_NAME: 'qqbot', ENV: 'prod' } },
+    { label: '未声明 vars' },
+  ])('CF_WORKER_NAME 动态重写 Worker 脚本名与 vars.WORKER_NAME（$label）', ({ vars }) => {
     process.env.CF_WORKER_NAME = 'my-custom-bot'
     try {
       const out = generateWranglerConfig({
-        base: { name: 'qqbot', vars: { WORKER_NAME: 'qqbot' } },
+        base: { name: 'qqbot', ...(vars ? { vars } : {}) },
         projection: makeProjection(),
         mainPath: 'out/index.js',
       })
       expect(out.name).toBe('my-custom-bot')
-      expect(out.vars?.WORKER_NAME).toBe('my-custom-bot')
+      expect(out.vars).toEqual({ ...vars, WORKER_NAME: 'my-custom-bot' })
     } finally {
       delete process.env.CF_WORKER_NAME
     }
