@@ -6,7 +6,7 @@ import QButton from '../ui/QButton.vue'
 import QDialog from '../ui/QDialog.vue'
 import PreviewDetails from './PreviewDetails.vue'
 
-defineProps<{ rows: PreviewRow[] | null; installing: boolean; installableCount: number }>()
+defineProps<{ rows: PreviewRow[] | null; installing: boolean; installableCount: number; blocked: Map<string, string[]> }>()
 const emit = defineEmits<{ cancel: []; confirm: [] }>()
 </script>
 
@@ -17,21 +17,27 @@ const emit = defineEmits<{ cancel: []; confirm: [] }>()
     <ul v-if="rows" class="mt-4 flex flex-col gap-3">
       <li v-for="row in rows" :key="row.plugin.name" class="rounded-lg border border-border p-3">
         <div class="mb-1.5 flex flex-wrap items-center gap-2 text-sm">
-          <span class="font-medium text-fg">{{ row.plugin.displayName ?? row.plugin.name }}</span>
-          <span class="font-mono text-xs text-fg-subtle">{{ row.plugin.name }}@{{ row.preview?.plugin.version ?? row.plugin.version }}</span>
-          <QBadge v-if="row.error" tone="danger">装不了</QBadge>
-          <QBadge v-else-if="row.waitsForBatch">依赖本批插件</QBadge>
+          <span class="font-medium text-fg">{{ row.preview?.manifest.displayName ?? row.plugin.displayName ?? row.plugin.name }}</span>
+          <span class="font-mono text-xs text-fg-subtle">{{ row.preview?.plugin.name ?? row.plugin.name }}@{{ row.preview?.plugin.version ?? row.plugin.version }}</span>
+          <QBadge v-if="row.error || blocked.has(row.plugin.name)" tone="danger">暂不可安装</QBadge>
+          <QBadge v-else-if="row.deferred || row.preview?.missingDependencies?.length">依赖本批插件</QBadge>
           <QBadge v-else-if="row.preview?.previous">升级自 {{ row.preview.previous.version }}</QBadge>
         </div>
         <p v-if="row.error" class="text-xs break-words whitespace-pre-wrap text-danger">{{ row.error }}</p>
-        <p v-else-if="row.waitsForBatch" class="text-xs text-fg-muted">
-          它依赖的服务（{{ (row.plugin.depends ?? []).join('、') }}）由这一批里排在前面的插件提供，按顺序写进清单时会通过校验。
+        <p v-if="blocked.has(row.plugin.name)" class="text-xs text-danger">
+          必需服务尚未就绪：{{ blocked.get(row.plugin.name)?.join('、') }}。请检查同批提供者是否可安装，以及插件间是否相互依赖。
         </p>
-        <template v-else-if="row.preview">
+        <p v-else-if="row.preview?.missingDependencies?.length" class="text-xs text-fg-muted">
+          同批插件将先提供 {{ row.preview.missingDependencies.join('、') }}。
+        </p>
+        <p v-if="row.deferred" class="text-xs text-fg-muted">
+          当前服务端在提供者写入清单后才能预检此插件。目录声明的权限：{{ row.plugin.permissions?.join('、') || '未声明' }}。
+        </p>
+        <template v-if="row.preview">
           <PreviewDetails :preview="row.preview" :notice="row.notice" />
-          <label v-if="row.preview.durableObjects" class="mt-2 flex cursor-pointer items-center gap-2 text-xs text-fg">
-            <input v-model="row.ackDo" type="checkbox" />
-            我了解这个插件声明了 Durable Object（会随主模块求值，且没有版本预览地址）
+          <label v-if="row.preview.durableObjects?.required" class="mt-2 flex cursor-pointer items-center gap-2 text-xs text-fg">
+            <input v-model="row.ackDo" type="checkbox" :disabled="installing" />
+            我已完成上面的 Durable Object 迁移要求
           </label>
         </template>
       </li>

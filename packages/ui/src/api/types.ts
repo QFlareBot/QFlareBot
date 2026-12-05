@@ -241,8 +241,10 @@ export interface InstallPreview {
   /** 插件的第三方依赖（包名 → 版本范围）：构建时按插件仓库的 lockfile 安装、打进插件自己的 plugin.js */
   dependencies?: Record<string, string>
   warnings: string[]
-  /** 新增了 DO 类：要先往仓库补 migrations，确认后带 acknowledgeDurableObjects 安装 */
-  durableObjects: { required: true; message: string } | null
+  /** 批量预检时，当前部署与 D1 清单都未提供的必需服务；旧服务端成功预检时省略。 */
+  missingDependencies?: string[]
+  /** 新增 DO 类的说明；只有旧服务端会要求确认后带 acknowledgeDurableObjects 安装。 */
+  durableObjects: { required: boolean; message: string } | null
 }
 
 export interface CheckUpdateResult {

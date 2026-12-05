@@ -174,6 +174,7 @@ onMounted(async () => {
       :rows="install.rows.value"
       :installing="install.installing.value"
       :installable-count="install.installableRows.value.length"
+      :blocked="install.blocked.value"
       @cancel="install.cancel"
       @confirm="install.confirm"
     />

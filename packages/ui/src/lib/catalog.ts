@@ -49,38 +49,27 @@ export interface BatchItem {
   provides: string[]
 }
 
-export function batchItemOf(p: CatalogPlugin): BatchItem {
-  return { name: p.name, depends: p.depends ?? [], provides: [p.name, ...(p.services ?? [])] }
-}
-
 /**
- * 同一批里的安装顺序：提供服务的排在依赖它的前面。
- *
- * 后端判断依赖时把 D1 里已写入、还没构建的也算进去，所以按这个顺序逐个写（build: false）就都能过。
- * available 是已经有人提供的（已装插件的名字与服务）。成环或依赖谁都不提供的，按原顺序排在最后，
- * 交给后端如实报错。
+ * 逐轮加入必需服务已就绪的插件。无法解开的依赖环和缺少提供者的插件留在 blocked。
  */
-export function installOrder<T extends BatchItem>(items: readonly T[], available: ReadonlySet<string>): T[] {
+export function planInstallOrder<T extends BatchItem>(items: readonly T[], available: ReadonlySet<string>) {
   const provided = new Set(available)
   const ordered: T[] = []
   let rest = [...items]
   while (rest.length > 0) {
     const ready = rest.filter((i) => i.depends.every((d) => provided.has(d)))
-    if (ready.length === 0) return [...ordered, ...rest]
+    if (ready.length === 0) break
     for (const i of ready) {
       ordered.push(i)
       for (const p of i.provides) provided.add(p)
     }
     rest = rest.filter((i) => !ready.includes(i))
   }
-  return ordered
+  return { ordered, blocked: rest, provided }
 }
 
-/**
- * 预检报了「依赖未满足」，缺的是不是都由同一批里的其他插件提供。
- * 预检不写 D1：同一批里排在后面的插件预检时看不到前面的，是真缺还是等一下就有，要在这里分开。
- */
-export function dependsCoveredByBatch(item: BatchItem, batch: readonly BatchItem[], available: ReadonlySet<string>): boolean {
-  const fromBatch = new Set(batch.filter((b) => b.name !== item.name).flatMap((b) => b.provides))
-  return item.depends.length > 0 && item.depends.every((d) => available.has(d) || fromBatch.has(d))
+/** 批量更新使用线上版本的依赖关系，排序后仍需交给后端按新版清单核实。 */
+export function installOrder<T extends BatchItem>(items: readonly T[], available: ReadonlySet<string>): T[] {
+  const { ordered, blocked } = planInstallOrder(items, available)
+  return [...ordered, ...blocked]
 }

@@ -4,7 +4,6 @@ import { error, json, readJson } from './http.js'
 import {
   blockingProblem,
   dependencyWarnings,
-  DO_MIGRATION_REQUIRED,
   fetchDeclaredManifest,
   inspectDependencies,
   inspectSource,
@@ -53,6 +52,7 @@ export { listManagedPlugins } from './managedPlugins.js'
  *
  * 可选参数，不传就是原来的行为：
  * - `dryRun: true`：只预检，不写 D1、不记账本、不构建；返回清单摘要、警告与 DO 提示，面板据此让人确认
+ * - `batchPreview: true`：仅在 dryRun 时有效，返回 missingDependencies 供面板与同批实际提供的服务匹配
  * - `build: false`：只写 D1 不触发构建。批量更新时逐个写进去，最后调一次 `POST /admin/builds`
  * - `acknowledgeDurableObjects: true`：**已废弃**。安装不再拦截 DO 插件（投影器自动声明 exports），
  *   这个参数照旧接受但已不起作用，留着是为了让老面板与老脚本不改也能继续工作
@@ -61,12 +61,12 @@ export async function installManifestPlugin(request: Request, scope: RequestScop
   const db = await requireDb(scope)
   if (!db) return error('未绑定 D1，无法安装插件', 503)
 
-  const body = await readJson<{ source?: string; acknowledgeDurableObjects?: boolean; build?: boolean; dryRun?: boolean }>(request)
+  const body = await readJson<{ source?: string; acknowledgeDurableObjects?: boolean; build?: boolean; dryRun?: boolean; batchPreview?: boolean }>(request)
   const source = body?.source?.trim()
   if (!source) return error('需要 source，例如 git:owner/repo@a1b2c3d4e5', 400)
 
   if (body?.dryRun === true) {
-    const preview = await previewInstall(source, scope, deps)
+    const preview = await previewInstall(source, scope, deps, body.batchPreview === true)
     if (!preview.ok) return error(preview.error, preview.status, preview.code)
     return json({ ok: true, dryRun: true, ...preview.preview })
   }
@@ -107,17 +107,19 @@ async function previewInstall(
   source: string,
   scope: RequestScope,
   deps: AdminDeps,
+  batchPreview: boolean,
 ): Promise<{ ok: true; preview: Record<string, unknown> } | Failure> {
   const inspected = await inspectSource(source, scope, deps)
   if (!inspected.ok) return inspected
   const blocked = blockingProblem(inspected, deps)
-  if (blocked) return blocked
+  if (blocked && !(batchPreview && blocked.missingDependencies)) return blocked
   const { entry, existing, declared, doNotice } = inspected
   const dependencies = await inspectDependencies(inspected.git, deps.options.fetchImpl)
   return {
     ok: true,
     preview: {
       plugin: entry,
+      ...(batchPreview ? { missingDependencies: blocked?.missingDependencies ?? [] } : {}),
       ...(existing ? { previous: { version: existing.version, source: existing.source } } : {}),
       manifest: summarizeManifest(declared),
       // 第三方依赖：构建时按插件仓库的 lockfile 安装、打进插件自己的 plugin.js。和权限一样让人确认
@@ -209,7 +211,7 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
   const latestSource = gitSourceAt(git, latestSha)
   const upToDate = latestSha === git.sha
   let latestVersion: string | null = null
-  // 批量更新前让人看见的两件事：新增的权限，以及新增的 DO 类（要先改仓库，不能直接勾上就更新）
+  // 批量更新前让人看见新增权限与新增 DO 类。
   let newPermissions: string[] = []
   let newDurableObjects: string[] = []
   if (!upToDate) {

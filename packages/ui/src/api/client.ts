@@ -139,7 +139,8 @@ export const api = {
       ...(opts.build === false ? { build: false } : {}),
     }),
   /** 只预检不写：清单摘要、权限、警告与 DO 提示 */
-  previewInstall: (source: string) => request<InstallPreview>('POST', '/manifest/plugins', { source, dryRun: true }),
+  previewInstall: (source: string, options: { batchPreview?: boolean } = {}) =>
+    request<InstallPreview>('POST', '/manifest/plugins', { source, dryRun: true, ...options }),
   /** D1 清单里的插件与线上的对照：已上线 / 线上是另一份 / 没上线 */
   managedPlugins: () => request<ManagedPluginsResult>('GET', '/manifest/plugins'),
   checkPluginUpdate: (name: string) =>

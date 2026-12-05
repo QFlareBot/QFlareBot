@@ -96,7 +96,7 @@ export function dependentsOf(name: string, manifests: ReadonlyMap<string, Manife
     .sort()
 }
 
-/** 这个插件此前已经有过的 DO 类：线上部署里的，加上 D1 里存的（装的时候确认过 migrations） */
+/** 这个插件此前已经有过的 DO 类：线上部署里的，加上 D1 里的期望版本。 */
 export function knownDurableObjects(name: string, records: readonly ManifestPluginRecord[], registry: PluginRegistry): Set<string> {
   const known = new Set<string>(registry.get(name)?.manifest.durableObjects ?? [])
   for (const c of records.find((r) => r.name === name)?.manifest?.durableObjects ?? []) known.add(c)
@@ -161,13 +161,11 @@ export const DEPENDENCIES_MISSING = 'dependencies_missing'
 function durableObjectsNotice(declared: Manifest, known: ReadonlySet<string>): string | null {
   const added = (declared.durableObjects ?? []).filter((c) => !known.has(c))
   if (added.length === 0) return null
-  // doExportName 与 suggestMigrationTag 仍要用到：老路径缺项时构建机会给出同样的建议条目，
-  // 这里保留引用一致性，避免两处对「导出名」的算法分叉
   const exportNames = added.map((c) => doExportName(declared.name, c))
   return (
     `${declared.name} ${known.size > 0 ? '的新版本新增了' : '声明了'} Durable Object 类（${added.join('、')}），` +
     '会随主模块一起求值。\n' +
-    `投影时导出为 ${exportNames.join('、')}，这部分由构建机自动声明，不需要改仓库或补 migrations。\n` +
+    `投影时导出为 ${exportNames.join('、')}。默认模板由构建机自动声明；沿用 migrations 的旧模板需要维护对应的迁移。\n` +
     '代价：DO 类求值抛错会拖垮整个 Worker（不会像普通插件那样只影响自己），' +
     '且含 DO 的 Worker 没有版本预览地址，部署前的健康检查会被跳过、坏版本可能直接切到线上。'
   )
@@ -185,7 +183,7 @@ interface Inspected {
   known: Map<string, Manifest>
   /** 已知插件名（knownPluginNames：线上、D1、账本、待收尾），查表前缀嵌套用 */
   knownNames: Set<string>
-  /** 新增了 DO 类时要给用户看的 migrations 提示；null 表示不需要确认 */
+  /** 新增 DO 类的运行与部署提示 */
   doNotice: string | null
 }
 
@@ -218,7 +216,7 @@ export async function inspectSource(source: string, scope: RequestScope, deps: A
 }
 
 /** 装不了的情况（与以前一样的几条硬规则）：conflicts、表前缀撞车、依赖缺失 */
-export function blockingProblem(inspected: Inspected, deps: AdminDeps): Failure | null {
+export function blockingProblem(inspected: Inspected, deps: AdminDeps): (Failure & { missingDependencies?: string[] }) | null {
   const { declared, records, known } = inspected
   const allNames = new Set<string>([...records.map((p) => p.name), ...deps.registry.all().map((p) => p.manifest.name)])
 
@@ -250,6 +248,7 @@ export function blockingProblem(inspected: Inspected, deps: AdminDeps): Failure 
       ok: false,
       status: 400,
       code: DEPENDENCIES_MISSING,
+      missingDependencies: missingDeps,
       error: `依赖未满足：${missingDeps.join('、')}（需先安装提供者，或由内置插件提供该服务）`,
     }
   }

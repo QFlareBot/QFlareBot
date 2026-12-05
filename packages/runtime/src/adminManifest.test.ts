@@ -92,6 +92,12 @@ function setup(overrides: Record<string, unknown> = {}, plugins: Parameters<type
       'raw.githubusercontent.com/me/qqbot-plugin-hello/a1b2c3d4e5/manifest.json': declaredManifest(),
       'raw.githubusercontent.com/me/qqbot-plugin-clash/b2c3d4e5f6/manifest.json': declaredManifest({ name: 'clash', conflicts: ['echo'] }),
       'raw.githubusercontent.com/me/qqbot-plugin-needy/c3d4e5f6a7/manifest.json': declaredManifest({ name: 'needy', depends: { greet: '*' } }),
+      'raw.githubusercontent.com/me/qqbot-plugin-agent/c3d4e5f6aa/manifest.json': declaredManifest({
+        name: 'agent',
+        depends: { llm: '*', 'core.tools': '*', search: 'optional' },
+        durableObjects: ['Agent'],
+      }),
+      'raw.githubusercontent.com/me/qqbot-plugin-models/c3d4e5f6ab/manifest.json': declaredManifest({ name: 'models', services: ['llm'] }),
       'raw.githubusercontent.com/me/qqbot-plugin-hello/f6a7b8c9d0/manifest.json': declaredManifest({ version: '2.0.0' }),
       'raw.githubusercontent.com/me/qqbot-plugin-game/e5f6a7b8c9/manifest.json': declaredManifest({ name: 'game', durableObjects: ['Room', 'Lobby'] }),
       // 一对表前缀相同的插件名：- 与 _ 都会被 tablePrefix 归一成 _（见 sqlScope.ts）
@@ -1174,6 +1180,44 @@ describe('dryRun 预检', () => {
     expect(res.status).toBe(400)
     expect(data.error).toContain('依赖未满足：greet')
     expect(data.code).toBe('dependencies_missing')
+  })
+
+  it('批量预检返回缺失的必需服务及完整 DO 提示，写入时仍须先装提供者', async () => {
+    const { call, db } = setup()
+    const agent = 'git:me/qqbot-plugin-agent@c3d4e5f6aa'
+    const models = 'git:me/qqbot-plugin-models@c3d4e5f6ab'
+    const preview = { dryRun: true, batchPreview: true }
+
+    expect((await install(call, { source: agent, ...preview })).data).toMatchObject({
+      ok: true,
+      dryRun: true,
+      plugin: { name: 'agent', source: agent },
+      missingDependencies: ['llm'],
+      durableObjects: { required: false, message: expect.stringContaining('P_agent_Agent') },
+      warnings: [expect.stringContaining('可选依赖 search')],
+    })
+    expect((await install(call, { source: models, ...preview })).data).toMatchObject({
+      manifest: { name: 'models', services: ['llm'] },
+      missingDependencies: [],
+    })
+    expect((await install(call, { source: agent, build: false, batchPreview: true })).data).toMatchObject({
+      ok: false, code: 'dependencies_missing',
+    })
+    expect((await managed(call)).plugins).toEqual([])
+    expect(await listInstalls(db)).toEqual([])
+
+    expect((await install(call, { source: models, build: false })).res.status).toBe(200)
+    expect((await install(call, { source: agent, ...preview })).data.missingDependencies).toEqual([])
+    expect((await install(call, { source: agent, build: false })).res.status).toBe(200)
+    expect((await call('/admin/builds', { method: 'POST', headers: jsonHeaders })).status).toBe(200)
+    expect((await listInstalls(db)).map((row) => row.action).sort()).toEqual(['build', 'install', 'install'])
+  })
+
+  it('批量预检仍拒绝冲突插件', async () => {
+    const { call } = setup({}, [{ name: 'echo', version: '1.0.0' }])
+    const { res, data } = await install(call, { source: 'git:me/qqbot-plugin-clash@b2c3d4e5f6', dryRun: true, batchPreview: true })
+    expect(res.status).toBe(409)
+    expect(data.error).toContain('conflicts echo')
   })
 })
 
