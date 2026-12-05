@@ -191,7 +191,7 @@ async function dropPluginState(env: RuntimeEnv, name: string): Promise<void> {
  * 这时插件永远「在部署里」，按老规则这一行永远等不到。数据现在归正在运行的内置插件，一样都不清；
  * 只再删一次标记——覆盖那一份的代码交接时可能写过它，而 onInstall 本来就要求幂等，让内置的重跑一遍无害。
  */
-export async function processPendingCleanups(scope: RequestScope, deps: AdminDeps): Promise<void> {
+export async function processPendingCleanups(scope: Pick<RequestScope, 'env'>, deps: AdminDeps): Promise<void> {
   const db = scope.env.DB
   if (!db) return
   type Ready = PendingCleanup & { builtinBack: boolean }

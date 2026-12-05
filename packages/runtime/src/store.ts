@@ -29,27 +29,62 @@ export const Keys = {
  * 想要「保存即全网生效」只能把快照挪到 D1（强一致，但每个事件多一次查询）。
  */
 const SNAPSHOT_CACHE_MS = 10_000
-let snapshotCache: { value: Snapshot; at: number } | null = null
+type SnapshotEntry = { value: Snapshot; at: number }
+let snapshotCache = new WeakMap<KVNamespace, SnapshotEntry>()
+const snapshotWrites = new WeakSet<KVNamespace>()
+
+/** 同一 isolate 的重叠保存可以直接报冲突；KV 本身没有跨 isolate 的比较并交换。 */
+export class SnapshotConflict extends Error {
+  constructor(readonly revision: number) {
+    super('快照正在保存或已被修改，请刷新后重试')
+  }
+}
 
 export const EMPTY_SNAPSHOT: Snapshot = { revision: 0, plugins: {} }
 
 export async function readSnapshot(env: RuntimeEnv, force = false): Promise<Snapshot> {
-  if (!force && snapshotCache && Date.now() - snapshotCache.at < SNAPSHOT_CACHE_MS) return snapshotCache.value
+  const cached = snapshotCache.get(env.KV)
+  if (!force && cached && Date.now() - cached.at < SNAPSHOT_CACHE_MS) return cached.value
   const value = (await env.KV.get<Snapshot>(Keys.snapshot, 'json')) ?? EMPTY_SNAPSHOT
-  snapshotCache = { value, at: Date.now() }
+  // 读 KV 期间另一个请求可能已经写完；迟到的旧读取不能把本地版本倒退。
+  const latest = snapshotCache.get(env.KV)
+  if (latest && latest.value.revision > value.revision && (latest !== cached || Date.now() - latest.at < SNAPSHOT_CACHE_MS)) {
+    return latest.value
+  }
+  snapshotCache.set(env.KV, { value, at: Date.now() })
   return value
 }
 
-export async function writeSnapshot(env: RuntimeEnv, snapshot: Snapshot): Promise<Snapshot> {
-  const next: Snapshot = { ...snapshot, revision: snapshot.revision + 1 }
-  await env.KV.put(Keys.snapshot, JSON.stringify(next))
-  snapshotCache = { value: next, at: Date.now() }
-  return next
+/** 换号涉及多个 KV 键：在改凭证之前就检查快照写冲突，避免已经换号却返回冲突。 */
+export async function withSnapshotWrite<T>(
+  env: RuntimeEnv,
+  operation: (save: (snapshot: Snapshot) => Promise<Snapshot>) => Promise<T>,
+): Promise<T> {
+  if (snapshotWrites.has(env.KV)) throw new SnapshotConflict(snapshotCache.get(env.KV)?.value.revision ?? 0)
+  snapshotWrites.add(env.KV)
+  try {
+    return await operation(async (snapshot) => {
+      const next: Snapshot = { ...snapshot, revision: snapshot.revision + 1 }
+      await env.KV.put(Keys.snapshot, JSON.stringify(next))
+      snapshotCache.set(env.KV, { value: next, at: Date.now() })
+      return next
+    })
+  } finally {
+    snapshotWrites.delete(env.KV)
+  }
+}
+
+export function writeSnapshot(env: RuntimeEnv, snapshot: Snapshot): Promise<Snapshot> {
+  return withSnapshotWrite(env, (save) => {
+    const revision = snapshotCache.get(env.KV)?.value.revision ?? snapshot.revision
+    if (revision > snapshot.revision) throw new SnapshotConflict(revision)
+    return save(snapshot)
+  })
 }
 
 /** 测试用：清掉 isolate 内缓存（快照、面板保存的凭证、token） */
 export function resetSnapshotCache(): void {
-  snapshotCache = null
+  snapshotCache = new WeakMap()
   botConfigCache = null
   tokenMemory.clear()
 }

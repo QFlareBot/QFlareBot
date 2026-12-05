@@ -1,6 +1,7 @@
 import { PLUGIN_SCOPE, PluginDurableObject, type ScopedDurableObjectClass } from '@qqbot/sdk'
-import { describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createDurableContext, createScopedDurable, durableScope } from './durable.js'
+import { Keys, resetSnapshotCache, writeBotConfig } from './store.js'
 import { createEnv, createQQFetch } from './testing/mocks.js'
 
 /** 假命名空间：只记下拿到的 id，够验证 idFromName 与绑定选取 */
@@ -89,13 +90,15 @@ describe('durableScope + PluginDurableObject', () => {
 })
 
 describe('DurableContext.api（惰性初始化）', () => {
+  beforeEach(resetSnapshotCache)
   /** 数 KV 读次数：验证"构造时不读凭证" */
   function countingKV() {
-    const env = createEnv()
-    const counter = { reads: 0 }
+    const env = createEnv({ BOT_APPID: undefined, BOT_SECRET: undefined })
+    const counter = { reads: 0, credentials: 0 }
     const original = env.KV.get.bind(env.KV)
     ;(env.KV as unknown as { get: typeof original }).get = (...args: Parameters<typeof original>) => {
       counter.reads += 1
+      if (args[0] === Keys.botConfig) counter.credentials += 1
       return original(...args)
     }
     return { env, counter }
@@ -136,6 +139,7 @@ describe('DurableContext.api（惰性初始化）', () => {
 
   it('并发首次调用只初始化一次，凭证不随调用数线性读', async () => {
     const { env, counter } = countingKV()
+    await env.KV.put(Keys.botConfig, JSON.stringify({ appId: 'one', secret: 'secret' }))
     const qq = createQQFetch()
     const dctx = createDurableContext(env, 'agent', { fetchImpl: qq.fetchImpl })
 
@@ -145,9 +149,34 @@ describe('DurableContext.api（惰性初始化）', () => {
       dctx.api.sendMessage({ scene: 'c2c', id: 'u1' }, { text: 'c' }),
     ])
 
-    // 建客户端只读一次；token 缓存可能再读一次，但不该是三次
-    expect(counter.reads).toBeLessThanOrEqual(2)
+    expect(counter.credentials).toBe(1)
     expect(qq.sent).toHaveLength(3)
+  })
+
+  it('同一个 DO 能补配凭证、切换账号和更新同一账号的 Secret', async () => {
+    const env = createEnv({ BOT_APPID: undefined, BOT_SECRET: undefined })
+    const qq = createQQFetch()
+    const fetchImpl = vi.fn(qq.fetchImpl)
+    const api = createDurableContext(env, 'agent', { fetchImpl }).api
+    const send = () => api.sendMessage({ scene: 'c2c', id: 'u1' }, { text: 'hi' })
+
+    expect((await send()).ok).toBe(false)
+    const credentials = [
+      { appId: 'A', secret: 'first' },
+      { appId: 'B', secret: 'second' },
+      { appId: 'B', secret: 'rotated' },
+    ]
+    for (const bot of credentials) {
+      await writeBotConfig(env, bot)
+      expect((await send()).ok).toBe(true)
+      expect(api.appId).toBe(bot.appId)
+    }
+    const auth = fetchImpl.mock.calls.filter(([url]) => String(url).includes('getAppAccessToken'))
+    expect(auth.map(([, init]) => JSON.parse(String(init?.body)))).toEqual(
+      credentials.map(({ appId, secret }) => ({ appId, clientSecret: secret })),
+    )
+    const sends = fetchImpl.mock.calls.filter(([url]) => String(url).endsWith('/messages'))
+    expect(sends.map(([, init]) => new Headers(init?.headers).get('x-union-appid'))).toEqual(['A', 'B', 'B'])
   })
 
   it('appId 同步可读（插件可能拿它拼头像地址）', () => {

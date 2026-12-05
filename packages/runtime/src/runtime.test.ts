@@ -552,6 +552,20 @@ describe('admin', () => {
 })
 
 describe('scheduled', () => {
+  it('当前分钟没有插件任务时不读机器人凭证或快照', async () => {
+    const handler = vi.fn()
+    const runtime = createRuntime({ plugins: [definePlugin({
+      name: 'clock',
+      cron: [{ name: 'hourly', cron: '0 * * * *', handler }],
+    })] })
+    const env = createEnv({ BOT_APPID: undefined, BOT_SECRET: undefined, DB: undefined })
+    const get = vi.spyOn(env.KV, 'get')
+    const at = Date.UTC(2026, 8, 1, 12, 1)
+    await runtime.scheduled!({ scheduledTime: at } as ScheduledController, env, createExecutionContext())
+    expect(handler).not.toHaveBeenCalled()
+    expect(get).not.toHaveBeenCalled()
+  })
+
   it('按插件 cron 表达式分发', async () => {
     const ran: string[] = []
     const plugin = definePlugin({
@@ -1237,6 +1251,45 @@ describe('切换机器人', () => {
       appId: '111', userId: 'user-111', name: '机器人111', avatar: 'https://a/111',
     })
     expect(JSON.parse(env.KV.store.get('rt:bot_saved')!)[0]).toMatchObject({ appId: '222', userId: 'user-222' })
+  })
+
+  it('快照保存冲突时不切号；重试后保留其他设置并正确归档机器人资料', async () => {
+    const { env, call } = setup()
+    await call('PUT', '/bot', { appId: '111', secret: 'first' })
+    await call('PUT', '/bot', { appId: '222', secret: 'second' })
+    const before = new Map(env.KV.store)
+    const put = env.KV.put.bind(env.KV)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    vi.spyOn(env.KV, 'put').mockImplementationOnce(async (...args) => {
+      entered.resolve()
+      await resume.promise
+      await put(...args)
+    })
+    const settings = call('PATCH', '/snapshot', { safeMode: true })
+    await entered.promise
+    try {
+      expect((await call('POST', '/bot/switch', { appId: '111' })).status).toBe(409)
+      expect(env.KV.store).toEqual(before)
+    } finally {
+      resume.resolve()
+      await settings
+    }
+    expect((await call('POST', '/bot/switch', { appId: '111' })).status).toBe(200)
+    expect(await env.KV.get('rt:bot', 'json')).toMatchObject({ appId: '111' })
+    expect(await env.KV.get('rt:snapshot', 'json')).toMatchObject({ safeMode: true, bot: { appId: '111', userId: 'user-111' } })
+    expect(await env.KV.get('rt:bot_saved', 'json')).toEqual([expect.objectContaining({ appId: '222', userId: 'user-222' })])
+  })
+
+  it('新凭证写入失败时保留未标 AppID 的旧资料，后续快照保存可用', async () => {
+    const { env, call } = setup()
+    env.KV.store.set('rt:bot', JSON.stringify({ appId: '111', secret: 'first' }))
+    env.KV.store.set('rt:snapshot', JSON.stringify({ revision: 1, plugins: {}, bot: { userId: 'user-111', name: '原来的名字' } }))
+    const before = new Map(env.KV.store)
+    vi.spyOn(env.KV, 'put').mockRejectedValueOnce(new Error('KV unavailable'))
+    expect((await call('PUT', '/bot', { appId: '222', secret: 'second' })).status).toBe(500)
+    expect(env.KV.store).toEqual(before)
+    expect((await call('PATCH', '/snapshot', { safeMode: true })).status).toBe(200)
   })
 
   it('切换时鉴权失败（比如平台上重置了 AppSecret）：什么都不改', async () => {

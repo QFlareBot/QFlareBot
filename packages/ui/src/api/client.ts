@@ -112,7 +112,8 @@ export const api = {
   clearEvents: () => request<{ ok: true }>('DELETE', '/events'),
   /** 开启 / 续期 / 关闭实时调试；60 秒不续期服务端自己停 */
   live: (on: boolean, keepalive = false) => request<{ ok: true; until: number }>('POST', '/live', { on }, { keepalive }),
-  logs: (limit = 20, before?: number) => request<LogsResult>('GET', `/logs?limit=${limit}${before ? `&before=${before}` : ''}`),
+  logs: (limit = 20, before?: number, since?: number) =>
+    request<LogsResult>('GET', `/logs?limit=${limit}${before ? `&before=${before}` : ''}${since ? `&since=${since}` : ''}`),
   testEvent: (body: Record<string, unknown>) => request<TestEventResult>('POST', '/test-event', body),
   send: (scene: string, targetId: string, message: unknown) =>
     request<{ ok: boolean; result: { ok: boolean; status: number; messageId?: string; error?: string } }>('POST', '/send', { scene, targetId, message }),

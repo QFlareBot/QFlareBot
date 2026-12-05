@@ -10,6 +10,7 @@ import { createLogger, errorInfo } from './logger.js'
 import { PluginRegistry } from './registry.js'
 import { handlePluginRoute, PLUGIN_ROUTE_PREFIX } from './routes.js'
 import { RequestScope } from './scope.js'
+import { SnapshotConflict } from './store.js'
 import type { ResolvedOptions, RuntimeEnv, RuntimeOptions } from './types.js'
 import { handleWebhook } from './webhook.js'
 
@@ -90,6 +91,7 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
         }
         return await handlePluginRoute(request, scope, registry, logger)
       } catch (err) {
+        if (err instanceof SnapshotConflict) return json({ ok: false, error: err.message, revision: err.revision }, 409)
         logger.error('请求处理异常', { path: pathname, ...errorInfo(err) })
         return error('Internal Error', 500)
       }
@@ -97,8 +99,6 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
 
     /** 单一 Cron Trigger 按分钟触发，再按各插件声明的表达式分发 */
     async scheduled(event, env, execCtx) {
-      const scope = await RequestScope.create(env, execCtx, registry, resolved, logger)
-
       // 新的去重表是覆盖式的格子，不用清；这里只把升级前的旧去重表清空，清完就不再查
       execCtx.waitUntil(
         pruneSeenEvents(env, resolved.dedupeTtlSec)
@@ -112,19 +112,22 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
       // 「构建中」，24h 后还会被卡死收敛误标成失败。这里自己收敛（内部有节流与 in-flight 判空，
       // 没有进行中的构建时不产生任何网络请求）。安全模式下也要跑：它与插件无关。
       const adminDeps = { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION }
-      execCtx.waitUntil(syncBuildLedgerOnSchedule(scope, adminDeps))
+      execCtx.waitUntil(syncBuildLedgerOnSchedule({ env }, adminDeps))
       // 卸载的后半段：插件真的不在这份部署里了才删标记、按需再清数据（见 processPendingCleanups）。
       // 同样与插件无关，安全模式下也要跑
-      execCtx.waitUntil(processPendingCleanups(scope, adminDeps))
+      execCtx.waitUntil(processPendingCleanups({ env }, adminDeps))
 
-      if (scope.snapshot.safeMode) return
       const now = new Date(event.scheduledTime)
+      let scope: RequestScope | undefined
 
       for (const plugin of registry.all()) {
         const { name } = plugin.manifest
-        if (!isEnabled(scope.snapshot, name)) continue
         const jobs = plugin.manifest.cron.filter((j) => cronMatches(j.cron, now))
         if (!jobs.length) continue
+
+        scope ??= await RequestScope.create(env, execCtx, registry, resolved, logger)
+        if (scope.snapshot.safeMode) return
+        if (!isEnabled(scope.snapshot, name)) continue
 
         const def = await plugin.load()
         if (!def) continue

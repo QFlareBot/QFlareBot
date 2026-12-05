@@ -16,7 +16,8 @@ import type { RuntimeEnv } from './types.js'
 export const DISPATCH_KIND = 'dispatch'
 
 /** 分段边界（毫秒，相对查询终点）；最远 7 天是付费版的保留期 */
-const WINDOWS_MS = [1, 24, 168].map((h) => h * 3600_000)
+const HOUR_MS = 3600_000
+const WINDOWS_MS = [1, 24, 168].map((h) => h * HOUR_MS)
 const STATS_TTL_MS = 60_000
 /** 查询要扫整个账户的日志：日志量大的账户实测一次 5～12 秒 */
 const TIMEOUT_MS = 20_000
@@ -124,19 +125,22 @@ function toRecord(e: TelemetryEvent): EventRecord | null {
 /**
  * 最近的事件摘要，新的在前；`before` 为毫秒时间戳，翻页用。
  *
- * 由近到远分三段同时查：近的一段窗口小、基本不被抽样，远的只在近处凑不够时才用得上。
- * 一次查询要好几秒，排队查太慢，所以宁可多打两次接口。只有最后返回的记录里
- * 真有来自被抽样那一段的，才标 sampled
+ * 完整列表并发查询三个窗口。概览自动刷新可传最近一小时内的 since，
+ * 只查询从该毫秒开始的事件；返回实际使用的边界，供面板合并。翻页始终走完整查询。
  */
 export async function listDispatchLogs(
   env: RuntimeEnv,
   fetchImpl: typeof fetch,
-  options: { limit?: number; before?: number } = {},
-): Promise<{ events: EventRecord[]; sampled: boolean }> {
+  options: { limit?: number; before?: number; since?: number } = {},
+): Promise<{ events: Array<EventRecord & { sampled?: true }>; sampled: boolean; queriedUntil: number; queriedSince?: number }> {
   const limit = Math.min(200, Math.max(1, options.limit ?? 50))
   const end = options.before ?? Date.now()
+  const since = options.since
+  const incremental = options.before === undefined && since !== undefined && Number.isSafeInteger(since)
+    && since >= end - HOUR_MS && since <= end
+  const windows = incremental ? [end - since] : WINDOWS_MS
   const segments = await Promise.all(
-    WINDOWS_MS.map(async (far, i) => {
+    windows.map(async (far, i) => {
       const near = WINDOWS_MS[i - 1] ?? 0
       // 相邻两段错开 1 毫秒，翻页时也不带上 before 那一条本身
       const to = near === 0 && !options.before ? end : end - near - 1
@@ -159,7 +163,12 @@ export async function listDispatchLogs(
     .sort((a, b) => b.record.ts - a.record.ts)
     .filter(({ record }) => !seen.has(record.id) && seen.add(record.id))
     .slice(0, limit)
-  return { events: picked.map((p) => p.record), sampled: picked.some((p) => p.sampled) }
+  return {
+    events: picked.map(({ record, sampled }) => sampled ? { ...record, sampled: true } : record),
+    sampled: picked.some((p) => p.sampled),
+    queriedUntil: end,
+    ...(incremental ? { queriedSince: since } : {}),
+  }
 }
 
 async function fetchStats(env: RuntimeEnv, fetchImpl: typeof fetch): Promise<DispatchStats> {

@@ -13,6 +13,7 @@ import QSkeleton from '../components/ui/QSkeleton.vue'
 import { useConfirm } from '../composables/useConfirm.js'
 import { useStatus } from '../composables/useStatus.js'
 import { useToast } from '../composables/useToast.js'
+import { createOverviewLogReader } from '../lib/overviewLogs.js'
 
 /**
  * 每拉一次都是一次 Worker 请求加一次 D1 查询，开着不关的话 5 秒一次一天就是上万次（免费版每天 10 万次请求）；
@@ -44,11 +45,12 @@ const LIVE_RENEW_MS = 30_000
 const visible = () => document.visibilityState === 'visible'
 
 const logsLoading = ref(false)
-async function loadLogs() {
+const readLogs = createOverviewLogReader(api.logs)
+async function loadLogs(automatic = false) {
   if (logsLoading.value) return
   logsLoading.value = true
   try {
-    logs.value = await api.logs(20)
+    logs.value = await readLogs(automatic)
   } catch (e) {
     push(`读取事件失败：${(e as Error).message}`, 'error')
   } finally {
@@ -103,7 +105,7 @@ const timers: ReturnType<typeof setInterval>[] = []
 onMounted(() => {
   void loadLogs()
   timers.push(
-    setInterval(() => visible() && !live.value && void loadLogs(), LOG_POLL_MS),
+    setInterval(() => visible() && !live.value && void loadLogs(true), LOG_POLL_MS),
     setInterval(() => visible() && live.value && void loadLive(), LIVE_POLL_MS),
     setInterval(() => visible() && live.value && void api.live(true).catch(() => {}), LIVE_RENEW_MS),
   )

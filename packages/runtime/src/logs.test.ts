@@ -115,6 +115,28 @@ describe('listDispatchLogs', () => {
     expect(calls[0]!.body.timeframe.to - calls[0]!.body.timeframe.from).toBe(3600_000)
   })
 
+  it('自动刷新只查 since 起的一个窗口，并保留同一毫秒的不同事件与抽样标记', async () => {
+    const since = Date.now() - 60_000
+    const { fetchImpl, calls } = telemetry([{
+      events: { events: [logEvent(since, { id: 'a' }), logEvent(since, { id: 'b' })] },
+      statistics: { abr_level: 2 },
+    }])
+    const logs = await listDispatchLogs(env, fetchImpl, { since, limit: 20 })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.body.timeframe).toEqual({ from: since, to: logs.queriedUntil })
+    expect(logs).toMatchObject({ queriedSince: since, sampled: true, events: [{ id: 'a', sampled: true }, { id: 'b', sampled: true }] })
+  })
+
+  it('过期、未来的 since 和历史翻页都走完整查询', async () => {
+    const now = Date.now()
+    for (const options of [{ since: now - 3601_000 }, { since: now + 5000 }, { since: now - 60_000, before: now }]) {
+      const { fetchImpl, calls } = telemetry([])
+      const result = await listDispatchLogs(env, fetchImpl, options)
+      expect(result.queriedSince).toBeUndefined()
+      expect(calls).toHaveLength(3)
+    }
+  })
+
   it('只有返回的记录来自被抽样的那段时才标 sampled', async () => {
     const sampledFar = () => ({ events: { events: [logEvent(1, { id: 'old' })] }, statistics: { abr_level: 10 } })
     const enough = telemetry([{ events: { events: [logEvent(900, { id: 'a' })] } }, { events: { events: [] } }, sampledFar()])

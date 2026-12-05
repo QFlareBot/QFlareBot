@@ -8,7 +8,7 @@ import { error, json, readJson } from './http.js'
 import { liveManifestHash } from './managedPlugins.js'
 import {
   insertInstall,
-  listInstalls,
+  listInFlightInstalls,
   listManifestPlugins,
   manifestHash,
   markPendingBuilding,
@@ -39,7 +39,7 @@ export async function buildAfterChange(
   if (db) {
     const live = await liveManifestHash(deps.registry)
     if (live !== null && live === hash) {
-      const building = (await listInstalls(db, 50)).some((r) => r.status === 'building')
+      const building = (await listInFlightInstalls(db)).some((r) => r.status === 'building')
       if (!building) {
         await settlePendingInstalls(db)
         return { skipped: true, reason: '插件清单已与线上部署一致，不需要构建' }
@@ -54,7 +54,7 @@ export const BUILD_DEFERRED: BuildResponse = { skipped: true, reason: '按请求
 
 // ---------- 构建触发与账本 ----------
 
-export function buildsApi(scope: RequestScope, deps: AdminDeps): CloudflareBuildsApi | null {
+export function buildsApi(scope: Pick<RequestScope, 'env'>, deps: AdminDeps): CloudflareBuildsApi | null {
   const { CF_ACCOUNT_ID, CF_BUILDS_TOKEN } = scope.env
   if (!CF_ACCOUNT_ID || !CF_BUILDS_TOKEN) return null
   return new CloudflareBuildsApi({ accountId: CF_ACCOUNT_ID, apiToken: CF_BUILDS_TOKEN, fetchImpl: deps.options.fetchImpl })
@@ -65,7 +65,7 @@ interface BuildTargets {
   triggerUuid: string
 }
 
-async function readCachedTargets(scope: RequestScope): Promise<BuildTargets | null> {
+async function readCachedTargets(scope: Pick<RequestScope, 'env'>): Promise<BuildTargets | null> {
   try {
     const cached = await scope.env.KV.get(Keys.cfBuildTargets, 'json')
     if (typeof cached === 'object' && cached !== null) {
@@ -111,7 +111,7 @@ function triggerConfigVersion(marker: string | null): number {
 async function ensureTriggerConfigured(
   api: CloudflareBuildsApi,
   targets: BuildTargets,
-  scope: RequestScope,
+  scope: Pick<RequestScope, 'env'>,
   deps: AdminDeps,
 ): Promise<void> {
   // 只用默认域名：它直连 Cloudflare 边缘、不依赖用户的 DNS。
@@ -163,7 +163,7 @@ async function clearCachedTargets(scope: RequestScope): Promise<void> {
  * 引导流程不必再教用户 curl 两个 API。
  * 返回 null 表示缺 CF_ACCOUNT_ID / CF_BUILDS_TOKEN；其余失败抛带指引的 Error。
  */
-export async function resolveBuildTargets(scope: RequestScope, deps: AdminDeps): Promise<BuildTargets | null> {
+export async function resolveBuildTargets(scope: Pick<RequestScope, 'env'>, deps: AdminDeps): Promise<BuildTargets | null> {
   const { CF_WORKER_TAG, CF_TRIGGER_UUID } = scope.env
   const api = buildsApi(scope, deps)
   // 目标写死在 env 里也要补构建配置——写死的是「哪个 trigger」，不是「trigger 里配了什么」

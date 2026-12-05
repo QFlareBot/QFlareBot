@@ -8,6 +8,7 @@ import { buildsApi, resolveBuildTargets } from './buildTrigger.js'
 import { error, json } from './http.js'
 import {
   clearPluginBuildErrors,
+  listInFlightInstalls,
   listInstalls,
   updateInstallById,
   updateInstallByBuildUuid,
@@ -38,7 +39,7 @@ function buildToInstallState(build: BuildRecord): { status: InstallRecord['statu
 async function syncBuildLedger(
   db: D1Database,
   rows: InstallRecord[],
-  scope: RequestScope,
+  scope: Pick<RequestScope, 'env'>,
   deps: AdminDeps,
 ): Promise<string | null> {
   const api = buildsApi(scope, deps)
@@ -165,19 +166,19 @@ const LEDGER_SYNC_INTERVAL_MS = 3 * 60 * 1000
  * Cron 里的账本同步。只有账本里真有「要问 Cloudflare」的记录才会走到网络，
  * 并用 KV 时间戳节流——否则每分钟一次 cron 会把 Builds API 打成 1440 次/天。
  */
-export async function syncBuildLedgerOnSchedule(scope: RequestScope, deps: AdminDeps): Promise<void> {
+export async function syncBuildLedgerOnSchedule(scope: Pick<RequestScope, 'env'>, deps: AdminDeps): Promise<void> {
   const db = scope.env.DB
   if (!db) return
   try {
-    const rows = await listInstalls(db, 50)
-    if (!rows.some(inFlight)) return
+    const rows = await listInFlightInstalls(db)
+    if (!rows.length) return
 
     // 要问 Cloudflare 的只有带 build_uuid 的进行中记录，而且得配了 Builds 凭证（syncBuildLedger 同样据此决定联不联网）。
     // 只剩没有 build_uuid 的 pending 时——构建 token 没配、构建触发失败、`build: false` 之后没再构建——
     // 联网也没东西可问，只做 24 小时收敛：纯 D1，不碰 KV。以前这时照样先写节流时间戳，
     // 每 3 分钟一次、一天白写约 480 次 KV，一直写到 24 小时后记录被收敛。
     const canAsk = !!(scope.env.CF_ACCOUNT_ID && scope.env.CF_BUILDS_TOKEN)
-    if (!canAsk || !rows.some((r) => r.buildUuid && inFlight(r))) {
+    if (!canAsk || !rows.some((r) => r.buildUuid)) {
       await settleStaleRecords(db, rows)
       return
     }
@@ -197,7 +198,8 @@ export async function syncBuildLedgerOnSchedule(scope: RequestScope, deps: Admin
 export async function listBuildsStatus(scope: RequestScope, deps: AdminDeps): Promise<Response> {
   const db = await requireDb(scope)
   if (!db) return error('未绑定 D1，无安装记录', 503)
+  const active = await listInFlightInstalls(db)
+  const syncError = active.length ? await syncBuildLedger(db, active, scope, deps) : null
   const rows = await listInstalls(db, 50)
-  const syncError = await syncBuildLedger(db, rows, scope, deps)
   return json({ ok: true, builds: rows, ...(syncError ? { syncError } : {}) })
 }

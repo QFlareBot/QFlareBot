@@ -48,10 +48,11 @@ const SCHEMA = [
 
 /**
  * 开着实时调试才写：先把序号加一，再按新序号写进对应格子。两条放进同一个 batch（D1 当事务执行），
- * 并发的事件拿到的序号不会重复。没开时两条都改动 0 行，不花写入额度，也不用先单独读一次开关
+ * 并发的事件拿到的序号不会重复。LIMIT changes() 取同一事务里上一条 UPDATE 的改动数（0 或 1），
+ * 分发完成时租约已关闭或过期就跳过 SELECT，省去一次状态行读取。
  */
 const BUMP_SQL = `UPDATE ${STATE_TABLE} SET seq = seq + 1 WHERE id = 1 AND until > ?`
-const INSERT_SQL = `INSERT INTO ${TABLE} (slot, seq, ${COLUMNS.join(', ')}) SELECT seq % ${LIVE_SLOTS}, seq, ${COLUMNS.map(() => '?').join(', ')} FROM ${STATE_TABLE} WHERE id = 1 AND until > ? ON CONFLICT(slot) DO UPDATE SET seq = excluded.seq, ${COLUMNS.map((c) => `${c} = excluded.${c}`).join(', ')}`
+const INSERT_SQL = `INSERT INTO ${TABLE} (slot, seq, ${COLUMNS.join(', ')}) SELECT seq % ${LIVE_SLOTS}, seq, ${COLUMNS.map(() => '?').join(', ')} FROM ${STATE_TABLE} WHERE id = 1 AND until > ? LIMIT changes() ON CONFLICT(slot) DO UPDATE SET seq = excluded.seq, ${COLUMNS.map((c) => `${c} = excluded.${c}`).join(', ')}`
 
 let schemaReady: Promise<void> | null = null
 

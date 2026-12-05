@@ -3,7 +3,7 @@
  * 省掉每个请求的 KV 读。要守住的是缓存不能让换号后的请求用上旧凭证、旧 token。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { kvTokenCache, readStoredBotConfig, resetSnapshotCache, writeBotConfig } from './store.js'
+import { kvTokenCache, readSnapshot, readStoredBotConfig, resetSnapshotCache, writeBotConfig, writeSnapshot } from './store.js'
 import { createKV } from './testing/mocks.js'
 import type { RuntimeEnv } from './types.js'
 
@@ -24,6 +24,18 @@ const now = () => Math.floor(Date.now() / 1000)
 
 beforeEach(() => resetSnapshotCache())
 afterEach(() => vi.useRealTimers())
+
+it('迟到的 KV 读取保留读取期间已经提交的快照', async () => {
+  const { env, kv } = countingEnv()
+  let finishRead!: (value: unknown) => void
+  const read = new Promise<unknown>((resolve) => { finishRead = resolve })
+  vi.spyOn(kv, 'get').mockImplementationOnce(() => read as ReturnType<typeof kv.get>)
+  const pending = readSnapshot(env, true)
+  const current = await writeSnapshot(env, { revision: 0, plugins: {}, safeMode: true })
+  finishRead({ revision: 0, plugins: {} })
+  expect(await pending).toEqual(current)
+  expect(await readSnapshot(env)).toEqual(current)
+})
 
 describe('面板保存的凭证（rt:bot）', () => {
   it('10 秒内只读一次 KV，没配凭证（null）也缓存', async () => {

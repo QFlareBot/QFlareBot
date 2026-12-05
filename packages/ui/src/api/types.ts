@@ -129,7 +129,15 @@ export interface EventRecord {
 
 /** GET /logs：从 Workers Logs 查的事件摘要；设置里没开「日志里记录消息正文」时 content 为空 */
 export type LogsResult =
-  | { ok: true; available: true; events: EventRecord[]; sampled: boolean }
+  | {
+      ok: true
+      available: true
+      events: Array<EventRecord & { sampled?: true }>
+      sampled: boolean
+      /** 老服务端省略查询边界。queriedSince 只出现在增量结果中。 */
+      queriedUntil?: number
+      queriedSince?: number
+    }
   | { ok: true; available: false; reason: 'no-token' | 'no-permission' | 'error'; message: string; events: EventRecord[] }
 
 export interface MatchRecord {

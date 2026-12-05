@@ -35,6 +35,7 @@ import {
   readSavedBots,
   readSnapshot,
   readStoredBotConfig,
+  withSnapshotWrite,
   writeBotConfig,
   writeSavedBots,
   writeSnapshot,
@@ -132,45 +133,19 @@ function fakePayload(body: Record<string, unknown>): WebhookPayload {
   }
 }
 
-/**
- * 向 QQ 换 token 验证后设为当前机器人；成功返回 null，失败返回给面板的错误文案。
- * 换成另一个 AppID 时，原来那个连同资料存进「已保存」列表，之后可一键切回；新的这个若在列表里就移出来。
- */
+/** 验证凭证并取机器人资料后，再一起更新面板保存的账号与归档。 */
 async function saveBotCredentials(scope: RequestScope, deps: AdminDeps, appId: string, secret: string): Promise<string | null> {
+  const options = { appId, secret, fetchImpl: deps.options.fetchImpl }
+  const tokenProvider = createTokenProvider(options)
   try {
-    await createTokenProvider({ appId, secret, fetchImpl: deps.options.fetchImpl }).get()
+    await tokenProvider.get()
   } catch (err) {
     return `QQ 开放平台鉴权失败：${(err as Error).message}`
   }
-  const [previous, saved, before] = await Promise.all([
-    // 绕过 isolate 缓存：别的 isolate 刚换过号的话，缓存里还是更早那个，存档就漏了当前这个
-    readStoredBotConfig(scope.env, true),
-    readSavedBots(scope.env),
-    readSnapshot(scope.env, true),
-  ])
-  const reused = saved.find((b) => b.appId === appId)
-  const archive = previous && previous.appId !== appId ? previous : null
-  await writeBotConfig(scope.env, { appId, secret })
-  if (reused || archive) {
-    const rest = saved.filter((b) => b.appId !== appId && b.appId !== archive?.appId)
-    if (archive) {
-      const profile = profileOf(before, archive.appId)
-      rest.unshift({
-        ...archive,
-        ...(profile?.userId ? { userId: profile.userId } : {}),
-        ...(profile?.name ? { name: profile.name } : {}),
-        ...(profile?.avatar ? { avatar: profile.avatar } : {}),
-        savedAt: Date.now(),
-      })
-    }
-    await writeSavedBots(scope.env, rest)
-  }
-  // 顺手拉一次机器人资料存进快照，运行时经 session.botName/botAvatar 下发，零额外 API。
-  // 拉取失败不影响凭证保存：退回列表里存着的资料，都没有就清空，免得换号后还挂着上一个机器人的名字。
+
   let profile: Snapshot['bot']
   try {
-    const client = new QQBotClient({ appId, secret, fetchImpl: deps.options.fetchImpl })
-    const me = await client.me()
+    const me = await new QQBotClient({ ...options, tokenProvider }).me()
     profile = {
       appId,
       ...(typeof me.id === 'string' && me.id ? { userId: me.id } : {}),
@@ -179,15 +154,43 @@ async function saveBotCredentials(scope: RequestScope, deps: AdminDeps, appId: s
     }
   } catch (err) {
     deps.logger.warn('拉取机器人资料失败，用户 ID、名称或头像可能缺失', { error: (err as Error).message })
-    // 换了号就不能用 profileOf(before, appId)：老快照没标 appId，会把上一个的资料认成这个的
-    profile = reused
+  }
+
+  const { env } = scope
+  // 先拿快照写锁：冲突时凭证和归档都没动。锁内只访问 KV，QQ 请求已完成。
+  return withSnapshotWrite(env, async (save) => {
+    const [previous, saved, before] = await Promise.all([
+      readStoredBotConfig(env, true),
+      readSavedBots(env),
+      readSnapshot(env, true),
+    ])
+    const reused = saved.find((b) => b.appId === appId)
+    const archive = previous && previous.appId !== appId ? previous : null
+    // 换号时只恢复目标账号的归档；老快照没有 appId，它的资料仍属于换下来的账号。
+    profile ??= reused
       ? { appId, ...(reused.userId ? { userId: reused.userId } : {}), name: reused.name ?? '', avatar: reused.avatar ?? '' }
       : archive ? undefined : profileOf(before, appId)
-  }
-  const { bot: current, ...snapshot } = await readSnapshot(scope.env, true)
-  if (JSON.stringify(current) !== JSON.stringify(profile)) await writeSnapshot(scope.env, profile ? { ...snapshot, bot: profile } : snapshot)
-  deps.logger.info('机器人凭证已更新', { appId, ...(archive ? { archived: archive.appId } : {}) })
-  return null
+
+    await writeBotConfig(env, { appId, secret })
+    if (reused || archive) {
+      const rest = saved.filter((b) => b.appId !== appId && b.appId !== archive?.appId)
+      if (archive) {
+        const oldProfile = profileOf(before, archive.appId)
+        rest.unshift({
+          ...archive,
+          ...(oldProfile?.userId ? { userId: oldProfile.userId } : {}),
+          ...(oldProfile?.name ? { name: oldProfile.name } : {}),
+          ...(oldProfile?.avatar ? { avatar: oldProfile.avatar } : {}),
+          savedAt: Date.now(),
+        })
+      }
+      await writeSavedBots(env, rest)
+    }
+    const { bot: current, ...snapshot } = before
+    if (JSON.stringify(current) !== JSON.stringify(profile)) await save(profile ? { ...snapshot, bot: profile } : snapshot)
+    deps.logger.info('机器人凭证已更新', { appId, ...(archive ? { archived: archive.appId } : {}) })
+    return null
+  })
 }
 
 type BotApi = NonNullable<RequestScope['api']>
@@ -302,7 +305,7 @@ function restoreSnapshot(registry: PluginRegistry, incoming: Snapshot, current: 
  * GET  /admin/events?limit&before   实时调试记下的事件（带正文，最多 50 条）
  * DELETE /admin/events              清空实时调试记录
  * POST /admin/live                  { on } 开启 / 续期 / 关闭实时调试；开着时事件才写进 D1，60 秒不续期自动停
- * GET  /admin/logs?limit&before     从 Workers Logs 查最近事件的分发摘要（设置里开了 logContent 才带正文）；
+ * GET  /admin/logs?limit&before     从 Workers Logs 查最近事件的分发摘要；自动刷新可传 since 查近期变化
  *                                   查不了时 available: false 并给出 reason（no-token / no-permission / error）
  * POST /admin/test-event            注入模拟事件（消息或按键点击）并返回插件的出站动作（不真正发送）
  * POST /admin/send                  以机器人身份真实发送一条主动消息 { scene, targetId, message }
@@ -451,9 +454,10 @@ export async function handleAdmin(request: Request, scope: RequestScope, deps: A
   if (sub === '/logs' && method === 'GET') {
     const limit = Number(url.searchParams.get('limit')) || 50
     const before = Number(url.searchParams.get('before')) || undefined
+    const since = Number(url.searchParams.get('since')) || undefined
     try {
-      const { events, sampled } = await listDispatchLogs(scope.env, deps.options.fetchImpl, { limit, ...(before ? { before } : {}) })
-      return json({ ok: true, available: true, events, sampled })
+      const logs = await listDispatchLogs(scope.env, deps.options.fetchImpl, { limit, ...(before ? { before } : {}), ...(since ? { since } : {}) })
+      return json({ ok: true, available: true, ...logs })
     } catch (err) {
       if (!(err instanceof LogsUnavailable)) throw err
       return json({ ok: true, available: false, reason: err.reason, message: err.message, events: [] })

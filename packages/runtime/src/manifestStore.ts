@@ -5,6 +5,8 @@ const TABLE_PLUGINS = 'rt_manifest_plugins'
 const TABLE_INSTALLS = 'rt_installs'
 const TABLE_CLEANUPS = 'rt_pending_cleanups'
 const TABLE_RETIRED_DO = 'rt_retired_do_classes'
+const IN_FLIGHT = "status IN ('pending', 'building')"
+const INSTALL_FIELDS = 'id, action, name, source, manifest_hash, build_uuid, cf_status, status, commit_hash, error, ts'
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS ${TABLE_PLUGINS} (
@@ -27,6 +29,7 @@ const SCHEMA = [
     error TEXT,
     ts INTEGER NOT NULL
   )`,
+  `CREATE INDEX IF NOT EXISTS rt_installs_in_flight_ts ON ${TABLE_INSTALLS}(ts DESC) WHERE ${IN_FLIGHT}`,
   // 卸载的后半段：等插件真的不在部署里了再收尾（见 uninstall.ts 的 processPendingCleanups）
   `CREATE TABLE IF NOT EXISTS ${TABLE_CLEANUPS} (
     name TEXT PRIMARY KEY,
@@ -78,7 +81,7 @@ async function migratePluginColumns(db: D1Database): Promise<void> {
 let schemaReady: Promise<void> | null = null
 
 function ensureSchema(db: D1Database): Promise<void> {
-  // D1 的 exec 按行拆语句：每条压成一行、三条一次发过去，新 isolate 上建表只要一次往返
+  // D1 的 exec 按行拆语句：每条压成一行，建表和索引只要一次往返
   schemaReady ??= (async () => {
     await db.exec(SCHEMA.map((stmt) => stmt.replace(/\n\s*/g, ' ')).join('\n'))
     await migratePluginColumns(db)
@@ -397,13 +400,29 @@ export async function attachBuildError(db: D1Database, buildUuid: string, messag
 export async function listInstalls(db: D1Database, limit = 50): Promise<InstallRecord[]> {
   await ensureSchema(db)
   const { results } = await db
-    .prepare(
-      `SELECT id, action, name, source, manifest_hash, build_uuid, cf_status, status, commit_hash, error, ts
-       FROM ${TABLE_INSTALLS} ORDER BY ts DESC LIMIT ?`,
-    )
+    .prepare(`SELECT ${INSTALL_FIELDS} FROM ${TABLE_INSTALLS} ORDER BY ts DESC LIMIT ?`)
     .bind(Math.min(200, Math.max(1, limit)))
     .all<Record<string, unknown>>()
   return results.map(rowToInstall)
+}
+
+/** 同步和构建决策覆盖账本里所有在途记录，面板的历史展示条数单独限制。 */
+export async function listInFlightInstalls(db: D1Database): Promise<InstallRecord[]> {
+  await ensureSchema(db)
+  const { results } = await db
+    .prepare(`SELECT ${INSTALL_FIELDS} FROM ${TABLE_INSTALLS} WHERE ${IN_FLIGHT} ORDER BY ts DESC`)
+    .all<Record<string, unknown>>()
+  return results.map(rowToInstall)
+}
+
+/** 构建机按自己的 UUID 对照触发时的清单，包括已记为终态的构建。 */
+export async function getTriggeredBuild(db: D1Database, buildUuid: string): Promise<InstallRecord | null> {
+  await ensureSchema(db)
+  const row = await db
+    .prepare(`SELECT ${INSTALL_FIELDS} FROM ${TABLE_INSTALLS} WHERE action = 'build' AND build_uuid = ? ORDER BY ts DESC LIMIT 1`)
+    .bind(buildUuid)
+    .first<Record<string, unknown>>()
+  return row ? rowToInstall(row) : null
 }
 
 /**

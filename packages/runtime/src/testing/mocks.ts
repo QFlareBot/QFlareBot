@@ -356,6 +356,11 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
           const results = [...installs.values()].sort((a, b) => (b.ts as number) - (a.ts as number)).slice(0, limit)
           return { results } as { results: T[] }
         }
+        if (sql.includes("FROM rt_installs WHERE status IN ('pending', 'building') ORDER BY ts DESC")) {
+          const results = [...installs.values()].filter((r) => r.status === 'pending' || r.status === 'building')
+            .sort((a, b) => (b.ts as number) - (a.ts as number))
+          return { results } as { results: T[] }
+        }
         if (sql.startsWith('SELECT DISTINCT name FROM rt_installs WHERE name IS NOT NULL')) {
           const names = new Set([...installs.values()].map((r) => r.name).filter((n) => n !== null && n !== undefined))
           return { results: [...names].map((name) => ({ name })) } as { results: T[] }
@@ -365,6 +370,10 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
       async first<T>() {
         const count = /^SELECT COUNT\(\*\) AS n FROM (\w+)$/.exec(sql)
         if (count) return { n: tables.get(count[1]!) ?? 0 } as T
+        if (sql.includes("FROM rt_installs WHERE action = 'build' AND build_uuid = ?")) {
+          const matches = [...installs.values()].filter((r) => r.action === 'build' && r.build_uuid === params[0])
+          return (matches.sort((a, b) => (b.ts as number) - (a.ts as number))[0] ?? null) as T | null
+        }
         if (sql.includes('WHERE name = ?')) {
           return (plugins.get(params[0] as string) ?? null) as T | null
         }

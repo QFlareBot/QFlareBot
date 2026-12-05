@@ -16,7 +16,7 @@ import { createLogger } from './logger.js'
 import { refIndexes } from './refIndex.js'
 import { kvTokenCache, readBotConfig } from './store.js'
 import { unavailableApi } from './unavailableApi.js'
-import type { RuntimeEnv } from './types.js'
+import type { BotConfig, RuntimeEnv } from './types.js'
 
 /** 给 DO 类挂上作用域工厂并原样返回；投影入口在重导出时调用 */
 export function durableScope<T>(Impl: T, pluginName: string): T {
@@ -63,16 +63,20 @@ export function createDurableContext(
  * 等它上面的方法被调用时再转发。这样 `api.group.mute(...)` 也能用。
  */
 function lazyBotApi(env: RuntimeEnv, fetchImpl?: typeof fetch): BotApi {
-  let clientPromise: Promise<BotApi> | null = null
+  let current: { bot: BotConfig | null; api: BotApi } | undefined
+  let checking: Promise<BotApi> | undefined
 
   const ensure = (): Promise<BotApi> => {
-    // 并发首次调用只读一次凭证
-    clientPromise ??= buildBotApi(env, fetchImpl).catch((error: unknown) => {
-      // 建失败不缓存，下次重试——否则一次 KV 抖动会让这个 DO 实例永远拿不到 api
-      clientPromise = null
-      throw error
-    })
-    return clientPromise
+    // 每次调用都取当前配置（readBotConfig 自带短期缓存），并发调用合用一次检查。
+    checking ??= readBotConfig(env)
+      .then((bot) => {
+        if (!current || current.bot?.appId !== bot?.appId || current.bot?.secret !== bot?.secret) {
+          current = { bot, api: bot ? buildBotApi(env, bot, fetchImpl) : unavailableApi() }
+        }
+        return current.api
+      })
+      .finally(() => { checking = undefined })
+    return checking
   }
 
   // 每个方法都转发到真实 client；`group` 走另一个代理
@@ -103,19 +107,15 @@ function lazyBotApi(env: RuntimeEnv, fetchImpl?: typeof fetch): BotApi {
     get: (_target, prop) => {
       if (prop === 'then') return undefined
       if (prop === 'appId') {
-        // 同步字段：没配置时给空串，避免插件读它就炸
-        return env.BOT_APPID ?? ''
+        // 同步字段：面板凭证在第一次异步调用后可用。
+        return current?.bot?.appId ?? env.BOT_APPID ?? ''
       }
       return methodProxy([String(prop)])
     },
   })
 }
 
-/** 真正建客户端。凭证读取与 Worker 侧共用同一个缓存，所以换号后行为一致 */
-async function buildBotApi(env: RuntimeEnv, fetchImpl?: typeof fetch): Promise<BotApi> {
-  const bot = await readBotConfig(env)
-  if (!bot) return unavailableApi()
-
+function buildBotApi(env: RuntimeEnv, bot: BotConfig, fetchImpl?: typeof fetch): BotApi {
   return new QQBotClient({
     appId: bot.appId,
     secret: bot.secret,

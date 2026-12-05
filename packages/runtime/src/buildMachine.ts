@@ -4,9 +4,8 @@
  */
 import { requireDb } from './adminDb.js'
 import { authenticate, bearerOf, constantTimeEqual } from './auth.js'
-import { inFlight } from './buildLedger.js'
 import { error, json, readJson } from './http.js'
-import { attachBuildError, listInstalls, listManifestPlugins, listRetiredDoClasses, manifestHash, setPluginBuildError } from './manifestStore.js'
+import { attachBuildError, getTriggeredBuild, listInFlightInstalls, listManifestPlugins, listRetiredDoClasses, manifestHash, setPluginBuildError } from './manifestStore.js'
 import type { RequestScope } from './scope.js'
 
 /**
@@ -42,11 +41,10 @@ export async function handleBuildManifest(request: Request, scope: RequestScope)
   // 触发这次构建的账本记录（推送触发的构建没有对应记录，返回 null）。构建机据此对照
   // 「触发时的清单」与「实际构建的清单」——不一致只告警、不阻断：并发装两个插件本来就会这样，
   // 收敛到最新是设计语义，把它做成构建失败只会让正常操作无故炸掉。
-  const recent = await listInstalls(db, 50)
   const buildUuid = request.headers.get('x-build-uuid')?.trim()
   const pending = buildUuid
-    ? recent.find((r) => r.action === 'build' && r.buildUuid === buildUuid)
-    : recent.find(inFlight)
+    ? await getTriggeredBuild(db, buildUuid)
+    : (await listInFlightInstalls(db))[0]
   return json({
     ok: true,
     hash,

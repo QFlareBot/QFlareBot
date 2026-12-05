@@ -461,7 +461,7 @@ describe('自部署触发与状态同步', () => {
       env,
       createExecutionContext(),
     )
-    // 连 trigger 自配置都不该被触发：整条路径在 listInstalls 判空时就返回了
+    // 在途查询返回空时，连 trigger 自配置都不该被触发。
     expect(triggerWrites).toEqual([])
   })
 
@@ -1020,6 +1020,40 @@ async function ledger(call: ReturnType<typeof setup>['call']) {
   const res = await call('/admin/builds', { headers: { authorization: `Bearer ${ADMIN}` } })
   return ((await res.json()) as { builds: Array<{ action: string; name: string | null; status: string; buildUuid: string | null; error: string | null }> }).builds
 }
+
+describe('账本第 50 条以前的在途构建', () => {
+  async function fillRecentHistory(db: ReturnType<typeof createManifestD1>) {
+    for (let i = 0; i < 50; i++) {
+      await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'recent', status: 'ok' }, Date.now() + i)
+    }
+  }
+
+  it.each(['Cron', '面板'])('%s 同步全部在途构建，面板仍只返回最近 50 条', async (caller) => {
+    const { call, runtime, env, db, admin } = setup()
+    const record = await insertInstall(db, {
+      action: 'build', name: null, source: null, manifestHash: 'old', status: 'building', buildUuid: 'build-9',
+    }, Date.now() - 60_000)
+    await fillRecentHistory(db)
+    const manifest = async (headers: Record<string, string>) =>
+      (await (await call('/admin/build-manifest', { headers })).json()) as { pendingBuild: { hash: string } | null }
+
+    expect((await manifest(admin)).pendingBuild?.hash).toBe('old')
+    if (caller === 'Cron') await cronTick(runtime, env)
+    else expect(await ledger(call)).toHaveLength(50)
+    expect(db.installs.get(record.id)).toMatchObject({ status: 'ok', cf_status: 'success' })
+    // 老构建脚本没带 UUID 的时候只看在途；带了 UUID 就精确找到，构建已结束也能对照原来的哈希。
+    expect((await manifest(admin)).pendingBuild).toBeNull()
+    expect((await manifest({ ...admin, 'x-build-uuid': 'build-9' })).pendingBuild?.hash).toBe('old')
+  })
+
+  it('清单恢复到线上版本时，仍为尚未结束的早期构建触发后续构建', async () => {
+    const { call, db, admin } = setup()
+    await install(call, { source: HELLO })
+    await fillRecentHistory(db)
+    const res = await call('/admin/manifest/plugins/hello', { method: 'DELETE', headers: admin })
+    expect(await res.json()).toMatchObject({ build: { buildUuid: 'build-9' } })
+  })
+})
 
 describe('GET /admin/manifest/plugins：D1 清单与线上的对照', () => {
   it('没上线的插件列出来、能卸载；清单回到与线上一致时不白跑构建', async () => {

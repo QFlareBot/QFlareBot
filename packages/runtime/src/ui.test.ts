@@ -153,7 +153,7 @@ describe('PATCH /admin/snapshot 只改设置字段', () => {
         createExecutionContext(),
       )
     const stored = async () => JSON.parse((await env.KV.get('rt:snapshot')) ?? '{}') as Record<string, unknown>
-    return { patch, stored }
+    return { env, patch, stored }
   }
 
   it('在最新快照上合并：别处保存的插件配置不会被盖掉，null 清掉字段', async () => {
@@ -172,6 +172,39 @@ describe('PATCH /admin/snapshot 只改设置字段', () => {
     expect((await patch({ admins: 'u2' })).status).toBe(400)
     expect((await patch({ safeMode: 'yes', admins: ['u2'] })).status).toBe(400)
     expect(await stored()).toMatchObject({ revision: 3, admins: ['u1'] })
+  })
+
+  it('同一实例重叠保存会返回冲突；重试时保留先保存的字段', async () => {
+    const { env, patch, stored } = await setup()
+    const put = env.KV.put.bind(env.KV)
+    let entered!: () => void
+    let release!: () => void
+    const started = new Promise<void>((resolve) => { entered = resolve })
+    const pending = new Promise<void>((resolve) => { release = resolve })
+    vi.spyOn(env.KV, 'put').mockImplementationOnce(async (...args) => {
+      entered()
+      await pending
+      await put(...args)
+    })
+
+    const first = patch({ expectedRevision: 3, safeMode: true })
+    await started
+    try {
+      expect((await patch({ expectedRevision: 3, logContent: true })).status).toBe(409)
+    } finally {
+      release()
+    }
+    expect((await first).status).toBe(200)
+    expect((await patch({ logContent: true })).status).toBe(200)
+    expect(await stored()).toMatchObject({ revision: 5, safeMode: true, logContent: true })
+  })
+
+  it('KV 写失败后可以重新保存', async () => {
+    const { env, patch, stored } = await setup()
+    vi.spyOn(env.KV, 'put').mockRejectedValueOnce(new Error('KV unavailable'))
+    expect((await patch({ logContent: true })).status).toBe(500)
+    expect((await patch({ expectedRevision: 3, safeMode: true })).status).toBe(200)
+    expect(await stored()).toMatchObject({ revision: 4, safeMode: true })
   })
 
   it('带了 expectedRevision 且对不上：409，不写', async () => {
@@ -250,6 +283,37 @@ describe('事件记录', () => {
     await runtime.fetch!(await signedRequest(`${BASE}/webhook`, groupMessagePayload(content, id)), env, ctx)
     await ctx.flush()
   }
+
+  it.each([true, false])('消息处理期间把实时调试切到 %s，按完成时的状态记录', async (on) => {
+    const env = createEnv()
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    const slow = definePlugin({
+      name: 'slow',
+      version: '1.0.0',
+      commands: {
+        async slow() {
+          entered.resolve()
+          await resume.promise
+        },
+      },
+    })
+    const runtime = createRuntime({ plugins: [slow], fetchImpl: qqFetch })
+    const toggle = (enabled: boolean) => runtime.fetch!(new Request(`${BASE}/admin/live`, {
+      method: 'POST', headers: admin, body: JSON.stringify({ on: enabled }),
+    }), env, createExecutionContext())
+
+    expect((await toggle(!on)).status).toBe(200)
+    const delivery = deliver(runtime, env, '/slow', 'in-flight')
+    await entered.promise
+    try {
+      expect((await toggle(on)).status).toBe(200)
+    } finally {
+      resume.resolve()
+      await delivery
+    }
+    expect(env.DB.rows.map((row) => row.id)).toEqual(on ? ['GROUP_AT_MESSAGE_CREATE:in-flight'] : [])
+  })
 
   it('每个事件打一行 kind=dispatch 的摘要日志，默认不带正文；D1 不写', async () => {
     const runtime = createRuntime({ plugins: [echo], fetchImpl: qqFetch })
@@ -389,10 +453,12 @@ describe('事件记录', () => {
 
   it('/admin/logs 与统计走 Workers Logs；没权限时如实说明', async () => {
     let allowed = true
+    const eventWindows: Array<{ from: number; to: number }> = []
     const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
       if (!String(input).includes('/workers/observability/telemetry/query')) return qqFetch(input, init)
       if (!allowed) return new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: 'Authentication error' }] }), { status: 403 })
-      const body = JSON.parse(String(init?.body)) as { view: string }
+      const body = JSON.parse(String(init?.body)) as { view: string; timeframe: { from: number; to: number } }
+      if (body.view === 'events') eventWindows.push(body.timeframe)
       const result =
         body.view === 'calculations'
           ? { calculations: [{ aggregates: [{ groups: [{ value: 'true' }], count: 5 }, { groups: [{ value: 'false' }], count: 1 }] }] }
@@ -404,6 +470,12 @@ describe('事件记录', () => {
 
     const logs = await runtime.fetch!(new Request(`${BASE}/admin/logs?limit=1`, { headers: admin }), env, createExecutionContext())
     expect(await logs.json()).toMatchObject({ ok: true, available: true, sampled: false, events: [{ id: 'e1', content: '' }] })
+    expect(eventWindows).toHaveLength(3)
+    const since = Date.now() - 60_000
+    const recent = await runtime.fetch!(new Request(`${BASE}/admin/logs?limit=1&since=${since}`, { headers: admin }), env, createExecutionContext())
+    const recentBody = await recent.json()
+    expect(recentBody).toMatchObject({ queriedSince: since, events: [{ id: 'e1' }] })
+    expect(eventWindows.slice(3)).toEqual([{ from: since, to: recentBody.queriedUntil }])
     // status 不等日志查询：第一次先给 null，后台查回来后下一次就有了
     const first = createExecutionContext()
     const pending = await runtime.fetch!(new Request(`${BASE}/admin/status`, { headers: admin }), env, first)
