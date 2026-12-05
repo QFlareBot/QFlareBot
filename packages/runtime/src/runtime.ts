@@ -15,7 +15,7 @@ import { SnapshotConflict } from './store.js'
 import type { ResolvedOptions, RuntimeEnv, RuntimeOptions } from './types.js'
 import { handleWebhook } from './webhook.js'
 
-export const RUNTIME_VERSION = '0.8.3'
+export const RUNTIME_VERSION = '0.8.4'
 
 function resolveOptions(options: RuntimeOptions): ResolvedOptions {
   return {
