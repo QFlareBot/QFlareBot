@@ -6,6 +6,7 @@ export type {
   FetchArtifact,
   BaseBindings,
   SendEmailBinding,
+  RateLimitBinding,
   ProjectOptions,
   Projection,
   DurableObjectExport,
@@ -16,6 +17,7 @@ export type {
   DeployStep,
   DeployResult,
 } from './types.js'
+export { ADMIN_LOGIN_RATE_LIMIT_PERIOD } from './types.js'
 
 export { project, RUNTIME_PACKAGE } from './project.js'
 
@@ -99,6 +101,7 @@ export {
 export { stripJsonComments, parseJsonc } from './jsonc.js'
 
 export {
+  applyAdminLoginRateLimitPeriod,
   deriveBindings,
   generateWranglerConfig,
   resolveState,

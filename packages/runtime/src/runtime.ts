@@ -1,4 +1,5 @@
 import { handleAdmin } from './admin.js'
+import { handleAdminLogin } from './adminLogin.js'
 import { processPendingCleanups, syncBuildLedgerOnSchedule } from './adminManifest.js'
 import { serveAsset } from './assets.js'
 import { cronMatches } from './cron.js'
@@ -35,6 +36,7 @@ function resolveOptions(options: RuntimeOptions): ResolvedOptions {
  * 构造 Worker 导出对象。路由：
  * - POST {webhookPath}   QQ 回调
  * - GET  /healthz        健康检查（部署流水线切流量前调用；?plugins=1 顺带求值全部插件，有失败回 503）
+ * - POST {adminPath}/login  用管理密钥换 7 天会话令牌
  * - {adminPath}/*        管理 API
  * - /p/<plugin>/*        插件路由
  * - /, /assets/*         管理面板（传入 ui 时）
@@ -82,6 +84,10 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
             if (asset) return asset
           }
           return error('Not Found', 404)
+        }
+
+        if (!isWebhook && request.method === 'POST' && pathname === resolved.adminPath + '/login') {
+          return await handleAdminLogin(request, env)
         }
 
         const scope = await RequestScope.create(env, execCtx, registry, resolved, logger, url.origin)

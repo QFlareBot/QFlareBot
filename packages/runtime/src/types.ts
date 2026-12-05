@@ -15,6 +15,10 @@ export interface RuntimeEnv {
   BOT_SECRET?: string
   /** 管理 API 的 Bearer Token；未设置则管理 API 关闭 */
   ADMIN_TOKEN?: string
+  /** 面板会话签发限流；自建 Worker 缺少 Worker 名时，按绑定的 namespace_id 隔离额度 */
+  ADMIN_LOGIN_RATE_LIMIT?: RateLimit
+  /** 面板登录限流窗口（秒），投影器从限流绑定生成，用于 Retry-After */
+  ADMIN_LOGIN_RATE_LIMIT_PERIOD?: string | number
   /** 构建清单端点（/admin/build-manifest）的专用令牌；未配置时该端点走 ADMIN_TOKEN 鉴权 */
   BUILD_TOKEN?: string
   /** —— 自部署：由 Worker 触发 Workers Builds 重建（见 seed README 的设置步骤）—— */
