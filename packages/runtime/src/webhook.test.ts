@@ -7,6 +7,7 @@
 import { definePlugin } from '@qqbot/sdk'
 import { getKeyPair, hexToBytes } from '@qqbot/api'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { claimEvent } from './dedupe.js'
 import { createRuntime } from './runtime.js'
 import { resetLifecycle } from './lifecycle.js'
 import { resetSnapshotCache } from './store.js'
@@ -85,6 +86,75 @@ describe('op 13 回调验证', () => {
     expect(res.status).toBe(200)
     const data = (await res.json()) as { signature: string }
     expect(await signatureCovers(data.signature, `1725442341${forged}`)).toBe(true)
+  })
+})
+
+describe('Webhook 事件去重键', () => {
+  it.each([undefined, ''])('ID 为 %j 时，等长事件分别分发，原文重投只处理一次', async (id) => {
+    const groups: string[] = []
+    const watcher = definePlugin({
+      name: 'watcher',
+      version: '1.0.0',
+      events: [{
+        event: 'qq.group.robot_added',
+        handler({ session }) {
+          groups.push(session.targetId)
+        },
+      }],
+    })
+    const runtime = createRuntime({ plugins: [watcher] })
+    const env = createEnv()
+    const first = { op: 0, t: 'GROUP_ADD_ROBOT', id, d: { id, group_openid: '群甲' } }
+    const second = { ...first, d: { ...first.d, group_openid: '群乙' } }
+    const legacyKey = `${first.t}:${JSON.stringify(first).length}`
+    await claimEvent(env, legacyKey, 600)
+
+    for (const payload of [first, second, first]) {
+      const ctx = createExecutionContext()
+      const res = await runtime.fetch!(await signedRequest(`${BASE}/webhook`, payload), env, ctx)
+      expect(await res.json()).toEqual({ op: 12 })
+      await ctx.flush()
+    }
+    expect(groups).toEqual(['群甲', '群乙'])
+  })
+
+  it('带平台 ID 或数据 ID 的回调继续命中升级前的去重记录', async () => {
+    const env = createEnv()
+    const runtime = createRuntime({ plugins: [] })
+    const payload = { op: 0, t: 'GROUP_ADD_ROBOT', d: { id: 'data-id' } }
+    const digest = vi.spyOn(crypto.subtle, 'digest')
+    const existingIds = ['GROUP_ADD_ROBOT:0', 'GROUP_ADD_ROBOT:data-id', 'outer-id']
+    for (const key of existingIds) await claimEvent(env, key, 600)
+
+    for (const event of [
+      { ...payload, id: 'outer-id', d: { id: 'different' } },
+      payload,
+      { ...payload, id: '' },
+      { ...payload, id: '', d: { id: 0 } },
+    ]) {
+      const ctx = createExecutionContext()
+      await runtime.fetch!(await signedRequest(`${BASE}/webhook`, event), env, ctx)
+      await ctx.flush()
+    }
+    expect(digest).not.toHaveBeenCalled()
+    expect([...env.DB.ring.values()].sort()).toEqual(existingIds)
+  })
+
+  it('缺少 ID 时先回 ACK，摘要算好后才登记', async () => {
+    let release!: (digest: ArrayBuffer) => void
+    const digest = new Promise<ArrayBuffer>((resolve) => { release = resolve })
+    vi.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(digest)
+    const runtime = createRuntime({ plugins: [] })
+    const env = createEnv()
+    const ctx = createExecutionContext()
+    const req = await signedRequest(`${BASE}/webhook`, { op: 0, t: 'GROUP_ADD_ROBOT', d: { group_openid: 'grp' } })
+    const res = await runtime.fetch!(req, env, ctx)
+    expect(await res.json()).toEqual({ op: 12 })
+    expect(env.DB.ring.size).toBe(0)
+
+    release(new ArrayBuffer(32))
+    await ctx.flush()
+    expect(env.DB.ring.size).toBe(1)
   })
 })
 

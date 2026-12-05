@@ -1,4 +1,4 @@
-import { OpCode, signCallback, verifyEvent, type CallbackVerifyData, type WebhookPayload } from '@qqbot/api'
+import { bytesToHex, OpCode, signCallback, verifyEvent, type CallbackVerifyData, type WebhookPayload } from '@qqbot/api'
 import { toEventName, type Logger } from '@qqbot/sdk'
 import { claimEvent } from './dedupe.js'
 import type { DispatchReport } from './dispatcher.js'
@@ -125,18 +125,21 @@ export async function handleWebhook(
       logger.warn('事件时间戳超出允许范围，已拒绝', { id: payload.id })
       return error('时间戳过期', 401)
     }
-    const id = payload.id ?? `${payload.t}:${(payload.d as { id?: string } | undefined)?.id ?? rawBody.length}`
+    const dataId = (payload.d as { id?: string | number } | undefined)?.id ?? ''
+    let id = payload.id || (dataId === '' ? undefined : `${payload.t}:${dataId}`)
 
-    // 去重也放进后台：不管是不是重复，回给平台的都是同一个 ACK，没必要让它等一次 D1 往返
-    // （新 isolate 上还要先建表，是两次）。平台收到得越快，因超时而重投的就越少
-    scope.execCtx.waitUntil(
-      claimEvent(scope.env, id, options.dedupeTtlSec)
-        .then((first) => {
-          if (first) return dispatchInBackground(scope, payload, id, logger)
-          logger.info('重复事件已忽略', { id })
-        })
-        .catch((err: unknown) => logger.error('事件分发异常', { id, ...errorInfo(err) })),
-    )
+    // 摘要与存储去重都放进后台，QQ 可以立即拿到 ACK。
+    const dedupeAndDispatch = async () => {
+      if (id == null) {
+        // 旧长度键无法区分等长的事件，升级时也不再据此拦截。
+        const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(rawBody))
+        id = `body-sha256:${bytesToHex(digest)}`
+      }
+      const first = await claimEvent(scope.env, id, options.dedupeTtlSec)
+      if (first) return dispatchInBackground(scope, payload, id, logger)
+      logger.info('重复事件已忽略', { id })
+    }
+    scope.execCtx.waitUntil(dedupeAndDispatch().catch((err: unknown) => logger.error('事件分发异常', { id, ...errorInfo(err) })))
     return json(ACK)
   }
 
