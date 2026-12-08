@@ -68,7 +68,6 @@ export function generateGlue(opts: { manifest: DeployManifest; hash: string }): 
       ? `import { createRuntime, durableScope } from './${RUNTIME_MODULE}'`
       : `import { createRuntime } from './${RUNTIME_MODULE}'`,
   ]
-  if (opts.manifest.ui) lines.push(`import ui from './${UI_MODULE}'`)
   // DO 类不能裸重导出：平台 `new Room(state, env)` 时给的是未加前缀的裸 env，
   // 插件在里面建的数据框架清不掉。durableScope 给类挂上作用域工厂，
   // PluginDurableObject 的构造器取来把 env 换成本插件的作用域上下文。
@@ -88,7 +87,10 @@ export function generateGlue(opts: { manifest: DeployManifest; hash: string }): 
       `  { manifest: ${JSON.stringify(p.manifest)}${origin}, load: () => import('./${pluginModulePath(p.name)}') },`,
     )
   }
-  const runtimeArgs = opts.manifest.ui ? 'plugins, projection: PROJECTION, ui' : 'plugins, projection: PROJECTION'
+  // 面板静态资源按需加载：webhook 与定时任务冷启动时不必解析整个 ui.js
+  const runtimeArgs = opts.manifest.ui
+    ? `plugins, projection: PROJECTION, ui: () => import('./${UI_MODULE}')`
+    : 'plugins, projection: PROJECTION'
   lines.push(']', '', `export default createRuntime({ ${runtimeArgs} })`, '')
   return lines.join('\n')
 }

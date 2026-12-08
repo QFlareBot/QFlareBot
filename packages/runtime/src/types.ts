@@ -69,12 +69,15 @@ export interface LazyPluginEntry {
 /** 直接传定义（本地开发 / 静态入口）或懒加载条目 */
 export type PluginEntry = LazyPluginEntry | AnyPluginDefinition
 
+/** 懒加载的面板资源：投影器用动态 import() 传入，避免 webhook 与定时任务冷启动时解析整个面板包 */
+export type UiLoader = () => Promise<AssetBundle | { default: AssetBundle }>
+
 export interface RuntimeOptions {
   plugins: PluginEntry[]
   /** 投影哈希，用于健康检查与自愈对比 */
   projection?: string
-  /** 管理面板的静态资源；不传则没有面板，只有 JSON 管理 API */
-  ui?: AssetBundle
+  /** 管理面板的静态资源或懒加载器；不传则没有面板，只有 JSON 管理 API */
+  ui?: AssetBundle | UiLoader
   /** 默认 /webhook */
   webhookPath?: string
   /** 默认 /admin */
@@ -93,7 +96,7 @@ export interface RuntimeOptions {
 
 export type ResolvedOptions = Required<Omit<RuntimeOptions, 'projection' | 'fetchImpl' | 'ui'>> & {
   projection: string | undefined
-  ui: AssetBundle | undefined
+  ui: AssetBundle | UiLoader | undefined
   fetchImpl: typeof fetch
 }
 

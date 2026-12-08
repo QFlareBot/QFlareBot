@@ -121,8 +121,8 @@ describe('ui 制品', () => {
 
     expect(fetched).toContain('ui:@qqbot/ui')
     expect(withUi.modules['ui.js']).toBe('// ui')
-    expect(withUi.modules['index.js']).toContain("import ui from './ui.js'")
-    expect(withUi.modules['index.js']).toContain('createRuntime({ plugins, projection: PROJECTION, ui })')
+    expect(withUi.modules['index.js']).not.toContain("import ui from './ui.js'")
+    expect(withUi.modules['index.js']).toContain("createRuntime({ plugins, projection: PROJECTION, ui: () => import('./ui.js') })")
     expect(withUi.integrity.ui).toMatch(/^sha256-/)
     expect(without.modules['ui.js']).toBeUndefined()
     expect(without.modules['index.js']).not.toContain('ui')

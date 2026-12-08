@@ -1,7 +1,7 @@
 import { authorizeAdminRequest, handleAdmin } from './admin.js'
 import { handleAdminLogin } from './adminLogin.js'
 import { processPendingCleanups, syncBuildLedgerOnSchedule } from './adminManifest.js'
-import { serveAsset } from './assets.js'
+import { serveAsset, type AssetBundle } from './assets.js'
 import { cronMatches } from './cron.js'
 import { pruneSeenEvents } from './dedupe.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
@@ -45,6 +45,15 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
   const resolved = resolveOptions(options)
   const registry = new PluginRegistry(resolved.plugins)
   const logger = createLogger('runtime')
+  // 面板静态资源按需加载：只缓存已解析出的纯 AssetBundle 对象，不跨请求缓存未决 Promise
+  let loadedUi: AssetBundle | null = typeof resolved.ui === 'function' ? null : (resolved.ui ?? null)
+  const loadUi = async (): Promise<AssetBundle | null> => {
+    if (loadedUi) return loadedUi
+    if (typeof resolved.ui !== 'function') return null
+    const mod = await resolved.ui()
+    loadedUi = 'default' in mod ? mod.default : mod
+    return loadedUi
+  }
 
   return {
     async fetch(request, env, execCtx) {
@@ -79,9 +88,12 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
 
       try {
         if (!isWebhook && !isAdmin && !isPluginRoute) {
-          if (resolved.ui) {
-            const asset = serveAsset(resolved.ui, request, pathname)
-            if (asset) return asset
+          if (resolved.ui && (request.method === 'GET' || request.method === 'HEAD')) {
+            const ui = loadedUi ?? (await loadUi())
+            if (ui) {
+              const asset = serveAsset(ui, request, pathname)
+              if (asset) return asset
+            }
           }
           return error('Not Found', 404)
         }

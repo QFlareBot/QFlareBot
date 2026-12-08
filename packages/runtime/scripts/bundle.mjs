@@ -10,6 +10,7 @@ await build({
   platform: 'browser',
   conditions: ['workerd', 'worker', 'browser'],
   external: ['cloudflare:*'],
+  minify: true,
   legalComments: 'none',
   sourcemap: 'external',
 })

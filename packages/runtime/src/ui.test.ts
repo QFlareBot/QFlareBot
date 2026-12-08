@@ -234,6 +234,120 @@ describe('登录与面板资源', () => {
     const res = await runtime.fetch!(new Request(`${BASE}/`), createEnv(), createExecutionContext())
     expect(res.status).toBe(404)
   })
+
+  it('ui 传入懒加载器时：webhook、healthz、admin、非 GET/HEAD 与 scheduled 不触发加载，首次页面请求后缓存结果', async () => {
+    const loader = vi.fn(async () => ({ default: ui }))
+    const runtime = createRuntime({ plugins: [], ui: loader })
+    const env = createEnv()
+
+    expect((await runtime.fetch!(new Request(`${BASE}/healthz`), env, createExecutionContext())).status).toBe(200)
+    const verify = { op: 13, d: { plain_token: 'tok', event_ts: '1725442341' } }
+    expect((await runtime.fetch!(await signedRequest(`${BASE}/webhook`, verify), env, createExecutionContext())).status).toBe(200)
+    expect((await runtime.fetch!(await signedRequest(`${BASE}/`, verify), env, createExecutionContext())).status).toBe(200)
+    expect((await runtime.fetch!(new Request(`${BASE}/admin/status`, { headers: { authorization: `Bearer ${SECRET}` } }), env, createExecutionContext())).status).toBe(200)
+    expect((await runtime.fetch!(new Request(`${BASE}/unknown`, { method: 'POST' }), env, createExecutionContext())).status).toBe(404)
+    const schedCtx = createExecutionContext()
+    await runtime.scheduled!({ cron: '* * * * *', scheduledTime: Date.now(), noRetry() {} }, env, schedCtx)
+    await schedCtx.flush()
+    expect(loader).not.toHaveBeenCalled()
+
+    const page = await runtime.fetch!(new Request(`${BASE}/`), env, createExecutionContext())
+    expect(page.status).toBe(200)
+    expect(await page.text()).toContain('id=app')
+    expect(loader).toHaveBeenCalledTimes(1)
+
+    const asset = await runtime.fetch!(new Request(`${BASE}/assets/app-abc12345.js`), env, createExecutionContext())
+    expect(asset.status).toBe(200)
+    expect(loader).toHaveBeenCalledTimes(1)
+  })
+
+  it('ui 懒加载器可直接返回 AssetBundle，且瞬时失败不会跨请求缓存', async () => {
+    const loader = vi
+      .fn<() => Promise<typeof ui>>()
+      .mockRejectedValueOnce(new Error('transient load failure'))
+      .mockResolvedValueOnce(ui)
+    const runtime = createRuntime({ plugins: [], ui: loader })
+    const env = createEnv()
+
+    expect((await runtime.fetch!(new Request(`${BASE}/`), env, createExecutionContext())).status).toBe(500)
+    const ok = await runtime.fetch!(new Request(`${BASE}/`), env, createExecutionContext())
+    expect(ok.status).toBe(200)
+    expect(await ok.text()).toContain('id=app')
+    expect(loader).toHaveBeenCalledTimes(2)
+    // 成功后已缓存，不再重复调用
+    expect((await runtime.fetch!(new Request(`${BASE}/`), env, createExecutionContext())).status).toBe(200)
+    expect(loader).toHaveBeenCalledTimes(2)
+  })
+
+  it('静态资源：弱 ETag/多 ETag 304 与响应头、apple-touch-icon 不误判 immutable、Object.prototype 防护与 base64 缓存', async () => {
+    const bin = { body: btoa('PNGDATA'), type: 'image/png', encoding: 'base64' as const }
+    const bundle = {
+      version: 'v2',
+      index: 'index.html',
+      files: {
+        'index.html': { body: '<!doctype html><div id=app></div>', type: 'text/html; charset=utf-8' },
+        'assets/main-Ab12Cd34.js': { body: 'export default 1', type: 'text/javascript; charset=utf-8' },
+        'apple-touch-icon.png': bin,
+      },
+    }
+    const runtime = createRuntime({ plugins: [], ui: bundle })
+    const env = createEnv()
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
+
+    // 指纹判断：assets/ 下带哈希为 immutable，根路径 apple-touch-icon.png 必须 no-cache
+    const js = await call('/assets/main-Ab12Cd34.js')
+    expect(js.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+    const etag = js.headers.get('etag')!
+    expect(etag).toBe('"v2:assets/main-Ab12Cd34.js"')
+
+    // 弱 ETag（Cloudflare 边缘压缩转换后的 W/"..."）、逗号列表与 * 均返回 304 并带 etag + cache-control
+    for (const inm of [`W/${etag}`, `"other", W/${etag}, "third"`, '*']) {
+      const res = await call('/assets/main-Ab12Cd34.js', { headers: { 'if-none-match': inm } })
+      expect(res.status).toBe(304)
+      expect(res.headers.get('etag')).toBe(etag)
+      expect(res.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+      expect(res.headers.get('access-control-allow-origin')).toBe('*')
+    }
+    // RFC 9110：小写 w/ 不是合法弱前缀
+    expect((await call('/assets/main-Ab12Cd34.js', { headers: { 'if-none-match': `w/${etag}` } })).status).toBe(200)
+
+    // base64 解码缓存 + HEAD 不解码且空响应体 + apple-touch-icon.png 为 no-cache
+    const atobSpy = vi.spyOn(globalThis, 'atob')
+    try {
+      const head = await call('/apple-touch-icon.png', { method: 'HEAD' })
+      expect(head.status).toBe(200)
+      expect(head.headers.get('cache-control')).toBe('no-cache')
+      expect(await head.text()).toBe('')
+      expect(atobSpy).not.toHaveBeenCalled()
+
+      const first = await call('/apple-touch-icon.png')
+      const second = await call('/apple-touch-icon.png')
+      expect(first.headers.get('cache-control')).toBe('no-cache')
+      expect(new TextDecoder().decode(await first.arrayBuffer())).toBe('PNGDATA')
+      expect(new TextDecoder().decode(await second.arrayBuffer())).toBe('PNGDATA')
+      expect(atobSpy).toHaveBeenCalledTimes(1)
+
+      const icon304 = await call('/apple-touch-icon.png', { headers: { 'if-none-match': `W/${first.headers.get('etag')!}` } })
+      expect(icon304.status).toBe(304)
+      expect(icon304.headers.get('cache-control')).toBe('no-cache')
+      expect(icon304.headers.get('etag')).toBe(first.headers.get('etag'))
+    } finally {
+      atobSpy.mockRestore()
+    }
+
+    // Object.prototype 键不能命中原生方法：有 index 时 SPA 回退，无 index 时 404
+    for (const protoPath of ['/toString', '/constructor', '/valueOf']) {
+      const res = await call(protoPath)
+      expect(res.status).toBe(200)
+      expect(res.headers.get('content-type')).toBe('text/html; charset=utf-8')
+      expect(await res.text()).toContain('id=app')
+    }
+    const noIndexRuntime = createRuntime({ plugins: [], ui: { version: 'v2', files: { 'assets/main-Ab12Cd34.js': bundle.files['assets/main-Ab12Cd34.js']! } } })
+    for (const protoPath of ['/toString', '/constructor', '/valueOf']) {
+      const res = await noIndexRuntime.fetch!(new Request(`${BASE}${protoPath}`), env, createExecutionContext())
+      expect(res.status).toBe(404)
+    }
+  })
 })
 
 describe('PATCH /admin/snapshot 只改设置字段', () => {

@@ -65,6 +65,19 @@ describe('generateGlue', () => {
     expect(out).toContain("import('./plugins/bar.js')")
   })
 
+  it('含 ui 时按需动态 import ui.js，不生成顶层静态 import', () => {
+    const manifest = { ...makeDeployManifest(), ui: { version: '0.8.5' } }
+    const out = generateGlue({ manifest, hash: HASH })
+    expect(out).not.toMatch(/^import .* from '\.\/ui\.js'/m)
+    expect(out).toContain("export default createRuntime({ plugins, projection: PROJECTION, ui: () => import('./ui.js') })")
+
+    const src = out.replace(
+      /from '\.\/[^']+'/g,
+      "from 'data:text/javascript,export const createRuntime=()=>1;export const durableScope=(c)=>c;export class Game{}'",
+    )
+    return expect(import(`data:text/javascript,${encodeURIComponent(src)}`)).resolves.toBeDefined()
+  })
+
   it('生成结果是合法的 ES 模块语法', () => {
     // 用 Function 构造器无法解析 import/export，改用 dynamic import 的 data URL 校验语法
     const src = glue.replace(
