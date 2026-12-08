@@ -12,6 +12,8 @@ import { eachLimit, resolveSource } from '../lib/gitSource.js'
 import { useStatus } from './useStatus.js'
 import { useToast } from './useToast.js'
 
+const CORE_TOOLS_SERVICE = 'core.tools'
+
 export interface PreviewRow {
   plugin: CatalogPlugin
   source: string | null
@@ -20,6 +22,8 @@ export interface PreviewRow {
   error: string | null
   /** 旧服务端缺依赖时不返回清单，待同批提供者写入后再做完整预检。 */
   deferred: boolean
+  /** 旧服务端缺依赖时的原始报错；若延后后仍无法由本批补齐，则回退展示此真实原因。 */
+  deferredError: string | null
   notice: string | null
   ackDo: boolean
 }
@@ -32,6 +36,7 @@ export function useCatalogInstall(available: Ref<Set<string>>) {
   const previews = ref<PreviewRow[] | null>(null)
   const previewing = ref(false)
   const installing = ref(false)
+  const isAvailable = (dep: string) => dep === CORE_TOOLS_SERVICE || available.value.has(dep)
   const plan = computed(() => {
     const items = (previews.value ?? []).flatMap((row) => {
       if (row.error || !row.source) return []
@@ -43,7 +48,7 @@ export function useCatalogInstall(available: Ref<Set<string>>) {
       if (!row.deferred) return []
       // 只有旧服务端才需要目录里的依赖作排序提示。真正写入前仍重新预检固定的提交。
       const { name, depends, services } = row.plugin
-      return [{ row, name, depends: (depends ?? []).filter((d) => !available.value.has(d)), provides: [name, ...(services ?? [])] }]
+      return [{ row, name, depends: (depends ?? []).filter((d) => !isAvailable(d)), provides: [name, ...(services ?? [])] }]
     })
     return planInstallOrder(items, new Set())
   })
@@ -60,7 +65,16 @@ export function useCatalogInstall(available: Ref<Set<string>>) {
   async function startPreview(picked: CatalogPlugin[]) {
     if (!picked.length || previewing.value || installing.value) return
     previewing.value = true
-    const out: PreviewRow[] = picked.map((plugin) => ({ plugin, source: null, preview: null, error: null, deferred: false, notice: null, ackDo: false }))
+    const out: PreviewRow[] = picked.map((plugin) => ({
+      plugin,
+      source: null,
+      preview: null,
+      error: null,
+      deferred: false,
+      deferredError: null,
+      notice: null,
+      ackDo: false,
+    }))
     await eachLimit(out, 4, async (row) => {
       try {
         const { source, notice } = await resolveSource(installUrlOf(row.plugin))
@@ -70,8 +84,9 @@ export function useCatalogInstall(available: Ref<Set<string>>) {
       } catch (e) {
         const legacyMissing = e instanceof ApiError && e.code === DEPENDENCIES_MISSING
         if (legacyMissing && !row.plugin.durableObjects?.length &&
-          row.plugin.depends?.some((d) => !available.value.has(d))) {
+          row.plugin.depends?.some((d) => !isAvailable(d))) {
           row.deferred = true
+          row.deferredError = (e as Error).message
         } else {
           row.error = (e as Error).message
         }
@@ -98,9 +113,11 @@ export function useCatalogInstall(available: Ref<Set<string>>) {
           const row = deferred.get(source)
           if (row) {
             const actual = await api.previewInstall(source)
-            // 旧目录可能漏掉 DO；只有看过该提交的 DO 说明才能确认安装。
-            if (actual.durableObjects || actual.plugin.name !== row.plugin.name) {
-              throw new Error('完整预检中的插件名或 Durable Object 声明与目录不一致，请重新预检此插件')
+            // 旧服务端首次预检没返回清单，写入前核对固定提交的插件名、DO、覆盖关系及权限是否超出目录声明。
+            const declaredPerms = new Set(row.plugin.permissions ?? [])
+            const extraPerms = (actual.manifest.permissions ?? []).filter((p) => !declaredPerms.has(p))
+            if (actual.durableObjects || actual.plugin.name !== row.plugin.name || actual.previous || extraPerms.length > 0) {
+              throw new Error('完整预检中的插件名、权限、覆盖关系或 Durable Object 声明与目录不一致，请重新预检此插件')
             }
           }
           return api.installPlugin(source, opts)

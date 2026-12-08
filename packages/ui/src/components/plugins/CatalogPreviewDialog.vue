@@ -24,13 +24,19 @@ const emit = defineEmits<{ cancel: []; confirm: [] }>()
           <QBadge v-else-if="row.preview?.previous">升级自 {{ row.preview.previous.version }}</QBadge>
         </div>
         <p v-if="row.error" class="text-xs break-words whitespace-pre-wrap text-danger">{{ row.error }}</p>
-        <p v-if="blocked.has(row.plugin.name)" class="text-xs text-danger">
-          必需服务尚未就绪：{{ blocked.get(row.plugin.name)?.join('、') }}。请检查同批提供者是否可安装，以及插件间是否相互依赖。
+        <p v-else-if="blocked.has(row.plugin.name)" class="text-xs break-words whitespace-pre-wrap text-danger">
+          <template v-if="row.deferredError">{{ row.deferredError }}</template>
+          <template v-else-if="rows && rows.length > 1">
+            必需服务尚未就绪：{{ blocked.get(row.plugin.name)?.join('、') }}。请检查同批提供者是否可安装，以及插件间是否相互依赖。
+          </template>
+          <template v-else>
+            必需服务尚未就绪：{{ blocked.get(row.plugin.name)?.join('、') }}。请先安装提供者，或将其勾选到同一批安装。
+          </template>
         </p>
         <p v-else-if="row.preview?.missingDependencies?.length" class="text-xs text-fg-muted">
           同批插件将先提供 {{ row.preview.missingDependencies.join('、') }}。
         </p>
-        <p v-if="row.deferred" class="text-xs text-fg-muted">
+        <p v-else-if="row.deferred" class="text-xs text-fg-muted">
           当前服务端在提供者写入清单后才能预检此插件。目录声明的权限：{{ row.plugin.permissions?.join('、') || '未声明' }}。
         </p>
         <template v-if="row.preview">

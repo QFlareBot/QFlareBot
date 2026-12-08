@@ -101,10 +101,51 @@ describe('插件市场批量预检', () => {
       expect(write.mock.calls).toEqual([[source('renderer'), { build: false }]])
       return consumer
     })
-    await install.startPreview([catalog('consumer', { depends: ['render'] }), catalog('renderer')])
+    await install.startPreview([catalog('consumer', { depends: ['render', 'core.tools'] }), catalog('renderer')])
+    expect(install.installableRows.value.map((r) => r.plugin.name)).toEqual(['renderer', 'consumer'])
     await install.confirm()
     expect(preflight).toHaveBeenCalledWith(source('consumer'))
     expect(write.mock.calls.map(([pinned]) => pinned)).toEqual(hasDo ? [source('renderer')] : [source('renderer'), source('consumer')])
     expect(build).toHaveBeenCalledTimes(1)
+  })
+
+  it('旧端二次预检发现未在目录声明的新增权限或覆盖已装插件时，暂停消费者写入', async () => {
+    for (const mutate of [
+      (p: InstallPreview) => { p.manifest.permissions = ['kv', 'network'] },
+      (p: InstallPreview) => { p.previous = { version: '0.9.0', source: source('old') } },
+    ]) {
+      const consumer = preview('consumer')
+      consumer.manifest.permissions = ['kv']
+      mutate(consumer)
+      const { install, preflight, write, build } = setup({})
+      preflight.mockImplementation(async (pinned, options) => {
+        if (pinned === source('renderer')) return preview('renderer', undefined, ['render'])
+        if (options?.batchPreview) throw new ApiError(400, '缺少服务', [], DEPENDENCIES_MISSING)
+        return consumer
+      })
+      await install.startPreview([catalog('consumer', { depends: ['render'], permissions: ['kv'] }), catalog('renderer')])
+      await install.confirm()
+      expect(write.mock.calls.map(([pinned]) => pinned)).toEqual([source('renderer')])
+      expect(build).toHaveBeenCalledTimes(1)
+      vi.restoreAllMocks()
+    }
+  })
+
+  it('旧端延后项仍被阻塞时保留服务端真实报错，仅含 core.tools 时直接报错不延后', async () => {
+    const { install, preflight } = setup({})
+    preflight.mockRejectedValue(new ApiError(400, '依赖未满足：llm（需先安装提供者）', [], DEPENDENCIES_MISSING))
+    await install.startPreview([
+      catalog('agent', { depends: ['llm', 'optional-memory'] }),
+      catalog('stale', { depends: ['core.tools'] }),
+    ])
+    expect(install.installableRows.value).toEqual([])
+    const agent = install.rows.value!.find((r) => r.plugin.name === 'agent')!
+    expect(agent.deferred).toBe(true)
+    expect(agent.deferredError).toBe('依赖未满足：llm（需先安装提供者）')
+    expect(install.blocked.value.has('agent')).toBe(true)
+
+    const stale = install.rows.value!.find((r) => r.plugin.name === 'stale')!
+    expect(stale.deferred).toBe(false)
+    expect(stale.error).toBe('依赖未满足：llm（需先安装提供者）')
   })
 })
