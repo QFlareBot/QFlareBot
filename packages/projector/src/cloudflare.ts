@@ -48,10 +48,13 @@ export interface CloudflareWorkersApiOptions {
   apiToken: string
   fetchImpl?: typeof fetch
   baseUrl?: string
+  /** 单次请求默认超时，默认 30000ms（调用方传入 signal 时以其为准） */
+  timeoutMs?: number
 }
 
 export const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4'
 export const MODULE_CONTENT_TYPE = 'application/javascript+module'
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 
 export class CloudflareWorkersApi {
   readonly #accountId: string
@@ -64,7 +67,8 @@ export class CloudflareWorkersApi {
     this.#token = opts.apiToken
     // 包一层箭头函数：全局 fetch 以属性形式被 this.#fetch() 调用时 workerd 会抛 Illegal invocation
     const impl = opts.fetchImpl ?? fetch
-    this.#fetch = (input, init) => impl(input, init)
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.#fetch = (input, init) => impl(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) })
     this.#baseUrl = (opts.baseUrl ?? CLOUDFLARE_API_BASE).replace(/\/+$/, '')
   }
 
@@ -72,6 +76,7 @@ export class CloudflareWorkersApi {
     scriptName: string
     projection: Projection
     message?: string
+    signal?: AbortSignal
   }): Promise<{ versionId: string }> {
     const { projection } = opts
     const metadata: VersionMetadata =
@@ -91,7 +96,7 @@ export class CloudflareWorkersApi {
     const result = await this.#request<{ id: string }>(
       'POST',
       `/workers/scripts/${encodeURIComponent(opts.scriptName)}/versions`,
-      { body: form },
+      { body: form, ...(opts.signal ? { signal: opts.signal } : {}) },
     )
     return { versionId: result.id }
   }
@@ -100,12 +105,16 @@ export class CloudflareWorkersApi {
    * 某个版本（不传 versionId 则取当前生效的脚本设置）上带着哪些 secret 名字。
    * 只回名字，值本来也读不到。
    */
-  async listSecretNames(opts: { scriptName: string; versionId?: string }): Promise<string[]> {
+  async listSecretNames(opts: { scriptName: string; versionId?: string; signal?: AbortSignal }): Promise<string[]> {
     const name = encodeURIComponent(opts.scriptName)
     const path = opts.versionId
       ? `/workers/scripts/${name}/versions/${encodeURIComponent(opts.versionId)}`
       : `/workers/scripts/${name}/settings`
-    const result = await this.#request<{ resources?: { bindings?: RawBinding[] }; bindings?: RawBinding[] }>('GET', path)
+    const result = await this.#request<{ resources?: { bindings?: RawBinding[] }; bindings?: RawBinding[] }>(
+      'GET',
+      path,
+      opts.signal ? { signal: opts.signal } : undefined,
+    )
     const bindings = result.resources?.bindings ?? result.bindings ?? []
     const kept = new Set<string>(KEPT_BINDING_TYPES)
     return bindings.filter((b) => kept.has(b.type)).map((b) => b.name)
@@ -115,6 +124,7 @@ export class CloudflareWorkersApi {
     scriptName: string
     versionId: string
     message?: string
+    signal?: AbortSignal
   }): Promise<{ deploymentId: string }> {
     const body: Record<string, unknown> = {
       strategy: 'percentage',
@@ -124,29 +134,35 @@ export class CloudflareWorkersApi {
     const result = await this.#request<{ id: string }>(
       'POST',
       `/workers/scripts/${encodeURIComponent(opts.scriptName)}/deployments`,
-      { json: body },
+      { json: body, ...(opts.signal ? { signal: opts.signal } : {}) },
     )
     return { deploymentId: result.id }
   }
 
-  async listVersions(scriptName: string): Promise<WorkerVersion[]> {
+  async listVersions(scriptName: string, opts?: { signal?: AbortSignal }): Promise<WorkerVersion[]> {
     const result = await this.#request<{ items?: WorkerVersion[] } | WorkerVersion[]>(
       'GET',
       `/workers/scripts/${encodeURIComponent(scriptName)}/versions`,
+      opts?.signal ? { signal: opts.signal } : undefined,
     )
     return Array.isArray(result) ? result : (result.items ?? [])
   }
 
-  async listDeployments(scriptName: string): Promise<WorkerDeployment[]> {
+  async listDeployments(scriptName: string, opts?: { signal?: AbortSignal }): Promise<WorkerDeployment[]> {
     const result = await this.#request<{ deployments?: WorkerDeployment[] } | WorkerDeployment[]>(
       'GET',
       `/workers/scripts/${encodeURIComponent(scriptName)}/deployments`,
+      opts?.signal ? { signal: opts.signal } : undefined,
     )
     return Array.isArray(result) ? result : (result.deployments ?? [])
   }
 
-  async getWorkersSubdomain(): Promise<string> {
-    const result = await this.#request<{ subdomain: string }>('GET', '/workers/subdomain')
+  async getWorkersSubdomain(opts?: { signal?: AbortSignal }): Promise<string> {
+    const result = await this.#request<{ subdomain: string }>(
+      'GET',
+      '/workers/subdomain',
+      opts?.signal ? { signal: opts.signal } : undefined,
+    )
     return result.subdomain
   }
 
@@ -158,7 +174,7 @@ export class CloudflareWorkersApi {
   async #request<T>(
     method: 'GET' | 'POST',
     path: string,
-    init: { body?: FormData; json?: unknown } = {},
+    init: { body?: FormData; json?: unknown; signal?: AbortSignal } = {},
   ): Promise<T> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.#token}` }
     let body: FormData | string | undefined = init.body
@@ -168,7 +184,9 @@ export class CloudflareWorkersApi {
     }
 
     const url = `${this.#baseUrl}/accounts/${this.#accountId}${path}`
-    const res = await this.#fetch(url, body === undefined ? { method, headers } : { method, headers, body })
+    const reqInit: RequestInit = body === undefined ? { method, headers } : { method, headers, body }
+    if (init.signal) reqInit.signal = init.signal
+    const res = await this.#fetch(url, reqInit)
     const text = await res.text()
 
     let envelope: Envelope<T> | undefined

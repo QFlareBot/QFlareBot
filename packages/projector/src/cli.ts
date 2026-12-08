@@ -115,7 +115,7 @@ async function build(args: { manifest: string; wrangler: string; out: string }):
   const generatedPath = path.join(wranglerDir, 'wrangler.generated.jsonc')
   await writeFile(generatedPath, `// 由 @qqbot/projector 生成，勿手改\n${JSON.stringify(generated, null, 2)}\n`, 'utf8')
 
-  const doCount = Object.keys(projection.metadata.exports ?? {}).length
+  const doCount = Object.values(projection.metadata.exports ?? {}).filter((spec) => spec.state !== 'deleted').length
   console.log(`投影完成
   core        ${manifest.core.version}
   插件        ${manifest.plugins.length} 个${doCount ? `（Durable Object 类 ${doCount} 个）` : ''}

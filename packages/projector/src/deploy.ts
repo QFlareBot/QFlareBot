@@ -23,6 +23,8 @@ export interface HealthCheckOptions {
   retries?: number
   /** 默认 2000ms */
   intervalMs?: number
+  /** 单次请求超时，默认 10000ms */
+  attemptTimeoutMs?: number
 }
 
 export interface DeployOptions {
@@ -98,6 +100,8 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 /** 见 HealthCheckOptions.path */
 const DEFAULT_HEALTH_PATH = '/healthz?plugins=1'
+/** 单次健康检查请求超时 */
+const DEFAULT_HEALTH_ATTEMPT_TIMEOUT_MS = 10_000
 
 /** 读 secret 名单；失败（方法未实现/无权限/API 报错）只告警并返回 undefined，校验跳过 */
 async function tryListSecretNames(
@@ -144,7 +148,9 @@ export async function deploy(opts: DeployOptions): Promise<DeployResult> {
     }
   }
 
-  const hasDurableObjects = Boolean(projection.metadata.exports && Object.keys(projection.metadata.exports).length)
+  // 只算存活的 Durable Object 类：已卸载插件留下的删除墓碑（state: 'deleted'）不算，否则卸过一次 DO 插件就会永久跳过预览健康检查
+  const hasDurableObjects =
+    Object.values(projection.metadata.exports ?? {}).filter((spec) => spec.state !== 'deleted').length > 0
   let healthCheck: HealthCheckOptions | false
   if (opts.healthCheck === undefined) healthCheck = hasDurableObjects ? false : {}
   else healthCheck = opts.healthCheck
@@ -204,6 +210,7 @@ async function waitHealthy(
 ): Promise<void> {
   const retries = Math.max(1, opts.retries ?? 10)
   const intervalMs = opts.intervalMs ?? 2000
+  const attemptTimeoutMs = opts.attemptTimeoutMs ?? DEFAULT_HEALTH_ATTEMPT_TIMEOUT_MS
   let lastError = ''
   // 最近一次报出来的插件加载失败：最后一次恰好是网络抖动也不该把它丢掉，要靠它说清是哪个插件
   let pluginErrors: PluginLoadError[] = []
@@ -212,8 +219,13 @@ async function waitHealthy(
     log(`健康检查 ${url}（${attempt}/${retries}）`)
     lastHadPluginErrors = false
     try {
-      const res = await fetchImpl(url, { method: 'GET', redirect: 'manual' })
+      const res = await fetchImpl(url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: AbortSignal.timeout(attemptTimeoutMs),
+      })
       if (res.ok) {
+        await res.body?.cancel().catch(() => {})
         log(`健康检查通过：HTTP ${res.status}`)
         return
       }
@@ -223,8 +235,13 @@ async function waitHealthy(
         pluginErrors = reported
         lastHadPluginErrors = true
         lastError += `，插件加载失败：${describePluginErrors(reported)}`
+        // 503 且返回了确定的插件模块求值错误：重试不会自愈，立即失败以免白等 10 轮
+        if (res.status === 503) {
+          throw new HealthCheckError(`健康检查失败（${attempt} 次）：${lastError}，未切换流量`, url, attempt, reported)
+        }
       }
     } catch (err) {
+      if (err instanceof HealthCheckError) throw err
       lastError = err instanceof Error ? err.message : String(err)
     }
     if (attempt < retries) await sleep(intervalMs)

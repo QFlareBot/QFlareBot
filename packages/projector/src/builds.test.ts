@@ -221,3 +221,29 @@ describe('mergePathExcludes', () => {
     for (const p of BUILD_PATH_EXCLUDES) expect(p).not.toMatch(/^(packages|plugins|apps)\//)
   })
 })
+
+describe('CloudflareBuildsApi 超时与中止信号', () => {
+  it('默认附加 AbortSignal 超时，超时后中止挂起的请求', async () => {
+    const { api, calls } = fakeApi(() => ok([]))
+    await api.listScripts()
+    expect(calls[0]!.init.signal).toBeInstanceOf(AbortSignal)
+
+    const slowApi = new CloudflareBuildsApi({
+      accountId: 'acc123',
+      apiToken: 'tok',
+      timeoutMs: 25,
+      fetchImpl: ((_input: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')))
+        })) as unknown as typeof fetch,
+    })
+    await expect(slowApi.listScripts()).rejects.toThrow()
+  })
+
+  it('调用方显式传入 signal 时原样透传，不被默认超时替换', async () => {
+    const { api, calls } = fakeApi(() => ok([]))
+    const controller = new AbortController()
+    await api.listScripts({ signal: controller.signal })
+    expect(calls[0]!.init.signal).toBe(controller.signal)
+  })
+})

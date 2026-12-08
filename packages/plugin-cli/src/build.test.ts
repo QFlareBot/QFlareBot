@@ -109,7 +109,119 @@ describe('buildPlugin', () => {
     const result = await buildPlugin({ cwd: dir, entry: 'lib/main.ts', out: 'build', minify: true, alias })
     expect(result.outFile).toBe(path.join(dir, 'build', 'plugin.js'))
     expect(await exists(path.join(dir, 'build', 'manifest.json'))).toBe(true)
+    expect(await exists(`${result.outFile}.map`)).toBe(true)
     expect(result.manifest.name).toBe('demo')
+  })
+
+  it('sourcemap: false 时不生成 .map 文件也不写 sourceMappingURL 注释', async () => {
+    await writePlugin(PLUGIN_SOURCE)
+    const result = await buildPlugin({ cwd: dir, minify: true, sourcemap: false, alias })
+    const code = await readFile(result.outFile, 'utf8')
+    expect(await exists(`${result.outFile}.map`)).toBe(false)
+    expect(code).not.toContain('sourceMappingURL=')
+  })
+
+  it('支持 @qqbot/sdk/* 子路径导出（cron、sqlScope）且保持虚拟命名空间与机器无关', async () => {
+    const subpathSource = `
+import { definePlugin } from '@qqbot/sdk'
+import { cronError } from '@qqbot/sdk/cron'
+import { scopeSql } from '@qqbot/sdk/sqlScope'
+
+export default definePlugin({
+  name: 'demo',
+  commands: {
+    check: {
+      async handler() {
+        return [cronError('0 9 * * *'), scopeSql('SELECT * FROM {notes}', 'demo')]
+      },
+    },
+  },
+})
+`
+    await writePlugin(subpathSource)
+    const first = await buildPlugin({ cwd: dir, alias })
+    const firstCode = await readFile(first.outFile, 'utf8')
+    expect(first.thirdPartyPackages).toEqual([])
+    expect(firstCode).toContain('// qqbot-sdk:src/cron.ts')
+    expect(firstCode).toContain('// qqbot-sdk:src/sqlScope.ts')
+    expect(firstCode).not.toMatch(/^\/\/ \.\.\//m)
+
+    const deeper = path.join(dir, 'nested', 'sub', 'dir')
+    await mkdir(path.join(deeper, 'src'), { recursive: true })
+    await writeFile(path.join(deeper, 'package.json'), await readFile(path.join(dir, 'package.json'), 'utf8'))
+    await writeFile(path.join(deeper, 'src/index.ts'), subpathSource)
+    const second = await buildPlugin({ cwd: deeper, alias })
+    expect(await readFile(second.outFile, 'utf8')).toBe(firstCode)
+  })
+
+  it('sdkNamespace 解析 package.json 条件导出：src 入口映射 dist/*.js → src/*.ts，dist 入口直接按 root 解析', async () => {
+    const fakeSdkDir = path.join(dir, 'fake-sdk')
+    await mkdir(path.join(fakeSdkDir, 'src'), { recursive: true })
+    await mkdir(path.join(fakeSdkDir, 'dist'), { recursive: true })
+    await writeFile(
+      path.join(fakeSdkDir, 'package.json'),
+      JSON.stringify({
+        name: '@qqbot/sdk',
+        version: '0.0.1',
+        type: 'module',
+        exports: {
+          '.': { types: './dist/index.d.ts', import: './dist/index.js', default: './dist/index.js' },
+          './cron': { import: './dist/cron.js', default: './dist/cron.js' },
+          './sqlScope': './dist/sqlScope.js',
+        },
+      }),
+    )
+    const indexImpl = `export const definePlugin = (def) => def\n`
+    await writeFile(path.join(fakeSdkDir, 'src/index.ts'), indexImpl)
+    await writeFile(path.join(fakeSdkDir, 'dist/index.js'), indexImpl)
+    await writeFile(path.join(fakeSdkDir, 'src/cron.ts'), `export const fromCron = 'SRC_CRON'\n`)
+    await writeFile(path.join(fakeSdkDir, 'dist/cron.js'), `export const fromCron = 'DIST_CRON'\n`)
+    await writeFile(path.join(fakeSdkDir, 'src/sqlScope.ts'), `export const fromSql = 'SRC_SQL'\n`)
+    await writeFile(path.join(fakeSdkDir, 'dist/sqlScope.js'), `export const fromSql = 'DIST_SQL'\n`)
+
+    const pluginDir = path.join(dir, 'plugin-case')
+    await mkdir(path.join(pluginDir, 'src'), { recursive: true })
+    await writeFile(path.join(pluginDir, 'package.json'), JSON.stringify({ name: 'qflarebot-plugin-demo', version: '1.0.0', type: 'module' }))
+    await writeFile(
+      path.join(pluginDir, 'src/index.ts'),
+      `
+import { definePlugin } from '@qqbot/sdk'
+import { fromCron } from '@qqbot/sdk/cron'
+import { fromSql } from '@qqbot/sdk/sqlScope'
+export default definePlugin({ name: 'demo', commands: { hi: () => fromCron + ':' + fromSql } })
+`,
+    )
+
+    const srcBuilt = await buildPlugin({
+      cwd: pluginDir,
+      out: 'dist-src',
+      alias: { '@qqbot/sdk': path.join(fakeSdkDir, 'src/index.ts') },
+    })
+    const srcCode = await readFile(srcBuilt.outFile, 'utf8')
+    expect(srcCode).toContain('SRC_CRON')
+    expect(srcCode).toContain('SRC_SQL')
+    expect(srcCode).toContain('// qqbot-sdk:src/cron.ts')
+    expect(srcCode).toContain('// qqbot-sdk:src/sqlScope.ts')
+
+    const distBuilt = await buildPlugin({
+      cwd: pluginDir,
+      out: 'dist-compiled',
+      alias: { '@qqbot/sdk': path.join(fakeSdkDir, 'dist/index.js') },
+    })
+    const distCode = await readFile(distBuilt.outFile, 'utf8')
+    expect(distCode).toContain('DIST_CRON')
+    expect(distCode).toContain('DIST_SQL')
+    expect(distCode).toContain('// qqbot-sdk:dist/cron.js')
+    expect(distCode).toContain('// qqbot-sdk:dist/sqlScope.js')
+  })
+
+  it('未在 @qqbot/sdk exports 中定义的子路径会明确报错', async () => {
+    await writePlugin(`
+import { definePlugin } from '@qqbot/sdk'
+import { nope } from '@qqbot/sdk/does-not-exist'
+export default definePlugin({ name: 'demo', commands: { hi: () => String(nope) } })
+`)
+    await expect(buildPlugin({ cwd: dir, alias })).rejects.toThrow('does-not-exist')
   })
 
   // 回归：SDK 经 alias 指向构建机上机器人仓库的绝对路径，esbuild 把它相对插件目录的路径写进产物注释

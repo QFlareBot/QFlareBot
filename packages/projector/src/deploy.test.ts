@@ -112,7 +112,22 @@ describe('deploy', () => {
     expect(api.deployVersion).toHaveBeenCalledTimes(1)
   })
 
-  it('503 带 pluginErrors：错误里列出是哪些插件，不切流量（重试次数照旧）', async () => {
+  it('仅有已卸载 DO 墓碑（state: deleted）时不跳过预览健康检查', async () => {
+    const api = fakeDeployApi()
+    const projection = makeProjection({
+      metadata: {
+        ...makeProjection().metadata,
+        exports: { P_old_Room: { type: 'durable-object', state: 'deleted' } },
+      },
+    })
+    const fetchImpl = healthFetch([200])
+    const result = await deploy({ api, scriptName: 'my-bot', projection, fetchImpl })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(result.previewUrl).toBe('https://ver-1-my-bot.acme.workers.dev')
+    expect(api.deployVersion).toHaveBeenCalledTimes(1)
+  })
+
+  it('503 带 pluginErrors：确定性插件加载失败立即中止，不白等剩余重试，不切流量', async () => {
     const api = fakeDeployApi()
     const body = JSON.stringify({ ok: false, plugins: 2, pluginErrors: [{ name: 'weather', message: 'boom at import' }, { name: 1 }] })
     const fetchImpl = vi.fn(async () => new Response(body, { status: 503, headers: { 'content-type': 'application/json' } }))
@@ -120,23 +135,46 @@ describe('deploy', () => {
       api,
       scriptName: 's',
       projection: makeProjection(),
-      healthCheck: { retries: 2, intervalMs: 0 },
+      healthCheck: { retries: 5, intervalMs: 0 },
       fetchImpl: fetchImpl as unknown as typeof fetch,
     }).catch((e: unknown) => e)
 
     expect(err).toBeInstanceOf(HealthCheckError)
+    expect((err as HealthCheckError).attempts).toBe(1)
     expect((err as HealthCheckError).pluginErrors).toEqual([{ name: 'weather', message: 'boom at import' }])
     expect((err as Error).message).toContain('weather（boom at import）')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(api.deployVersion).not.toHaveBeenCalled()
+  })
+
+  it('先短暂 502 后 503 带 pluginErrors：在命中确定性失败的当轮立即中止', async () => {
+    const api = fakeDeployApi()
+    const body = JSON.stringify({ ok: false, pluginErrors: [{ name: 'weather', message: 'syntax error' }] })
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('bad gateway', { status: 502 }))
+      .mockResolvedValueOnce(new Response(body, { status: 503, headers: { 'content-type': 'application/json' } }))
+    const err = await deploy({
+      api,
+      scriptName: 's',
+      projection: makeProjection(),
+      healthCheck: { retries: 5, intervalMs: 0 },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    }).catch((e: unknown) => e)
+
+    expect(err).toBeInstanceOf(HealthCheckError)
+    expect((err as HealthCheckError).attempts).toBe(2)
+    expect((err as HealthCheckError).pluginErrors).toEqual([{ name: 'weather', message: 'syntax error' }])
     expect(fetchImpl).toHaveBeenCalledTimes(2)
     expect(api.deployVersion).not.toHaveBeenCalled()
   })
 
-  it('最后一次是网络抖动时，之前报过的插件加载失败不丢', async () => {
+  it('非 503 报过 pluginErrors 后紧接网络抖动时，之前的插件加载失败不丢', async () => {
     const api = fakeDeployApi()
     const body = JSON.stringify({ ok: false, pluginErrors: [{ name: 'weather', message: 'boom' }] })
     const fetchImpl = vi
       .fn()
-      .mockResolvedValueOnce(new Response(body, { status: 503 }))
+      .mockResolvedValueOnce(new Response(body, { status: 500 }))
       .mockRejectedValueOnce(new Error('ECONNRESET'))
     const err = await deploy({
       api,
@@ -148,6 +186,56 @@ describe('deploy', () => {
     expect((err as HealthCheckError).pluginErrors).toEqual([{ name: 'weather', message: 'boom' }])
     expect((err as Error).message).toContain('ECONNRESET')
     expect((err as Error).message).toContain('weather（boom）')
+  })
+
+  it('健康检查每次请求带超时信号，成功时取消响应体释放连接', async () => {
+    const api = fakeDeployApi()
+    let cancelled = false
+    let receivedSignal: AbortSignal | undefined
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('ok'))
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const fetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      receivedSignal = init?.signal ?? undefined
+      return new Response(body, { status: 200 })
+    })
+
+    await deploy({
+      api,
+      scriptName: 's',
+      projection: makeProjection(),
+      healthCheck: { attemptTimeoutMs: 5000 },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+
+    expect(receivedSignal).toBeInstanceOf(AbortSignal)
+    expect(cancelled).toBe(true)
+  })
+
+  it('健康检查单次请求超过 attemptTimeoutMs 时中止并计为失败', async () => {
+    const api = fakeDeployApi()
+    const fetchImpl = vi.fn(
+      (_input: string | URL | Request, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason ?? new Error('aborted')))
+        }),
+    )
+
+    const err = await deploy({
+      api,
+      scriptName: 's',
+      projection: makeProjection(),
+      healthCheck: { retries: 1, intervalMs: 0, attemptTimeoutMs: 25 },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    }).catch((e: unknown) => e)
+
+    expect(err).toBeInstanceOf(HealthCheckError)
+    expect(api.deployVersion).not.toHaveBeenCalled()
   })
 
   it('旧运行时（不认识 plugins=1）或非 JSON 的错误页：pluginErrors 为空，行为同以前', async () => {

@@ -474,6 +474,23 @@ describe('generateWranglerConfig', () => {
       expect(out).not.toHaveProperty('migrations')
     })
 
+    it('无插件 DO 但模板已有 legacy migrations 时保留 migrations 且不注入 exports 墓碑', () => {
+      const projection = makeProjection({
+        retiredDoClasses: [{ className: 'P_old_Room', plugin: 'old' }],
+      })
+      const out = generateWranglerConfig({ base, projection, mainPath: 'o/index.js' })
+      expect(out.migrations).toEqual(base.migrations)
+      expect(out).not.toHaveProperty('exports')
+
+      const withBaseExports = generateWranglerConfig({
+        base: { ...base, exports: { Custom: { type: 'durable-object', storage: 'sqlite' } } },
+        projection,
+        mainPath: 'o/index.js',
+      })
+      expect(withBaseExports.migrations).toEqual(base.migrations)
+      expect(withBaseExports.exports).toEqual({ Custom: { type: 'durable-object', storage: 'sqlite' } })
+    })
+
     it('重复生成是幂等的（拿上一次的输出当模板再生成一次）', () => {
       // 构建机每次都是全新环境，但本地 `pnpm project` 会把结果写回再用；
       // 导出名不能越叠越多，也不能把 exports 丢掉退回 migrations

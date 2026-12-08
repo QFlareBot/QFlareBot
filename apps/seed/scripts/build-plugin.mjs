@@ -30,7 +30,13 @@ try {
 } catch {}
 
 try {
-  const result = await buildPlugin({ cwd, ...(sdkEntry ? { alias: { '@qqbot/sdk': sdkEntry } } : {}) })
+  // 自部署产物直接上传到 Cloudflare Workers，开启 minify 缩小体积并跳过不会上传的 .map 文件
+  const result = await buildPlugin({
+    cwd,
+    minify: true,
+    sourcemap: false,
+    ...(sdkEntry ? { alias: { '@qqbot/sdk': sdkEntry } } : {}),
+  })
   await writeFile(resultFile, JSON.stringify(result))
 } catch (err) {
   await writeFile(resultFile, JSON.stringify({ error: err instanceof Error ? err.message : String(err) }))

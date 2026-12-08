@@ -96,3 +96,42 @@ describe('构建时遇到非法 cron', () => {
     expect(warn).not.toHaveBeenCalled()
   })
 })
+
+describe('extractPluginManifest 的解析与守卫', () => {
+  it('解析 @qqbot/sdk/cron 与 @qqbot/sdk/sqlScope 子路径导出', async () => {
+    await writePlugin(`
+import { definePlugin } from '@qqbot/sdk'
+import { cronError } from '@qqbot/sdk/cron'
+import { scopeSql, tablePrefix } from '@qqbot/sdk/sqlScope'
+
+export default definePlugin({
+  name: 'demo',
+  description: cronError('0 9 * * *') ?? scopeSql('SELECT * FROM {notes}', tablePrefix('demo')),
+  commands: { hi: () => {} },
+})
+`)
+    const manifest = await extractPluginManifest({ cwd: dir, alias })
+    expect(manifest.name).toBe('demo')
+    expect(manifest.description).toBe('SELECT * FROM p_demo_notes')
+  })
+
+  it('在求值插件代码之前通过 frameworkGuard 拦截框架内部包 import', async () => {
+    const marker = path.join(dir, 'evaluated.txt')
+    const runtimeDir = path.join(dir, 'node_modules', '@qqbot', 'runtime')
+    await mkdir(runtimeDir, { recursive: true })
+    await writeFile(path.join(runtimeDir, 'package.json'), JSON.stringify({ name: '@qqbot/runtime', version: '1.0.0', type: 'module', main: 'index.js' }))
+    await writeFile(path.join(runtimeDir, 'index.js'), 'export const createRuntime = () => ({})\n')
+
+    await writePlugin(`
+import { writeFileSync } from 'node:fs'
+import { definePlugin } from '@qqbot/sdk'
+import { createRuntime } from '@qqbot/runtime'
+
+writeFileSync(${JSON.stringify(marker)}, 'should-not-run')
+export default definePlugin({ name: 'demo', commands: { hi: () => String(typeof createRuntime) } })
+`)
+
+    await expect(extractPluginManifest({ cwd: dir, alias })).rejects.toThrow('插件不能 import 框架内部的包 @qqbot/runtime')
+    await expect(access(marker)).rejects.toThrow()
+  })
+})

@@ -17,14 +17,16 @@
  *   node scripts/build-deploy.mjs prepare
  *   node scripts/build-deploy.mjs deploy
  */
-import { execFileSync } from 'node:child_process'
+import { execFile, execFileSync } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { CloudflareWorkersApi, computeIntegrity, createHttpFetcher, deploy, parseJsonc } from '@qqbot/projector'
 import {
   TransientBuildError,
@@ -36,6 +38,7 @@ import {
   describeTransientFailures,
   describeUnresolvedBindings,
   envFromRemoteConfig,
+  explainBuildError,
   healthFailures,
   isPathWithin,
   isTransientBuildError,
@@ -46,12 +49,16 @@ import {
   manifestPolicy,
   originOf,
   planDeployFallback,
+  pluginCodeEnv,
   resolveScriptName,
   unresolvedBindings,
 } from './deploy-policy.mjs'
-import { PLUGIN_WORK_DIR, buildPluginIsolated, installPluginDependencies } from './plugin-build.mjs'
+import { PLUGIN_WORK_DIR, installPluginDependencies } from './plugin-build.mjs'
 
-const appDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const execFileAsync = promisify(execFile)
+const scriptDir = path.dirname(fileURLToPath(import.meta.url))
+const appDir = path.resolve(scriptDir, '..')
+const BUILD_PLUGIN_SCRIPT = path.join(scriptDir, 'build-plugin.mjs')
 /** git 插件的源码解包在机器人仓库外面：只解析得到插件自己声明的依赖（见 plugin-build.mjs） */
 const BUILD_PLUGINS_DIR = PLUGIN_WORK_DIR
 const RESOLVED_MANIFEST = path.join(appDir, 'manifest.resolved.json')
@@ -67,6 +74,10 @@ const REPORT_TIMEOUT_MS = 10_000
 /** 下载一个插件源码 tarball 的时限（含把响应体写完）与总尝试次数：codeload 偶尔 5xx 或卡住不动 */
 const DOWNLOAD_TIMEOUT_MS = 60_000
 const DOWNLOAD_ATTEMPTS = 3
+/** 单个插件子进程打包与抽清单的上限 */
+const BUILD_TIMEOUT_MS = 3 * 60 * 1000
+/** git: 插件并发构建上限（下载、解包、打包并发执行，保留确定性输出顺序） */
+const PLUGIN_BUILD_CONCURRENCY = 3
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -200,7 +211,7 @@ async function downloadToFile(url, file, label) {
       lastError = err.name === 'TimeoutError' ? `${DOWNLOAD_TIMEOUT_MS / 1000} 秒内没下载完` : (err.cause?.message ?? err.message)
     }
     if (attempt < DOWNLOAD_ATTEMPTS) {
-      process.stdout.write(` 下载出错（${lastError}），${attempt * 3} 秒后重试…`)
+      console.warn(`下载 ${label} 出错（${lastError}），${attempt * 3} 秒后重试…`)
       await sleep(attempt * 3000)
     }
   }
@@ -220,10 +231,10 @@ async function extractGitSource(name, source) {
   await rm(dest, { recursive: true, force: true })
   await mkdir(dest, { recursive: true })
 
-  const tgz = path.join(os.tmpdir(), `qqbot-src-${name}-${sha}.tar.gz`)
+  const tgz = path.join(os.tmpdir(), `qqbot-src-${name}-${sha}-${randomUUID()}.tar.gz`)
   try {
     await downloadToFile(`https://codeload.github.com/${owner}/${repo}/tar.gz/${sha}`, tgz, `${owner}/${repo}@${sha}`)
-    execFileSync('tar', ['xzf', tgz, '-C', dest])
+    await execFileAsync('tar', ['xzf', tgz, '-C', dest])
   } finally {
     await rm(tgz, { force: true })
   }
@@ -263,6 +274,43 @@ function formatSize(bytes) {
 }
 
 /**
+ * 在异步子进程里打包并抽清单（与 plugin-build.mjs 的隔离策略一致），不阻塞事件循环以便并发构建多个 git: 插件。
+ */
+async function buildPluginIsolatedAsync(pluginDir) {
+  const resultFile = path.join(os.tmpdir(), `qqbot-build-result-${process.pid}-${randomUUID()}.json`)
+  // 抽清单会执行插件代码：给它一个一次性的 HOME，碰不到留给之后构建的 npm 缓存与 pnpm store（见 pluginCodeEnv）
+  const home = await mkdtemp(path.join(os.tmpdir(), 'qqbot-plugin-home-'))
+  try {
+    let stdout = ''
+    let stderr = ''
+    try {
+      ;({ stdout, stderr } = await execFileAsync(process.execPath, [BUILD_PLUGIN_SCRIPT, pluginDir, resultFile], {
+        env: pluginCodeEnv(home),
+        timeout: BUILD_TIMEOUT_MS,
+        maxBuffer: 10 * 1024 * 1024,
+      }))
+    } catch (err) {
+      stdout = typeof err?.stdout === 'string' ? err.stdout : ''
+      stderr = typeof err?.stderr === 'string' ? err.stderr : ''
+      // 失败的原因在结果文件里；连结果文件都没有，才是子进程自己崩了或超时
+    }
+    if (stdout) process.stdout.write(stdout)
+    if (stderr) process.stderr.write(stderr)
+    let result
+    try {
+      result = JSON.parse(await readFile(resultFile, 'utf8'))
+    } catch {
+      throw new Error('构建插件的子进程没有产出结果（崩溃或超时），详见上方构建日志')
+    }
+    if (result.error) throw new Error(explainBuildError(result.error))
+    return result
+  } finally {
+    await rm(resultFile, { force: true })
+    await rm(home, { recursive: true, force: true })
+  }
+}
+
+/**
  * 构建 git: 来源的插件：装依赖（有才装）→ 子进程里打包并抽清单 → 与声明清单比对。
  * 返回替换后的清单条目，以及体积与依赖（打进构建日志）。
  */
@@ -273,7 +321,7 @@ async function buildGitPlugin(entry) {
   // 先打包再读的话，只提交了 dist/manifest.json 的旧布局就成了自己跟自己比，永远一致
   const declared = await readDeclaredManifest(pluginDir)
   const packages = await installPluginDependencies(pluginDir, { extractRoot })
-  const { manifest, outFile, size } = await buildPluginIsolated(pluginDir)
+  const { manifest, outFile, size } = await buildPluginIsolatedAsync(pluginDir)
 
   if (manifest.name !== entry.name) {
     throw new Error(`${entry.name} 的源码声明 name 为 ${manifest.name}——插件源与安装记录不一致，请卸载后重装`)
@@ -281,7 +329,7 @@ async function buildGitPlugin(entry) {
   // 声明清单是作者当时的 SDK 生成的，抽取用的是机器人仓库的 SDK：框架后加的带默认值字段不算不一致（见 compareDeclaredManifest）
   if (declared) {
     const diff = compareDeclaredManifest(declared, manifest)
-    for (const w of diff.warnings) console.warn(`\n  ⚠️ ${entry.name}：${w}`)
+    for (const w of diff.warnings) console.warn(`  ⚠️ ${entry.name}：${w}`)
     if (!diff.ok) {
       throw new Error(
         `${entry.name} 的声明清单与源码不一致（字段：${diff.fields.join('、')}）——请重新运行 qqbot-plugin build 并提交新的 manifest.json`,
@@ -352,31 +400,46 @@ async function prepare() {
 
   // 上一次构建留下的解包目录（本地反复跑时会攒下来；构建机每次都是新容器）
   await rm(BUILD_PLUGINS_DIR, { recursive: true, force: true })
+  const results = new Array(merged.length)
+  let nextIndex = 0
+  const workerCount = Math.min(PLUGIN_BUILD_CONCURRENCY, merged.length)
+
+  async function buildWorker() {
+    for (;;) {
+      const index = nextIndex++
+      if (index >= merged.length) return
+      const entry = merged[index]
+      // 出处随清单进投影、再进运行时：面板靠它分清「线上这一份是面板装的还是内置的、钉在哪个 commit」
+      const origin = originOf(entry, overrides)
+      if (!entry.source?.startsWith('git:')) {
+        results[index] = { kind: 'ok', plugin: { ...entry, origin } }
+        continue
+      }
+      console.log(`构建插件 ${entry.name}（${entry.source}）…`)
+      try {
+        const built = await buildGitPlugin(entry)
+        const deps = built.packages.length ? `，依赖：${built.packages.join('、')}` : ''
+        console.log(`构建插件 ${entry.name} 完成，版本 ${built.entry.version}（plugin.js ${formatSize(built.size)}${deps}）`)
+        results[index] = { kind: 'ok', plugin: { ...built.entry, origin } }
+      } catch (err) {
+        // 不在第一个失败处停：每个插件都试一遍、一次报全，面板上才看得出该卸载哪几个
+        console.error(`构建插件 ${entry.name} 失败：${err.message}`)
+        const record = { name: entry.name, source: entry.source, error: err.message }
+        results[index] = { kind: isTransientBuildError(err) ? 'transient' : 'failure', record }
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: workerCount }, () => buildWorker()))
+
   const plugins = []
   const failures = []
   /** 构建环境的网络问题（重试过了仍不行）：与插件无关，不进 failures，见 TransientBuildError */
   const transient = []
-  for (const entry of merged) {
-    // 出处随清单进投影、再进运行时：面板靠它分清「线上这一份是面板装的还是内置的、钉在哪个 commit」
-    const origin = originOf(entry, overrides)
-    if (entry.source?.startsWith('git:')) {
-      process.stdout.write(`构建插件 ${entry.name}（${entry.source}）…`)
-      try {
-        const built = await buildGitPlugin(entry)
-        const deps = built.packages.length ? `，依赖：${built.packages.join('、')}` : ''
-        console.log(` 完成，版本 ${built.entry.version}（plugin.js ${formatSize(built.size)}${deps}）`)
-        plugins.push({ ...built.entry, origin })
-      } catch (err) {
-        // 不在第一个失败处停：每个插件都试一遍、一次报全，面板上才看得出该卸载哪几个
-        console.log(' 失败')
-        console.error(`  ${err.message}`)
-        const record = { name: entry.name, source: entry.source, error: err.message }
-        if (isTransientBuildError(err)) transient.push(record)
-        else failures.push(record)
-      }
-    } else {
-      plugins.push({ ...entry, origin })
-    }
+  for (const item of results) {
+    if (item.kind === 'ok') plugins.push(item.plugin)
+    else if (item.kind === 'transient') transient.push(item.record)
+    else failures.push(item.record)
   }
   // 有插件构建失败就不部署：线上保持上一次成功的版本。失败的条目留在 D1 里，由人在面板上卸载或撤销。
   // 网络问题报成这次构建的整体错误（build-report 的 error），不记到插件条目上——免得面板建议卸载一个没问题的插件

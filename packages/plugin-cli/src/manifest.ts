@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { existsSync, readFileSync, realpathSync } from 'node:fs'
 import { readFile, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -36,6 +37,187 @@ export class ManifestValidationError extends Error {
 // 同目录下的桩文件；vitest 直接跑 src（.ts），构建后跑 dist（.js），扩展名跟随当前文件
 const here = fileURLToPath(import.meta.url)
 const STUB_PATH = path.join(path.dirname(here), 'stubs', `cloudflare-workers${path.extname(here)}`)
+
+/**
+ * 框架内部的包不许打进插件：插件的能力都从 ctx / session 上取（运行时注入），import 了 @qqbot/runtime
+ * 之类会把第二份运行时打进来，状态与主运行时各管各的。@qqbot/sdk（及子路径）是契约本身，照常放行。
+ *
+ * 在解析阶段按 import 路径拦，而不是看打包后的文件路径：工作区里的包是软链接，
+ * 解析出来的真实路径里没有 node_modules，按路径看会漏掉。
+ */
+export const frameworkGuard: esbuild.Plugin = {
+  name: 'qqbot-framework-guard',
+  setup(build) {
+    build.onResolve({ filter: /^@qqbot\// }, (args) => {
+      if (args.path === '@qqbot/sdk' || args.path.startsWith('@qqbot/sdk/')) return undefined
+      return {
+        errors: [{ text: `插件不能 import 框架内部的包 ${args.path}：能力都从 ctx / session 上取，只有 @qqbot/sdk 可以打包进插件` }],
+      }
+    })
+  },
+}
+
+/** SDK 在产物里的虚拟命名空间：产物注释写成 `// qqbot-sdk:src/plugin.ts`，见 sdkNamespace */
+const SDK_NAMESPACE = 'qqbot-sdk'
+
+/** SDK 包根目录：从入口往上找最近的 package.json；找不到就用入口所在目录 */
+function packageRootOf(file: string): string {
+  let dir = path.dirname(file)
+  for (;;) {
+    if (existsSync(path.join(dir, 'package.json'))) return dir
+    const parent = path.dirname(dir)
+    if (parent === dir) return path.dirname(file)
+    dir = parent
+  }
+}
+
+const LOADERS: Record<string, esbuild.Loader> = {
+  '.ts': 'ts',
+  '.mts': 'ts',
+  '.cts': 'ts',
+  '.tsx': 'tsx',
+  '.js': 'js',
+  '.mjs': 'js',
+  '.cjs': 'js',
+  '.jsx': 'jsx',
+  '.json': 'json',
+}
+
+function readSdkExports(root: string): Record<string, unknown> | undefined {
+  try {
+    const raw = readFileSync(path.join(root, 'package.json'), 'utf8')
+    const pkg = JSON.parse(raw) as { exports?: unknown }
+    if (pkg.exports && typeof pkg.exports === 'object' && !Array.isArray(pkg.exports)) {
+      return pkg.exports as Record<string, unknown>
+    }
+  } catch {}
+  return undefined
+}
+
+function extractExportTarget(value: unknown): string | undefined {
+  if (typeof value === 'string') return value
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Record<string, unknown>
+    for (const cond of ['workerd', 'worker', 'browser', 'import', 'default']) {
+      const target = extractExportTarget(record[cond])
+      if (target) return target
+    }
+  }
+  return undefined
+}
+
+/**
+ * 把 alias 指过去的 SDK（含 `@qqbot/sdk/*` 子路径）解析进固定的虚拟命名空间，让产物与构建机无关。
+ *
+ * SDK 一律用机器人仓库（或 plugin-cli 自带）的那一份，经 alias 指向一个绝对路径。esbuild 会把每个输入文件
+ * 相对 absWorkingDir 的路径写进产物注释：git 插件解包在构建机的临时目录里，SDK 却在机器人仓库里，
+ * 注释就成了 `// ../../../../opt/buildhome/repo/packages/sdk/src/plugin.ts`——同一组插件换一台机器、
+ * 换个仓库位置，plugin.js 的 integrity 就不同，投影哈希跟着变。放进虚拟命名空间后路径只相对 SDK 自己的
+ * 包根目录，产物只取决于 SDK 的内容与目录结构。
+ *
+ * 同时接管 `@qqbot/sdk` 与 `@qqbot/sdk/*`（不能把 `@qqbot/sdk` 留在 esbuild 的 alias 里，否则
+ * esbuild 前缀替换会把 `@qqbot/sdk/cron` 拼成 `.../index.ts/cron`）：按 SDK 的 `package.json#exports`
+ * 解析子路径，入口指向 `src/*.ts` 时顺带把 `dist/*.js` 映射回 `src/*.ts`；SDK 内部的相对 import
+ * 用 esbuild 自己的解析规则解析出真实文件，还在 SDK 目录里的继续留在命名空间内，外部的（`cloudflare:*`）原样交还。
+ */
+export function sdkNamespace(sdkEntry: string): esbuild.Plugin {
+  let absEntry = path.resolve(sdkEntry)
+  try {
+    // 归一化软链（pnpm node_modules、macOS /var -> /private/var 等），确保与 esbuild build.resolve 返回的真实路径同源
+    absEntry = realpathSync(absEntry)
+  } catch {}
+  const root = packageRootOf(absEntry)
+  const exportsMap = readSdkExports(root)
+  const entryRel = path.relative(root, absEntry).split(path.sep).join('/')
+  const isSourceEntry = /^src\/.+\.[cm]?tsx?$/.test(entryRel)
+
+  const resolveSubpath = (subpath: string): { file: string } | { error: string } => {
+    const exportKey = `.${subpath}`
+    if (exportsMap) {
+      if (!Object.hasOwn(exportsMap, exportKey)) {
+        return { error: `Package subpath "${exportKey}" is not defined by "exports" in @qqbot/sdk` }
+      }
+      const target = extractExportTarget(exportsMap[exportKey])
+      if (!target) {
+        return { error: `Package subpath "${exportKey}" has no usable import target in @qqbot/sdk` }
+      }
+      const normalized = target.replace(/^\.\//, '')
+      if (isSourceEntry && /^dist\/.+\.[cm]?js$/.test(normalized)) {
+        const srcCandidate = path.join(root, normalized.replace(/^dist\//, 'src/').replace(/\.([cm]?)js$/, '.$1ts'))
+        if (existsSync(srcCandidate)) return { file: srcCandidate }
+      }
+      const file = path.resolve(root, target)
+      const rel = path.relative(root, file)
+      if (rel.startsWith('..') || path.isAbsolute(rel)) {
+        return { error: `Package subpath "${exportKey}" resolves outside @qqbot/sdk` }
+      }
+      return { file }
+    }
+    const file = path.resolve(path.dirname(absEntry), subpath.slice(1))
+    const rel = path.relative(root, file)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) {
+      return { error: `Package subpath "${exportKey}" resolves outside @qqbot/sdk` }
+    }
+    return { file }
+  }
+
+  const toVirtual = (result: esbuild.ResolveResult): esbuild.OnResolveResult => {
+    if (result.errors.length > 0) return { errors: result.errors, warnings: result.warnings }
+    if (result.external || result.namespace !== 'file') return result
+    const rel = path.relative(root, result.path)
+    if (rel.startsWith('..') || path.isAbsolute(rel)) return result
+    return { path: rel.split(path.sep).join('/'), namespace: SDK_NAMESPACE, sideEffects: result.sideEffects }
+  }
+
+  return {
+    name: 'qqbot-sdk-namespace',
+    setup(build) {
+      build.onResolve({ filter: /^@qqbot\/sdk(\/.*)?$/ }, async (args) => {
+        const subpath = args.path.slice('@qqbot/sdk'.length)
+        if (!subpath) {
+          return toVirtual(await build.resolve(absEntry, { kind: args.kind, resolveDir: root }))
+        }
+        const resolved = resolveSubpath(subpath)
+        if ('error' in resolved) return { errors: [{ text: resolved.error }] }
+        return toVirtual(await build.resolve(resolved.file, { kind: args.kind, resolveDir: root }))
+      })
+      build.onResolve({ filter: /.*/, namespace: SDK_NAMESPACE }, async (args) =>
+        toVirtual(
+          await build.resolve(args.path, { kind: args.kind, resolveDir: args.resolveDir, importer: path.join(root, args.importer) }),
+        ),
+      )
+      build.onLoad({ filter: /.*/, namespace: SDK_NAMESPACE }, async (args) => {
+        const file = path.join(root, args.path)
+        return { contents: await readFile(file, 'utf8'), loader: LOADERS[path.extname(file)] ?? 'js', resolveDir: path.dirname(file) }
+      })
+    },
+  }
+}
+
+export function resolveDefaultAlias(custom?: Record<string, string>): Record<string, string> {
+  const merged: Record<string, string> = { ...custom }
+  if (!merged['@qqbot/sdk']) {
+    try {
+      merged['@qqbot/sdk'] = fileURLToPath(import.meta.resolve('@qqbot/sdk'))
+    } catch {}
+  }
+  return merged
+}
+
+/**
+ * 拆出 `@qqbot/sdk` 交给 sdkNamespace，剩余 alias 原样透传给 esbuild，
+ * 避免 esbuild 的前缀 alias 把 `@qqbot/sdk/cron` 错拼成 `.../index.ts/cron`。
+ */
+export function splitSdkAlias(
+  custom?: Record<string, string>,
+): { sdkEntry?: string; esbuildAlias?: Record<string, string> } {
+  const resolved = resolveDefaultAlias(custom)
+  const { '@qqbot/sdk': sdkEntry, ...rest } = resolved
+  return {
+    ...(sdkEntry ? { sdkEntry } : {}),
+    ...(Object.keys(rest).length > 0 ? { esbuildAlias: rest } : {}),
+  }
+}
 
 /**
  * Node 下无法加载 `cloudflare:*`：workers 指向桩；其余模块的动态 import 保留为外部依赖
@@ -116,6 +298,7 @@ async function loadModule(
   alias: Record<string, string> | undefined,
 ): Promise<Record<string, unknown>> {
   const tmpFile = path.join(os.tmpdir(), `qqbot-plugin-${process.pid}-${randomUUID()}.mjs`)
+  const { sdkEntry, esbuildAlias } = splitSdkAlias(alias)
   try {
     await esbuild.build({
       entryPoints: [entry],
@@ -127,8 +310,8 @@ async function loadModule(
       target: 'node20',
       legalComments: 'none',
       logLevel: 'warning',
-      plugins: [cloudflareStubPlugin],
-      ...(alias ? { alias } : {}),
+      plugins: [frameworkGuard, cloudflareStubPlugin, ...(sdkEntry ? [sdkNamespace(sdkEntry)] : [])],
+      ...(esbuildAlias ? { alias: esbuildAlias } : {}),
     })
 
     return (await import(pathToFileURL(tmpFile).href)) as Record<string, unknown>

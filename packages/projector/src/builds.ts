@@ -20,7 +20,11 @@ export interface CloudflareBuildsApiOptions {
   apiToken: string
   fetchImpl?: typeof fetch
   baseUrl?: string
+  /** 单次请求默认超时，默认 30000ms（调用方传入 signal 时以其为准） */
+  timeoutMs?: number
 }
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 
 /**
  * 构建机上的构建与部署命令。
@@ -91,6 +95,7 @@ export interface TriggerBuildOptions {
   branch: string
   /** 可选：钉住某个提交构建 */
   commitHash?: string
+  signal?: AbortSignal
 }
 
 /**
@@ -108,7 +113,8 @@ export class CloudflareBuildsApi {
     this.#token = opts.apiToken
     // 包一层箭头函数：全局 fetch 以属性形式被 this.#fetch() 调用时 workerd 会抛 Illegal invocation
     const impl = opts.fetchImpl ?? fetch
-    this.#fetch = (input, init) => impl(input, init)
+    const timeoutMs = opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.#fetch = (input, init) => impl(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) })
     this.#baseUrl = (opts.baseUrl ?? 'https://api.cloudflare.com/client/v4').replace(/\/+$/, '')
   }
 
@@ -120,6 +126,7 @@ export class CloudflareBuildsApi {
       'POST',
       `/builds/triggers/${encodeURIComponent(triggerUuid)}/builds`,
       body,
+      opts.signal,
     )
     const buildUuid = [result['build_uuid'], result['uuid'], result['id']].find((v): v is string => typeof v === 'string')
     if (!buildUuid) {
@@ -134,10 +141,12 @@ export class CloudflareBuildsApi {
    * 必须显式给 `per_page`：默认页很小，账本里等着回填的构建一旦翻出返回范围，
    * 调用方就会把它当成「这个构建不存在」并按失败收敛——而它其实成功了。
    */
-  async listBuilds(workerTag: string, perPage = BUILDS_PAGE_SIZE): Promise<BuildRecord[]> {
+  async listBuilds(workerTag: string, perPage = BUILDS_PAGE_SIZE, opts?: { signal?: AbortSignal }): Promise<BuildRecord[]> {
     const result = await this.#request<BuildRecord[] | { items?: BuildRecord[] }>(
       'GET',
       `/builds/workers/${encodeURIComponent(workerTag)}/builds?per_page=${perPage}`,
+      undefined,
+      opts?.signal,
     )
     return Array.isArray(result) ? result : (result.items ?? [])
   }
@@ -147,23 +156,29 @@ export class CloudflareBuildsApi {
    * 由引导直接写进去——这两项以前只出现在文档里让用户手抄。
    * 需要 token 具备 Workers Builds Configuration (Edit)，触发构建用的就是这个权限。
    */
-  async updateTrigger(triggerUuid: string, config: TriggerConfig): Promise<void> {
-    await this.#request('PATCH', `/builds/triggers/${encodeURIComponent(triggerUuid)}`, config)
+  async updateTrigger(triggerUuid: string, config: TriggerConfig, opts?: { signal?: AbortSignal }): Promise<void> {
+    await this.#request('PATCH', `/builds/triggers/${encodeURIComponent(triggerUuid)}`, config, opts?.signal)
   }
 
   /** 写 trigger 的构建环境变量（整体合并，未列出的键保持不变） */
-  async putTriggerEnv(triggerUuid: string, vars: Record<string, TriggerEnvValue>): Promise<void> {
-    await this.#request('PATCH', `/builds/triggers/${encodeURIComponent(triggerUuid)}/environment_variables`, vars)
+  async putTriggerEnv(
+    triggerUuid: string,
+    vars: Record<string, TriggerEnvValue>,
+    opts?: { signal?: AbortSignal },
+  ): Promise<void> {
+    await this.#request('PATCH', `/builds/triggers/${encodeURIComponent(triggerUuid)}/environment_variables`, vars, opts?.signal)
   }
 
   /**
    * 列出账号下的 Worker 脚本。`id` 是脚本名，`tag` 是 Builds API 用的标识——
    * 两者不是一回事（填错是账本"永远构建中"的经典原因）。
    */
-  async listScripts(): Promise<Array<{ id: string; tag: string }>> {
+  async listScripts(opts?: { signal?: AbortSignal }): Promise<Array<{ id: string; tag: string }>> {
     const result = await this.#request<Array<{ id?: string; tag?: string }> | { items?: Array<{ id?: string; tag?: string }> }>(
       'GET',
       '/workers/scripts',
+      undefined,
+      opts?.signal,
     )
     const items = Array.isArray(result) ? result : (result.items ?? [])
     return items
@@ -172,11 +187,13 @@ export class CloudflareBuildsApi {
   }
 
   /** 列出某个 Worker 的 Builds trigger；仓库连上 Workers Builds 之前为空 */
-  async listTriggers(workerTag: string): Promise<BuildTrigger[]> {
+  async listTriggers(workerTag: string, opts?: { signal?: AbortSignal }): Promise<BuildTrigger[]> {
     type Raw = { trigger_uuid?: unknown; uuid?: unknown; id?: unknown; branch_includes?: unknown; path_excludes?: unknown }
     const result = await this.#request<Raw[] | { items?: Raw[] }>(
       'GET',
       `/builds/workers/${encodeURIComponent(workerTag)}/triggers`,
+      undefined,
+      opts?.signal,
     )
     const items = Array.isArray(result) ? result : (result.items ?? [])
     const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : [])
@@ -195,16 +212,20 @@ export class CloudflareBuildsApi {
    * 不能取列表第一个：往预览 trigger 写部署命令、从它触发构建，都会打到错的那一路。
    * `scripts/bootstrap/lib/builds.mjs` 的 pickProductionTrigger 是同一条规则。
    */
-  async getTriggerUuid(workerTag: string): Promise<string | null> {
-    const production = (await this.listTriggers(workerTag)).find((t) => !t.branchIncludes.length || productionBranchOf(t) !== null)
+  async getTriggerUuid(workerTag: string, opts?: { signal?: AbortSignal }): Promise<string | null> {
+    const production = (await this.listTriggers(workerTag, opts)).find(
+      (t) => !t.branchIncludes.length || productionBranchOf(t) !== null,
+    )
     return production?.uuid ?? null
   }
 
-  async #request<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown): Promise<T> {
+  async #request<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
     const headers: Record<string, string> = { authorization: `Bearer ${this.#token}` }
     if (body !== undefined) headers['content-type'] = 'application/json'
     const url = `${this.#baseUrl}/accounts/${this.#accountId}${path}`
-    const res = await this.#fetch(url, body === undefined ? { method, headers } : { method, headers, body: JSON.stringify(body) })
+    const reqInit: RequestInit = body === undefined ? { method, headers } : { method, headers, body: JSON.stringify(body) }
+    if (signal) reqInit.signal = signal
+    const res = await this.#fetch(url, reqInit)
     const text = await res.text()
 
     let envelope: { success?: boolean; errors?: CloudflareApiMessage[]; result?: T } | undefined

@@ -429,6 +429,10 @@ export function generateWranglerConfig(opts: {
       config.exports = { ...(base.exports ?? {}), ...pluginExports, ...retiredTombstones(projection) }
       delete config.migrations
     }
+  } else if ((base.migrations ?? []).length > 0) {
+    // 老模型：模板自己维护 migrations 历史（如自有 DO 类），无插件 DO 时也必须保留 migrations，不混入声明式 exports 墓碑
+    config.exports = { ...(base.exports ?? {}) }
+    if (!Object.keys(config.exports).length) delete config.exports
   } else {
     delete config.migrations
     // **没有插件 DO 类时也要带墓碑**：卸载最后一个带 DO 的插件正好落在这条分支上，
