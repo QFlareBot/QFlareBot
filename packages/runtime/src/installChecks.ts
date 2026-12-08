@@ -6,6 +6,7 @@
 import { doExportName } from '@qqbot/projector'
 import { commandKey, validateManifest, type Manifest } from '@qqbot/sdk'
 import { requireDb } from './adminDb.js'
+import { PayloadTooLargeError, readTextWithLimit } from './http.js'
 import {
   listManifestPluginRecords,
   parseGitSource,
@@ -24,6 +25,10 @@ import { prefixesCollide, tablePrefix } from './sqlScope.js'
 import type { RequestScope } from './scope.js'
 import type { AdminDeps } from './admin.js'
 
+/** 拉取 GitHub 文件（manifest.json / package.json / commits.atom）的超时与正文上限 */
+export const GITHUB_FETCH_TIMEOUT_MS = 15_000
+export const GITHUB_BODY_MAX_BYTES = 2 * 1024 * 1024
+
 /**
  * 拉声明清单的结果。失败分两种：400 是来源本身的问题（不存在、不是合法清单），
  * 502 是 GitHub 那边没答上来（网络错误、5xx）——后者与用户填的 source 无关，别让人去改一个本来没错的来源。
@@ -36,15 +41,30 @@ export async function fetchDeclaredManifest(git: GitSource, fetchImpl: typeof fe
   for (const url of urls) {
     let res: Response
     try {
-      res = await fetchImpl(url, { redirect: 'follow' })
+      res = await fetchImpl(url, { redirect: 'follow', signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS) })
     } catch (err) {
       return { ok: false, status: 502, error: `拉取声明清单失败：${err instanceof Error ? err.message : String(err)}` }
     }
-    if (res.status === 404) continue
-    if (!res.ok) return { ok: false, status: res.status >= 500 ? 502 : 400, error: `拉取声明清单失败：HTTP ${res.status} ${url}` }
+    if (res.status === 404) {
+      await res.body?.cancel().catch(() => {})
+      continue
+    }
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return { ok: false, status: res.status >= 500 ? 502 : 400, error: `拉取声明清单失败：HTTP ${res.status} ${url}` }
+    }
+    let text: string
+    try {
+      text = await readTextWithLimit(res, GITHUB_BODY_MAX_BYTES)
+    } catch (err) {
+      if (err instanceof PayloadTooLargeError) {
+        return { ok: false, status: 400, error: `声明清单超过大小上限（2 MiB）：${url}` }
+      }
+      return { ok: false, status: 502, error: `读取声明清单失败：${err instanceof Error ? err.message : String(err)}` }
+    }
     let manifest: Manifest
     try {
-      manifest = JSON.parse(await res.text()) as Manifest
+      manifest = JSON.parse(text) as Manifest
     } catch {
       return { ok: false, status: 400, error: `声明清单不是合法 JSON：${url}` }
     }
@@ -369,9 +389,15 @@ export async function inspectDependencies(git: GitSource, fetchImpl: typeof fetc
   const info: DependencyInfo = { packages: {}, lockfile: null, framework: [] }
   let deps: unknown
   try {
-    const res = await fetchImpl(rawPluginFileUrl(git, 'package.json'), { redirect: 'follow' })
-    if (!res.ok) return info
-    deps = (JSON.parse(await res.text()) as { dependencies?: unknown }).dependencies
+    const res = await fetchImpl(rawPluginFileUrl(git, 'package.json'), {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+    })
+    if (!res.ok) {
+      await res.body?.cancel().catch(() => {})
+      return info
+    }
+    deps = (JSON.parse(await readTextWithLimit(res, GITHUB_BODY_MAX_BYTES)) as { dependencies?: unknown }).dependencies
   } catch {
     return info
   }
@@ -387,8 +413,12 @@ export async function inspectDependencies(git: GitSource, fetchImpl: typeof fetc
   info.lockfile = false
   for (const file of ['package-lock.json', 'pnpm-lock.yaml', 'npm-shrinkwrap.json']) {
     try {
-      const res = await fetchImpl(rawPluginFileUrl(git, file), { headers: { range: 'bytes=0-0' }, redirect: 'follow' })
-      await res.body?.cancel()
+      const res = await fetchImpl(rawPluginFileUrl(git, file), {
+        headers: { range: 'bytes=0-0' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+      })
+      await res.body?.cancel().catch(() => {})
       if (res.ok) {
         info.lockfile = true
         break

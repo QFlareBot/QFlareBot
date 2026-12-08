@@ -3,22 +3,39 @@
  * 回报失败原因（/admin/build-report）。三者共用 authorizeBuildMachine 鉴权。
  */
 import { requireDb } from './adminDb.js'
-import { authenticate, bearerOf, constantTimeEqual } from './auth.js'
-import { error, json, readJson } from './http.js'
+import { checkAuthRateLimit } from './adminLogin.js'
+import { bearerOf, constantTimeEqual, tokenOf, verifyToken } from './auth.js'
+import { error, json, PayloadTooLargeError, readJson } from './http.js'
 import { attachBuildError, getTriggeredBuild, listInFlightInstalls, listManifestPlugins, listRetiredDoClasses, manifestHash, setPluginBuildError } from './manifestStore.js'
 import type { RequestScope } from './scope.js'
+import type { RuntimeEnv } from './types.js'
 
 /**
  * 构建机的鉴权：配置了 BUILD_TOKEN 用它，否则与管理 API 同一鉴权（ADMIN_TOKEN/会话令牌）。
- * 两者都只认请求头（构建脚本一直用 `Authorization: Bearer`），且恒定时间比较。
+ * BUILD_TOKEN 只认请求头（构建脚本一直用 `Authorization: Bearer`），ADMIN_TOKEN/会话令牌照旧认 `?token=`
+ * （构建脚本会原样保留 MANIFEST_URL 里的查询串，手工把管理密钥写进 MANIFEST_URL 的老配置关掉就会 401）。
+ * 有效 HMAC 会话令牌直接放行不消耗限流；原始密钥或猜测先查限流再做恒定时间比较。
  */
-async function authorizeBuildMachine(request: Request, scope: RequestScope): Promise<boolean> {
-  const buildToken = scope.env.BUILD_TOKEN
-  const bearer = bearerOf(request)
-  if (buildToken && bearer && (await constantTimeEqual(bearer, buildToken))) return true
-  // 这里照旧认 `?token=`（管理 API 那边关掉了）：构建脚本会原样保留 MANIFEST_URL 里的查询串，
-  // 手工把管理密钥写进 MANIFEST_URL 的老配置关掉就会 401、构建直接失败
-  return (await authenticate(request, scope.env.ADMIN_TOKEN)).admin
+export async function authorizeBuildMachine(request: Request, env: RuntimeEnv): Promise<Response | null> {
+  const buildToken = env.BUILD_TOKEN
+  const adminToken = env.ADMIN_TOKEN
+  if (!buildToken && !adminToken) return error('未授权', 401)
+
+  const headerBearer = bearerOf(request)
+  const candidate = headerBearer || tokenOf(request)
+  if (!candidate) return error('未授权', 401)
+
+  if (adminToken) {
+    const claims = await verifyToken(candidate, adminToken)
+    if (claims) return claims.kind === 'session' ? null : error('未授权', 401)
+  }
+
+  const limited = await checkAuthRateLimit(request, env)
+  if (limited) return limited
+
+  if (buildToken && headerBearer && (await constantTimeEqual(headerBearer, buildToken))) return null
+  if (adminToken && (await constantTimeEqual(candidate, adminToken))) return null
+  return error('未授权', 401)
 }
 
 /**
@@ -27,8 +44,11 @@ async function authorizeBuildMachine(request: Request, scope: RequestScope): Pro
  * 构建机会带上 `x-build-uuid`（Workers Builds 注入的 WORKERS_CI_BUILD_UUID），据此精确对上触发这次构建的
  * 账本记录；没带的（老构建脚本）退回「最近一条进行中的记录」。
  */
-export async function handleBuildManifest(request: Request, scope: RequestScope): Promise<Response> {
-  if (!(await authorizeBuildMachine(request, scope))) return error('未授权', 401)
+export async function handleBuildManifest(request: Request, scope: RequestScope, authorized = false): Promise<Response> {
+  if (!authorized) {
+    const rejected = await authorizeBuildMachine(request, scope.env)
+    if (rejected) return rejected
+  }
 
   const db = await requireDb(scope)
   if (!db) return error('未绑定 D1（wrangler.jsonc 的 d1_databases），构建清单不可用', 503)
@@ -58,8 +78,11 @@ export async function handleBuildManifest(request: Request, scope: RequestScope)
 }
 
 /** 构建机拉配置：拉取当前 Worker 的基础设施绑定标识（KV ID, D1 ID 等） */
-export async function handleBuildConfig(request: Request, scope: RequestScope): Promise<Response> {
-  if (!(await authorizeBuildMachine(request, scope))) return error('未授权', 401)
+export async function handleBuildConfig(request: Request, scope: RequestScope, authorized = false): Promise<Response> {
+  if (!authorized) {
+    const rejected = await authorizeBuildMachine(request, scope.env)
+    if (rejected) return rejected
+  }
 
   return json({
     ok: true,
@@ -120,12 +143,21 @@ function isReportedFailure(value: unknown): value is ReportedFailure {
  * `health` 是部署前的健康检查（`/healthz?plugins=1`）发现插件在新版本里加载不了：编译过了，但一加载就抛错，
  * 同样不切流量。老 Worker 不认这个值，按 prepare 记，只是文案笼统一些。
  */
-export async function handleBuildReport(request: Request, scope: RequestScope): Promise<Response> {
-  if (!(await authorizeBuildMachine(request, scope))) return error('未授权', 401)
+export async function handleBuildReport(request: Request, scope: RequestScope, authorized = false): Promise<Response> {
+  if (!authorized) {
+    const rejected = await authorizeBuildMachine(request, scope.env)
+    if (rejected) return rejected
+  }
   const db = await requireDb(scope)
   if (!db) return error('未绑定 D1，无处记录构建结果', 503)
 
-  const body = await readJson<{ buildUuid?: unknown; phase?: unknown; failures?: unknown; error?: unknown }>(request)
+  let body: { buildUuid?: unknown; phase?: unknown; failures?: unknown; error?: unknown } | null
+  try {
+    body = await readJson<{ buildUuid?: unknown; phase?: unknown; failures?: unknown; error?: unknown }>(request)
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) return error('请求体过大', 413)
+    throw err
+  }
   if (!body) return error('请求体格式错误', 400)
   const buildUuid = typeof body.buildUuid === 'string' && body.buildUuid.trim() ? body.buildUuid.trim() : null
   const phase = body.phase === 'deploy' || body.phase === 'health' ? body.phase : 'prepare'

@@ -1,10 +1,12 @@
 import { requireDb } from './adminDb.js'
 import { BUILD_DEFERRED, buildAfterChange } from './buildTrigger.js'
-import { error, json, readJson } from './http.js'
+import { error, json, readJson, readTextWithLimit } from './http.js'
 import {
   blockingProblem,
   dependencyWarnings,
   fetchDeclaredManifest,
+  GITHUB_BODY_MAX_BYTES,
+  GITHUB_FETCH_TIMEOUT_MS,
   inspectDependencies,
   inspectSource,
   installWarnings,
@@ -38,7 +40,7 @@ import type { AdminDeps } from './admin.js'
 // 这个文件是入口：安装 / 升级留在这里，其余几块各自一个文件，从这里统一导出（admin.ts、runtime.ts 只认这里）。
 // buildMachine.ts 构建机端点 · installChecks.ts 安装校验 · buildTrigger.ts 触发构建 ·
 // buildLedger.ts 账本同步 · uninstall.ts 卸载与收尾 · managedPlugins.ts 期望状态与线上对照
-export { handleBuildConfig, handleBuildManifest, handleBuildReport } from './buildMachine.js'
+export { authorizeBuildMachine, handleBuildConfig, handleBuildManifest, handleBuildReport } from './buildMachine.js'
 export { DEPENDENCIES_MISSING, DO_MIGRATION_REQUIRED, dependentsOf, knownManifests } from './installChecks.js'
 export { triggerBuild } from './buildTrigger.js'
 export { listBuildsStatus, syncBuildLedgerOnSchedule } from './buildLedger.js'
@@ -177,11 +179,15 @@ async function installFromSource(
  * 私有仓库的 atom 401——只支持公开仓库。
  */
 export async function resolveLatestCommit(owner: string, repo: string, fetchImpl: typeof fetch): Promise<string> {
-  const res = await fetchImpl(`https://github.com/${owner}/${repo}/commits.atom`, { redirect: 'follow' })
+  const res = await fetchImpl(`https://github.com/${owner}/${repo}/commits.atom`, {
+    redirect: 'follow',
+    signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+  })
   if (!res.ok) {
+    await res.body?.cancel().catch(() => {})
     throw new Error(`拉取 ${owner}/${repo} 的 commits.atom 失败（HTTP ${res.status}）：仓库不存在，或是私有仓库（只支持公开的 GitHub 仓库）`)
   }
-  const xml = await res.text()
+  const xml = await readTextWithLimit(res, GITHUB_BODY_MAX_BYTES)
   const firstEntry = /<entry>[\s\S]*?<\/entry>/.exec(xml)?.[0] ?? ''
   const sha = /commit\/([0-9a-f]{40})<\/id>/i.exec(firstEntry)?.[1]
   if (!sha) throw new Error('commits.atom 里没有解析到 commit——仓库是空的？')

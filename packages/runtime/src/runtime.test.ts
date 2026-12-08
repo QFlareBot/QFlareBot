@@ -2,6 +2,7 @@ import { definePlugin } from '@qqbot/sdk'
 import { getKeyPair, hexToBytes } from '@qqbot/api'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRuntime } from './runtime.js'
+import { toAttachments } from './attachments.js'
 import { buildSession } from './session.js'
 import { parseBareCommand, parseCommand } from './dispatcher.js'
 import { resetSnapshotCache } from './store.js'
@@ -580,6 +581,37 @@ describe('scheduled', () => {
     const at = Date.UTC(2026, 8, 18, 9, 0)
     await runtime.scheduled!({ scheduledTime: at, cron: '* * * * *', noRetry() {} } as ScheduledController, createEnv(), createExecutionContext())
     expect(ran).toEqual(['hourly'])
+  })
+
+  it('冷启动定时任务调 ctx.service() 会先跑服务提供者的 onInstall / onBoot', async () => {
+    const order: string[] = []
+    const provider = definePlugin({
+      name: 'cron-provider',
+      version: '1.0.0',
+      hooks: {
+        onInstall: async () => void order.push('provider:install'),
+        onBoot: async () => void order.push('provider:boot'),
+      },
+      services: {
+        svc: () => {
+          order.push('provider:factory')
+          return () => order.push('svc:called')
+        },
+      },
+    })
+    const runner = definePlugin({
+      name: 'cron-runner',
+      version: '1.0.0',
+      depends: { svc: '*' },
+      cron: [{ name: 'tick', cron: '* * * * *', handler: ({ ctx }) => void ctx.service<() => void>('svc')() }],
+    })
+    const runtime = createRuntime({ plugins: [provider, runner] })
+    await runtime.scheduled!(
+      { scheduledTime: Date.UTC(2026, 8, 18, 9, 0), cron: '* * * * *', noRetry() {} } as ScheduledController,
+      createEnv(),
+      createExecutionContext(),
+    )
+    expect(order).toEqual(['provider:install', 'provider:boot', 'provider:factory', 'svc:called'])
   })
 })
 
@@ -1402,6 +1434,10 @@ describe('QQ 全局配置代理（指令面板 / 分享链接）', () => {
     expect(removed.status).toBe(200)
     expect((await removed.json()).ok).toBe(true)
 
+    const encodedRemove = await runtime.fetch!(adminRequest('DELETE', '/qq/panels/..%2Fmenu'), env, createExecutionContext())
+    expect(encodedRemove.status).toBe(200)
+    expect(qq.sent.some((s) => s.url.endsWith('/v2/panels/..%2Fmenu'))).toBe(true)
+
     const sent = qq.sent.filter((s) => s.url.includes('/v2/panels')).find((s) => s.body.scope === 'group')
     expect(sent).toBeDefined()
     expect(sent!.body).toMatchObject({ scope: 'group', target_type: 'all', panel: { items: [] } })
@@ -1509,5 +1545,71 @@ describe('自定义菜单端点', () => {
     expect((await saved.json()).ok).toBe(true)
     const sent = qq.sent.filter((s) => s.url.includes('/v2/menu')).find((s) => s.body.menu)
     expect(sent!.body).toEqual(menu)
+  })
+})
+
+describe('已卸载插件残留配置脱敏与附件 URL 规范化', () => {
+  it('GET /admin/snapshot 对不在当前部署中的插件配置脱敏，PUT /admin/snapshot 往返保留原值', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const env = createEnv()
+    env.KV.store.set(
+      'rt:snapshot',
+      JSON.stringify({
+        revision: 2,
+        plugins: {
+          removed_llm: { enabled: true, config: { api_key: 'sk-secret-retained', model: 'gpt' } },
+          empty_plugin: { enabled: false },
+        },
+      }),
+    )
+    const headers = { authorization: 'Bearer admin-token', 'content-type': 'application/json' }
+    const getRes = await runtime.fetch!(new Request(`${BASE}/admin/snapshot`, { headers }), env, createExecutionContext())
+    expect(getRes.status).toBe(200)
+    const getBody = (await getRes.json()) as { snapshot: Record<string, unknown> }
+    expect(JSON.stringify(getBody)).not.toContain('sk-secret-retained')
+    expect((getBody.snapshot.plugins as Record<string, unknown>).empty_plugin).toEqual({ enabled: false })
+
+    // 整份 PUT 回去，改个顶层开关：残留配置真值不被占位符覆写，响应仍然不漏明文
+    const putRes = await runtime.fetch!(
+      new Request(`${BASE}/admin/snapshot`, {
+        method: 'PUT',
+        headers,
+        body: JSON.stringify({ ...getBody.snapshot, safeMode: true }),
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(putRes.status).toBe(200)
+    expect(JSON.stringify(await putRes.json())).not.toContain('sk-secret-retained')
+    expect(JSON.parse(env.KV.store.get('rt:snapshot')!)).toMatchObject({
+      safeMode: true,
+      plugins: { removed_llm: { enabled: true, config: { api_key: 'sk-secret-retained', model: 'gpt' } } },
+    })
+  })
+
+  it('toAttachments 规范化协议相对、http 前缀域名与端口，并过滤空串与非法协议', () => {
+    const out = toAttachments([
+      { url: 'https://cdn.qq.com/a.png', filename: 'a.png' },
+      { url: 'http://cdn.qq.com/b.png' },
+      { url: '//cdn.qq.com/c.png' },
+      { url: 'http.example.com/d.png' },
+      { url: 'cdn.qq.com:8443/e.png' },
+      { url: '  img.example.com/f.png  ' },
+      { url: '' },
+      { url: '   ' },
+      { url: '/relative/path.png' },
+      { url: '///evil.example/x.png' },
+      { url: 'javascript:alert(1)' },
+      { url: 'data:image/png;base64,AA==' },
+      { url: 'ftp://files.example.com/g.png' },
+    ])
+    expect(out.map((a) => a.url)).toEqual([
+      'https://cdn.qq.com/a.png',
+      'http://cdn.qq.com/b.png',
+      'https://cdn.qq.com/c.png',
+      'https://http.example.com/d.png',
+      'https://cdn.qq.com:8443/e.png',
+      'https://img.example.com/f.png',
+    ])
   })
 })

@@ -66,7 +66,7 @@ describe('auth 令牌', () => {
     expect((await get('/admin/status', { headers: { authorization: `Bearer ${SECRET}` } })).status).toBe(200)
   })
 
-  it('/admin/login 的 token 不是字符串时照常 401，不再抛成 500', async () => {
+  it('/admin/login 的 token 不是字符串时照常 401，不再抛成 500；超大请求体回 413', async () => {
     const runtime = createRuntime({ plugins: [] })
     const env = createEnv()
     const login = (body: unknown) =>
@@ -74,15 +74,27 @@ describe('auth 令牌', () => {
     expect((await login({ token: 12345 })).status).toBe(401)
     expect((await login({})).status).toBe(401)
     expect((await login({ token: `  ${SECRET}  ` })).status).toBe(200)
+    expect((await login({ token: 'x'.repeat(20_000) })).status).toBe(413)
+  })
+
+  it('hmacKey 派生瞬时失败时从 keyCache 驱逐，后续调用可恢复', async () => {
+    const spy = vi.spyOn(crypto.subtle, 'importKey').mockRejectedValueOnce(new Error('transient'))
+    const secret = `ephemeral-${Date.now()}`
+    await expect(signToken({ kind: 'session', exp: Math.floor(Date.now() / 1000) + 60 }, secret)).rejects.toThrow('transient')
+    spy.mockRestore()
+    const token = await signToken({ kind: 'session', exp: Math.floor(Date.now() / 1000) + 60 }, secret)
+    expect(await verifyToken(token, secret)).toMatchObject({ kind: 'session' })
   })
 })
 
 describe('matchPath 通配', () => {
-  it('末尾 /* 捕获剩余路径，可为空', () => {
+  it('末尾 /* 捕获剩余路径，可为空；畸形百分号编码返回 null 而不抛错', () => {
     expect(matchPath('/ui/*', '/ui/')).toEqual({ '*': '' })
     expect(matchPath('/ui/*', '/ui/assets/app.js')).toEqual({ '*': 'assets/app.js' })
     expect(matchPath('/ui/*', '/other')).toBeNull()
     expect(matchPath('/items/:id/*', '/items/7/a/b')).toEqual({ id: '7', '*': 'a/b' })
+    expect(matchPath('/items/:id', '/items/%ZZ')).toBeNull()
+    expect(matchPath('/ui/*', '/ui/%E0%A4%A')).toBeNull()
   })
 })
 
@@ -173,19 +185,26 @@ describe('登录与面板资源', () => {
     expect(await blocked.json()).toMatchObject({ ok: false, error: '登录尝试过多，请稍后再试' })
   })
 
-  it('只限流管理路径下的登录 POST', async () => {
+  it('有效 HMAC 会话令牌不消耗限流；登录 POST 与原始/错误密钥访问管理 API 均受限流', async () => {
     const runtime = createRuntime({ plugins: [], adminPath: '/manage' })
     const limit = vi.fn<RateLimit['limit']>().mockResolvedValue({ success: false })
-    const env = createEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit } })
+    const env = createEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit }, ADMIN_LOGIN_RATE_LIMIT_PERIOD: '60' })
     const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
-    const headers = { authorization: `Bearer ${SECRET}` }
+    const sessionHeaders = { authorization: `Bearer ${await issueSession(SECRET)}` }
 
-    expect((await call('/manage/status', { headers })).status).toBe(200)
-    expect((await call('/manage/login', { headers })).status).toBe(404)
+    // 有效 HMAC 会话令牌完全不碰限流
+    expect((await call('/manage/status', { headers: sessionHeaders })).status).toBe(200)
+    expect((await call('/manage/login', { headers: sessionHeaders })).status).toBe(404)
     expect((await call('/admin/login', { method: 'POST' })).status).toBe(404)
     expect(limit).not.toHaveBeenCalled()
+
+    // 登录 POST、以及用原始密钥或猜测直接访问管理 API 均受限流保护
     expect((await call('/manage/login', { method: 'POST' })).status).toBe(429)
-    expect(limit).toHaveBeenCalledTimes(1)
+    const rawBlocked = await call('/manage/status', { headers: { authorization: `Bearer ${SECRET}` } })
+    expect(rawBlocked.status).toBe(429)
+    expect(rawBlocked.headers.get('retry-after')).toBe('60')
+    expect((await call('/manage/status', { headers: { authorization: 'Bearer wrong' } })).status).toBe(429)
+    expect(limit).toHaveBeenCalledTimes(3)
   })
 
   it('传入 ui 时根路径返回 index，带指纹的资源不可变缓存，SPA 回退，保留路径不受影响', async () => {

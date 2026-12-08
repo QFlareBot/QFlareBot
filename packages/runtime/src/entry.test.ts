@@ -12,6 +12,7 @@ import { resetSnapshotCache } from './store.js'
 import {
   createEnv,
   createExecutionContext,
+  createManifestD1,
   createQQFetch,
   groupMessagePayload,
   signedRequest,
@@ -105,6 +106,46 @@ describe('路由先判定、后建 scope', () => {
     expect((await runtime.fetch!(new Request(`${BASE}/`, { method: 'POST' }), env, createExecutionContext())).status).toBe(404)
     expect((await runtime.fetch!(new Request(`${BASE}/admin/status`), env, createExecutionContext())).status).toBe(401)
     expect((await runtime.fetch!(new Request(`${BASE}/p/none/x`), env, createExecutionContext())).status).toBe(404)
+  })
+
+  it('预检、非法方法、未启用/未鉴权/超限管理与构建请求均在建 scope 前短路，一次 KV 都不读', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const limit = vi.fn<RateLimit['limit']>().mockResolvedValue({ success: false })
+    const { env, reads } = countingEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit }, BUILD_TOKEN: 'build-tok' })
+
+    const opt = await runtime.fetch!(new Request(`${BASE}/p/foo/bar`, { method: 'OPTIONS' }), env, createExecutionContext())
+    expect(opt.status).toBe(204)
+    expect(opt.headers.get('access-control-allow-origin')).toBe('*')
+    expect(opt.headers.get('x-content-type-options')).toBe('nosniff')
+
+    expect((await runtime.fetch!(new Request(`${BASE}/webhook`, { method: 'GET' }), env, createExecutionContext())).status).toBe(405)
+    expect((await runtime.fetch!(new Request(`${BASE}/admin/status`), env, createExecutionContext())).status).toBe(401)
+    expect(
+      (await runtime.fetch!(new Request(`${BASE}/admin/status`, { headers: { authorization: 'Bearer wrong' } }), env, createExecutionContext())).status,
+    ).toBe(429)
+    expect((await runtime.fetch!(new Request(`${BASE}/admin/build-manifest`), env, createExecutionContext())).status).toBe(401)
+    expect(
+      (
+        await runtime.fetch!(
+          new Request(`${BASE}/admin/build-manifest`, { headers: { authorization: 'Bearer wrong' } }),
+          env,
+          createExecutionContext(),
+        )
+      ).status,
+    ).toBe(429)
+
+    const { env: disabledEnv, reads: disabledReads } = countingEnv({ ADMIN_TOKEN: undefined, BUILD_TOKEN: 'build-tok', DB: createManifestD1() })
+    expect((await runtime.fetch!(new Request(`${BASE}/admin/status`), disabledEnv, createExecutionContext())).status).toBe(403)
+    expect(disabledReads).toEqual([])
+    expect(reads).toEqual([])
+
+    // ADMIN_TOKEN 未设但 BUILD_TOKEN 已设时，构建机端点照常放行
+    const manifest = await runtime.fetch!(
+      new Request(`${BASE}/admin/build-manifest`, { headers: { authorization: 'Bearer build-tok' } }),
+      disabledEnv,
+      createExecutionContext(),
+    )
+    expect(manifest.status).toBe(200)
   })
 })
 

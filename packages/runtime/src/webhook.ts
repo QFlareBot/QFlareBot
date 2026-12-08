@@ -3,13 +3,16 @@ import { toEventName, type Logger } from '@qqbot/sdk'
 import { claimEvent } from './dedupe.js'
 import type { DispatchReport } from './dispatcher.js'
 import { CONTENT_LIMIT, recordEvent } from './events.js'
-import { error, json } from './http.js'
+import { error, json, PayloadTooLargeError, readTextWithLimit } from './http.js'
 import { errorInfo } from './logger.js'
 import { DISPATCH_KIND } from './logs.js'
 import type { RequestScope } from './scope.js'
 import type { ResolvedOptions } from './types.js'
 
 const ACK = { op: OpCode.HttpCallbackAck }
+
+/** Webhook 请求体字节上限（1 MiB）：QQ 回调载荷远小于此，超限直接 413 防止内存打爆 */
+export const WEBHOOK_BODY_LIMIT = 1_048_576
 
 /**
  * 签名不符时，回调验证只替这种形状的 event_ts / plain_token 签名（平台发来的是秒级时间戳和一串字母数字）。
@@ -92,7 +95,13 @@ export async function handleWebhook(
   if (request.method !== 'POST') return error('Method Not Allowed', 405)
   if (!scope.bot) return error('机器人尚未配置 AppID/AppSecret', 503)
 
-  const rawBody = await request.text()
+  let rawBody: string
+  try {
+    rawBody = await readTextWithLimit(request, WEBHOOK_BODY_LIMIT)
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) return error('请求体过大', 413)
+    throw err
+  }
   const payload = parsePayload(rawBody)
   if (!payload) return error('请求体不是合法 JSON', 400)
 

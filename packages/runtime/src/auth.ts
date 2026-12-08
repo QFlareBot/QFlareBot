@@ -14,7 +14,13 @@ const keyCache = new Map<string, Promise<CryptoKey>>()
 function hmacKey(secret: string): Promise<CryptoKey> {
   let key = keyCache.get(secret)
   if (!key) {
-    key = crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+    // 失败的派生不留缓存：否则一次瞬时错误会被永久记住，之后连重试的机会都没有
+    key = crypto.subtle
+      .importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
+      .catch((err: unknown) => {
+        keyCache.delete(secret)
+        throw err
+      })
     keyCache.set(secret, key)
   }
   return key
@@ -64,6 +70,13 @@ export function bearerOf(request: Request): string {
   return header.startsWith('Bearer ') ? header.slice(7).trim() : ''
 }
 
+export function tokenOf(request: Request, options: AuthenticateOptions = {}): string {
+  const header = bearerOf(request)
+  if (header) return header
+  if (options.queryToken === false) return ''
+  return new URL(request.url).searchParams.get('token') ?? ''
+}
+
 async function sha256(text: string): Promise<Uint8Array> {
   return new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(text)))
 }
@@ -97,14 +110,16 @@ export async function authenticate(
   options: AuthenticateOptions = {},
 ): Promise<AuthResult> {
   if (!adminToken) return NONE
-  const fromQuery = options.queryToken === false ? '' : new URL(request.url).searchParams.get('token')
-  const bearer = bearerOf(request) || fromQuery || ''
+  const bearer = tokenOf(request, options)
   if (!bearer) return NONE
-  if (await constantTimeEqual(bearer, adminToken)) return { admin: true, bridgePlugin: undefined }
   const claims = await verifyToken(bearer, adminToken)
-  if (!claims) return NONE
-  if (claims.kind === 'session') return { admin: true, bridgePlugin: undefined }
-  return { admin: false, bridgePlugin: claims.plugin }
+  if (claims) {
+    return claims.kind === 'session'
+      ? { admin: true, bridgePlugin: undefined }
+      : { admin: false, bridgePlugin: claims.plugin }
+  }
+  if (await constantTimeEqual(bearer, adminToken)) return { admin: true, bridgePlugin: undefined }
+  return NONE
 }
 
 export const SESSION_TTL_SEC = 7 * 24 * 3600

@@ -1,5 +1,5 @@
 import { CORE_TOOLS_SERVICE } from '@qqbot/sdk'
-import type { BotApi, PluginContext, ScopedDB, ScopedKV, ScopedR2, StoredObject, Session, ToolActor } from '@qqbot/sdk'
+import type { BotApi, PluginContext, PluginDefinition, ScopedDB, ScopedKV, ScopedR2, StoredObject, Session, ToolActor } from '@qqbot/sdk'
 import { botAdminsOf } from './botAdmins.js'
 import { withConfigDefaults } from './configSchema.js'
 import { createLogger } from './logger.js'
@@ -33,6 +33,14 @@ export class ContextFactory {
   private readonly services = new Map<string, unknown>()
   private readonly providerServices = new Map<string, Promise<unknown>>()
   private readonly pending = new Map<string, Promise<void>>()
+  /** 正在解析的服务（单次请求内用于配合环检测打破 A ↔ B 自/互等死锁） */
+  private readonly inResolve = new Set<string>()
+  /** 正在执行 prepare() 的插件（防止生命周期钩子重入自己的 ensureReady） */
+  private readonly preparing = new Set<string>()
+  /** 正在执行 ensureReady() 的服务提供者（防止同请求递归重入） */
+  private readonly inEnsureReady = new Set<string>()
+  /** 本次请求内已启动的提供者生命周期任务，避免同一提供者提供多个服务时重复跑 */
+  private readonly readyTasks = new Map<string, Promise<void>>()
   /** 解析失败的服务及原因：可选依赖吞掉了错误，插件调用 ctx.service() 时再如实报出来 */
   private readonly unavailable = new Map<string, string>()
   private actor?: ToolActor
@@ -152,14 +160,42 @@ export class ContextFactory {
    */
   async prepare(plugin: RegisteredPlugin): Promise<PluginContext<unknown>> {
     const depends = plugin.manifest.depends ?? {}
-    for (const service of this.closure(Object.keys(depends))) {
-      try {
-        await this.resolveService(service)
-      } catch (err) {
-        if (Object.hasOwn(depends, service) && !isOptionalDependency(depends[service])) throw err
+    const self = plugin.manifest.name
+    const entered = !this.preparing.has(self)
+    if (entered) this.preparing.add(self)
+    try {
+      for (const service of this.closure(Object.keys(depends))) {
+        // 只有当 service 正在解析且沿依赖图能回到当前插件时才跳过，打破环依赖死锁；
+        // 无环的并发请求仍正常 await this.pending 里的任务，保证拿到完整初始化后的服务。
+        if (this.inResolve.has(service) && this.reachesPlugin(service, self)) continue
+        try {
+          await this.resolveService(service)
+        } catch (err) {
+          if (Object.hasOwn(depends, service) && !isOptionalDependency(depends[service])) throw err
+        }
       }
+      return this.for(plugin)
+    } finally {
+      if (entered) this.preparing.delete(self)
     }
-    return this.for(plugin)
+  }
+
+  /** 判断从 serviceName 沿提供者及其 depends 出发是否能到达 targetPlugin（即存在依赖环） */
+  private reachesPlugin(serviceName: string, targetPlugin: string): boolean {
+    const { registry, snapshot } = this.options
+    const visited = new Set<string>()
+    const walk = (service: string): boolean => {
+      if (visited.has(service)) return false
+      visited.add(service)
+      const providerName = providerFor(registry, snapshot, service)
+      if (!providerName) return false
+      if (providerName === targetPlugin) return true
+      for (const dep of Object.keys(registry.get(providerName)?.manifest.depends ?? {})) {
+        if (walk(dep)) return true
+      }
+      return false
+    }
+    return walk(serviceName)
   }
 
   /**
@@ -187,6 +223,7 @@ export class ContextFactory {
     let task = this.pending.get(serviceName)
     if (task) return task
 
+    this.inResolve.add(serviceName)
     task = (async () => {
       const providerName = providerFor(this.options.registry, this.options.snapshot, serviceName)!
       const provider = this.options.registry.get(providerName)!
@@ -194,12 +231,35 @@ export class ContextFactory {
         throw new Error(`服务 ${serviceName} 的提供者 ${providerName} 未启用`)
       }
       this.services.set(serviceName, await this.resolveProviderService(provider, serviceName))
-    })().catch((err: unknown) => {
-      this.unavailable.set(serviceName, err instanceof Error ? err.message : String(err))
-      throw err
-    })
+    })()
+      .catch((err: unknown) => {
+        this.unavailable.set(serviceName, err instanceof Error ? err.message : String(err))
+        throw err
+      })
+      .finally(() => {
+        this.inResolve.delete(serviceName)
+      })
     this.pending.set(serviceName, task)
     return task
+  }
+
+  private async ensureProviderReady(provider: RegisteredPlugin, def: PluginDefinition<unknown>): Promise<void> {
+    const name = provider.manifest.name
+    if (this.inEnsureReady.has(name) || this.preparing.has(name)) return
+    let task = this.readyTasks.get(name)
+    if (!task) {
+      this.inEnsureReady.add(name)
+      task = ensureReady(provider, def, this.options.env, this, createLogger('runtime'))
+        .catch((err: unknown) => {
+          this.readyTasks.delete(name)
+          throw err
+        })
+        .finally(() => {
+          this.inEnsureReady.delete(name)
+        })
+      this.readyTasks.set(name, task)
+    }
+    await task
   }
 
   /** 普通服务与工具绑定共享实例；同名服务的不同提供者各自缓存。 */
@@ -216,6 +276,9 @@ export class ContextFactory {
         if (typeof factory !== 'function') {
           throw new Error(`插件 ${provider.manifest.name} 未提供服务 ${serviceName}`)
         }
+        // 冷启动时 HTTP 路由与 Cron 直接调 ctx.service()，不会经过事件分发器的 providers 预热；
+        // 在创建服务实例前先跑提供者的 onInstall / onBoot，避免首次访问撞 no such table。
+        await this.ensureProviderReady(provider, def!)
         return factory(this.for(provider))
       })()
       this.providerServices.set(key, task)

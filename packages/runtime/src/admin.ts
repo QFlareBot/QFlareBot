@@ -1,8 +1,10 @@
 import { QQApiError, QQBotClient, createBindTask, createTokenProvider, pollBindResult, type WebhookPayload } from '@qqbot/api'
 import type { Logger, OutgoingMessage, SendOptions, SendResult, SendTarget } from '@qqbot/sdk'
 import { validateToolValue, type PluginToolPolicy } from '@qqbot/sdk'
-import { authenticate, issueBridge } from './auth.js'
+import { authenticateWithRateLimit } from './adminLogin.js'
+import { issueBridge } from './auth.js'
 import {
+  authorizeBuildMachine,
   checkPluginUpdate,
   dependentsOf,
   handleBuildConfig,
@@ -40,7 +42,7 @@ import {
   writeSavedBots,
   writeSnapshot,
 } from './store.js'
-import type { GroupScope, PluginState, ResolvedOptions, Snapshot } from './types.js'
+import type { GroupScope, PluginState, ResolvedOptions, RuntimeEnv, Snapshot } from './types.js'
 
 export interface AdminDeps {
   registry: PluginRegistry
@@ -261,12 +263,21 @@ function mergedConfig(registry: PluginRegistry, snapshot: Snapshot, name: string
   return withConfigDefaults(snapshot.plugins[name]?.config, manifest.defaultConfig, manifest.configSchema) ?? manifest.defaultConfig
 }
 
-/** 整份快照里的 writeOnly 配置换成占位符（GET /admin/snapshot）；插件不在线上（没有 schema）的原样 */
+const REDACTED_UNKNOWN_CONFIG = '__qflare_redacted__'
+
+/**
+ * 整份快照里的 writeOnly 配置换成占位符（GET /admin/snapshot）。
+ * 插件不在当前部署里（如未清数据卸载后留下的配置）时拿不到 configSchema，无法分辨哪些字段是 writeOnly，
+ * 整块 config 脱敏为占位符，避免明文泄漏残留密钥；PUT /admin/snapshot 原样交回该占位符时还原当前快照里的真值。
+ */
 function maskSnapshot(registry: PluginRegistry, snapshot: Snapshot): Snapshot {
   const plugins = Object.fromEntries(
     Object.entries(snapshot.plugins).map(([name, state]) => {
-      const schema = registry.get(name)?.manifest.configSchema
-      return [name, schema && state?.config !== undefined ? { ...state, config: maskSecrets(schema, state.config) } : state]
+      if (!state || state.config === undefined) return [name, state]
+      const registered = registry.get(name)
+      if (!registered) return [name, { ...state, config: REDACTED_UNKNOWN_CONFIG }]
+      const schema = registered.manifest.configSchema
+      return [name, schema ? { ...state, config: maskSecrets(schema, state.config) } : state]
     }),
   )
   return { ...snapshot, plugins }
@@ -276,12 +287,49 @@ function maskSnapshot(registry: PluginRegistry, snapshot: Snapshot): Snapshot {
 function restoreSnapshot(registry: PluginRegistry, incoming: Snapshot, current: Snapshot): Snapshot {
   const plugins = Object.fromEntries(
     Object.entries(incoming.plugins).map(([name, state]) => {
-      const schema = registry.get(name)?.manifest.configSchema
-      if (!schema || !state || state.config === undefined) return [name, state]
+      if (!state || state.config === undefined) return [name, state]
+      const registered = registry.get(name)
+      if (!registered) {
+        if (state.config !== REDACTED_UNKNOWN_CONFIG) return [name, state]
+        const prev = current.plugins[name]
+        if (prev && prev.config !== undefined) return [name, { ...state, config: prev.config }]
+        const { config: _dropped, ...rest } = state
+        return [name, rest]
+      }
+      const schema = registered.manifest.configSchema
+      if (!schema) return [name, state]
       return [name, { ...state, config: restoreSecrets(schema, state.config, mergedConfig(registry, current, name)) }]
     }),
   )
   return { ...incoming, plugins }
+}
+
+function isBuildMachineRoute(method: string, sub: string): boolean {
+  return (
+    (method === 'GET' && (sub === '/build-manifest' || sub === '/build-config')) ||
+    (method === 'POST' && sub === '/build-report')
+  )
+}
+
+/**
+ * 在建立 RequestScope（读 KV）之前先完成管理 API / 构建机端点的鉴权与限流，
+ * 避免未授权或超限请求白白消耗 KV 读取；通过后返回 null。
+ */
+export async function authorizeAdminRequest(request: Request, env: RuntimeEnv, adminPath: string): Promise<Response | null> {
+  const url = new URL(request.url)
+  const sub = url.pathname.slice(adminPath.length) || '/'
+  if (isBuildMachineRoute(request.method, sub)) {
+    return authorizeBuildMachine(request, env)
+  }
+
+  const token = env.ADMIN_TOKEN
+  if (!token) return error('管理 API 未启用：请设置 ADMIN_TOKEN', 403)
+
+  // 管理 API 只认请求头：面板、构建机、curl 都这么调，`?token=` 只留给插件页（见 routes.ts）
+  const { auth, rateLimited } = await authenticateWithRateLimit(request, env, { queryToken: false })
+  if (rateLimited) return rateLimited
+  if (!auth.admin) return error('未授权', 401)
+  return null
 }
 
 /**
@@ -330,22 +378,24 @@ function restoreSnapshot(registry: PluginRegistry, incoming: Snapshot, current: 
  * POST /admin/builds                触发 Workers Builds 重建（{ branch } 可选），返回 buildUuid
  * GET  /admin/builds                安装/构建账本，顺带同步进行中构建的状态与 commit
  */
-export async function handleAdmin(request: Request, scope: RequestScope, deps: AdminDeps): Promise<Response> {
+export async function handleAdmin(request: Request, scope: RequestScope, deps: AdminDeps, authorized = false): Promise<Response> {
+  if (!authorized) {
+    const rejected = await authorizeAdminRequest(request, scope.env, deps.options.adminPath)
+    if (rejected) return rejected
+  }
+
   const url = new URL(request.url)
   const sub = url.pathname.slice(deps.options.adminPath.length) || '/'
   const method = request.method
 
   // 构建机拉清单、拉基础设施配置、回报失败原因：BUILD_TOKEN 优先，未配置时与面板同一鉴权（ADMIN_TOKEN 本身可未配置）；
   // 放在 ADMIN_TOKEN 存在性检查之前，构建端点不随管理 API 一起关闭
-  if (method === 'GET' && sub === '/build-manifest') return handleBuildManifest(request, scope)
-  if (method === 'GET' && sub === '/build-config') return handleBuildConfig(request, scope)
-  if (method === 'POST' && sub === '/build-report') return handleBuildReport(request, scope)
+  if (method === 'GET' && sub === '/build-manifest') return handleBuildManifest(request, scope, true)
+  if (method === 'GET' && sub === '/build-config') return handleBuildConfig(request, scope, true)
+  if (method === 'POST' && sub === '/build-report') return handleBuildReport(request, scope, true)
 
   const token = scope.env.ADMIN_TOKEN
   if (!token) return error('管理 API 未启用：请设置 ADMIN_TOKEN', 403)
-
-  // 管理 API 只认请求头：面板、构建机、curl 都这么调，`?token=` 只留给插件页（见 routes.ts）
-  if (!(await authenticate(request, token, { queryToken: false })).admin) return error('未授权', 401)
 
   if (method === 'GET' && sub === '/status') {
     const stats = await dispatchStats(scope.env, deps.options.fetchImpl, (p) => scope.execCtx.waitUntil(p))
@@ -728,7 +778,7 @@ export async function handleAdmin(request: Request, scope: RequestScope, deps: A
   const panelRemove = matchPath('/qq/panels/:panelId', sub)
   if (panelRemove && method === 'DELETE') {
     if (!scope.api) return error('机器人尚未配置 AppID/AppSecret', 503)
-    const { status, data } = await qqRaw(scope.api, 'DELETE', `/v2/panels/${panelRemove.panelId}`)
+    const { status, data } = await qqRaw(scope.api, 'DELETE', `/v2/panels/${encodeURIComponent(panelRemove.panelId!)}`)
     deps.logger.info('删除 QQ 指令面板', { panelId: panelRemove.panelId, status })
     return json({ ok: status > 0 && status < 300, status, data })
   }

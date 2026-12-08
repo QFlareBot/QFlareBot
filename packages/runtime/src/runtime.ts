@@ -1,15 +1,15 @@
-import { handleAdmin } from './admin.js'
+import { authorizeAdminRequest, handleAdmin } from './admin.js'
 import { handleAdminLogin } from './adminLogin.js'
 import { processPendingCleanups, syncBuildLedgerOnSchedule } from './adminManifest.js'
 import { serveAsset } from './assets.js'
 import { cronMatches } from './cron.js'
 import { pruneSeenEvents } from './dedupe.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
-import { error, json } from './http.js'
+import { error, json, PayloadTooLargeError } from './http.js'
 import { ensureReady } from './lifecycle.js'
 import { createLogger, errorInfo } from './logger.js'
 import { PluginRegistry } from './registry.js'
-import { handlePluginRoute, PLUGIN_ROUTE_PREFIX } from './routes.js'
+import { handlePluginRoute, PLUGIN_ROUTE_PREFIX, pluginCorsPreflight } from './routes.js'
 import { RequestScope } from './scope.js'
 import { SnapshotConflict } from './store.js'
 import type { ResolvedOptions, RuntimeEnv, RuntimeOptions } from './types.js'
@@ -86,17 +86,27 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
           return error('Not Found', 404)
         }
 
-        if (!isWebhook && request.method === 'POST' && pathname === resolved.adminPath + '/login') {
-          return await handleAdminLogin(request, env)
+        // 不依赖快照与机器人凭证的廉价拒绝全部提前，避免预检、非法方法、未鉴权或超限请求白读 KV
+        if (isWebhook) {
+          if (request.method !== 'POST') return error('Method Not Allowed', 405)
+        } else if (isAdmin) {
+          if (request.method === 'POST' && pathname === resolved.adminPath + '/login') {
+            return await handleAdminLogin(request, env)
+          }
+          const rejected = await authorizeAdminRequest(request, env, resolved.adminPath)
+          if (rejected) return rejected
+        } else if (isPluginRoute && request.method === 'OPTIONS') {
+          return pluginCorsPreflight(url.searchParams.has('token'))
         }
 
         const scope = await RequestScope.create(env, execCtx, registry, resolved, logger, url.origin)
         if (isWebhook) return await handleWebhook(request, scope, resolved, logger)
         if (isAdmin) {
-          return await handleAdmin(request, scope, { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION })
+          return await handleAdmin(request, scope, { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION }, true)
         }
         return await handlePluginRoute(request, scope, registry, logger)
       } catch (err) {
+        if (err instanceof PayloadTooLargeError) return error('请求体过大', 413)
         if (err instanceof SnapshotConflict) return json({ ok: false, error: err.message, revision: err.revision }, 409)
         logger.error('请求处理异常', { path: pathname, ...errorInfo(err) })
         return error('Internal Error', 500)

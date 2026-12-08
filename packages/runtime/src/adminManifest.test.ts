@@ -1,6 +1,7 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { definePlugin, type Manifest } from '@qqbot/sdk'
 import { BUILD_COMMAND, BUILD_PATH_EXCLUDES, DEPLOY_COMMAND } from '@qqbot/projector'
+import { issueSession } from './auth.js'
 import { createRuntime } from './runtime.js'
 import {
   addPendingCleanup,
@@ -1694,6 +1695,83 @@ describe('构建机端点的鉴权与以前一致', () => {
     expect((await call(`/admin/build-manifest?token=${ADMIN}`)).status).toBe(200)
     expect((await call('/admin/build-manifest', { headers: { authorization: `Bearer ${BUILD_TOKEN}` } })).status).toBe(200)
     expect((await call('/admin/build-manifest', { headers: { authorization: `Bearer ${BUILD_TOKEN}x` } })).status).toBe(401)
+  })
+
+  it('构建机端点接入登录限流：有效 HMAC 会话令牌不耗额度，原始/错误令牌超限时返回 429', async () => {
+    const limit = vi.fn<RateLimit['limit']>().mockResolvedValue({ success: false })
+    const { call } = setup({ ADMIN_LOGIN_RATE_LIMIT: { limit }, ADMIN_LOGIN_RATE_LIMIT_PERIOD: '60' })
+    const session = await issueSession(ADMIN)
+
+    expect((await call('/admin/build-manifest', { headers: { authorization: `Bearer ${session}` } })).status).toBe(200)
+    expect((await call('/admin/build-config', { headers: { authorization: `Bearer ${session}` } })).status).toBe(200)
+    expect(limit).not.toHaveBeenCalled()
+
+    const blockedManifest = await call('/admin/build-manifest', { headers: { authorization: `Bearer ${BUILD_TOKEN}` } })
+    expect(blockedManifest.status).toBe(429)
+    expect(blockedManifest.headers.get('retry-after')).toBe('60')
+    expect((await call('/admin/build-config', { headers: { authorization: 'Bearer wrong' } })).status).toBe(429)
+    expect((await call('/admin/build-report', { method: 'POST', headers: { authorization: 'Bearer wrong' }, body: '{}' })).status).toBe(429)
+    expect(limit).toHaveBeenCalledTimes(3)
+  })
+})
+
+describe('GitHub 外部拉取超时、响应体取消与大小上限', () => {
+  it('拉取声明清单与 commits.atom 传入 AbortSignal，非 2xx 取消响应体，超过 2 MiB 拒绝', async () => {
+    const signals: Array<AbortSignal | null | undefined> = []
+    let cancelled = 0
+    const makeStreamRes = (status: number) => {
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode('err'))
+        },
+        cancel() {
+          cancelled++
+        },
+      })
+      return new Response(stream, { status })
+    }
+
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      signals.push(init?.signal)
+      const url = String(input)
+      if (url.includes('404-repo')) return makeStreamRes(404)
+      if (url.includes('huge-manifest')) {
+        return new Response('x'.repeat(2 * 1024 * 1024 + 16), { status: 200 })
+      }
+      if (url.includes('commits.atom')) {
+        return new Response('x'.repeat(2 * 1024 * 1024 + 16), { status: 200 })
+      }
+      return new Response(JSON.stringify(declaredManifest()), { status: 200 })
+    }) as typeof fetch
+
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const db = createManifestD1()
+    const env = createEnv({ DB: db })
+    const post = (path: string, body?: unknown) =>
+      runtime.fetch!(
+        new Request(`${BASE}${path}`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+        }),
+        env,
+        createExecutionContext(),
+      )
+
+    const notFound = await post('/admin/manifest/plugins', { source: 'git:me/404-repo@a1b2c3d4e5', dryRun: true })
+    expect(notFound.status).toBe(400)
+    expect(cancelled).toBe(2) // root manifest.json + dist/manifest.json 均取消了未读响应体
+
+    const tooBigManifest = await post('/admin/manifest/plugins', { source: 'git:me/huge-manifest@a1b2c3d4e5', dryRun: true })
+    expect(tooBigManifest.status).toBe(400)
+    expect(((await tooBigManifest.json()) as { error: string }).error).toContain('上限')
+
+    await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: 'git:me/huge-atom@a1b2c3d4e5' })
+    const tooBigAtom = await post('/admin/manifest/plugins/hello/check-update')
+    expect(tooBigAtom.status).toBe(502)
+
+    expect(signals.length).toBeGreaterThanOrEqual(4)
+    expect(signals.every((s) => s instanceof AbortSignal)).toBe(true)
   })
 })
 

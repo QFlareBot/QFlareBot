@@ -238,3 +238,53 @@ describe('事件处理 30 秒上限', () => {
     expect(warnings(warn)).toEqual([])
   })
 })
+
+describe('Webhook 请求体大小上限与方法校验', () => {
+  it('content-length 超出 1 MiB 直接返回 413', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const res = await runtime.fetch!(
+      new Request(`${BASE}/webhook`, {
+        method: 'POST',
+        headers: { 'content-length': String(2 * 1024 * 1024), 'content-type': 'application/json' },
+        body: '{}',
+      }),
+      createEnv(),
+      createExecutionContext(),
+    )
+    expect(res.status).toBe(413)
+  })
+
+  it('无 content-length 的流式超限请求体中途取消并返回 413', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    let cancelled = false
+    let pulls = 0
+    const chunk = new Uint8Array(256 * 1024)
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulls++
+        if (pulls > 20) controller.close()
+        else controller.enqueue(chunk)
+      },
+      cancel() {
+        cancelled = true
+      },
+    })
+    const req = new Request(`${BASE}/webhook`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: stream,
+      // @ts-expect-error Node undici requires duplex for ReadableStream request body
+      duplex: 'half',
+    })
+    const res = await runtime.fetch!(req, createEnv(), createExecutionContext())
+    expect(res.status).toBe(413)
+    expect(cancelled).toBe(true)
+    expect(pulls).toBeLessThan(10)
+  })
+
+  it('非 POST 请求返回 405', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const res = await runtime.fetch!(new Request(`${BASE}/webhook`, { method: 'GET' }), createEnv(), createExecutionContext())
+    expect(res.status).toBe(405)
+  })
+})
