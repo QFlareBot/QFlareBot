@@ -11,6 +11,7 @@ import type {
   CommandHandler,
   CommandSpec,
   CronHandler,
+  CronJob,
   CronSpec,
   EventHandler,
   EventRule,
@@ -52,40 +53,56 @@ function isFn(v: unknown): v is (...args: never[]) => unknown {
   return typeof v === 'function'
 }
 
-/** `'^ping$/i'` 这种带 flags 的键拆成 pattern 与 flags */
+/** `'/^ping$/i'` 这种带 flags 的键拆成 pattern 与 flags；只认合法且不重复的 JS 正则 flags，避免把 `/api/v1/items` 误拆 */
 function splitPattern(key: string): { pattern: string; flags?: string } {
-  const m = /^\/(.*)\/([a-z]*)$/s.exec(key)
+  const m = /^\/(.*)\/([dgimsuvy]*)$/s.exec(key)
   if (!m) return { pattern: key }
-  return m[2] ? { pattern: m[1]!, flags: m[2] } : { pattern: m[1]! }
+  const flags = m[2]!
+  if (new Set(flags).size !== flags.length || (flags.includes('u') && flags.includes('v'))) {
+    return { pattern: key }
+  }
+  return flags ? { pattern: m[1]!, flags } : { pattern: m[1]! }
 }
 
 export function normalizePlugin<C>(def: PluginDefinition<C>): NormalizedPlugin<C> {
-  const commands: NormalizedCommand<C>[] = Object.entries(def.commands ?? {}).map(([name, cmd]) =>
-    isFn(cmd) ? { name, handler: cmd as CommandHandler<C> } : { name, ...(cmd as Command<C> & object) },
-  ) as NormalizedCommand<C>[]
+  const commands: NormalizedCommand<C>[] = Object.entries(def.commands ?? {})
+    .filter(([, cmd]) => cmd !== undefined)
+    .map(([name, cmd]) =>
+      isFn(cmd) ? { name, handler: cmd as CommandHandler<C> } : { name, ...(cmd as Command<C> & object) },
+    ) as NormalizedCommand<C>[]
 
   const regex: NormalizedRegex<C>[] = Array.isArray(def.regex)
-    ? (def.regex as RegexRule<C>[])
-    : Object.entries(def.regex ?? {}).map(([key, rule]) => {
-        const base = splitPattern(key)
-        return isFn(rule) ? { ...base, handler: rule as RegexHandler<C> } : { ...base, ...(rule as object) }
-      }) as NormalizedRegex<C>[]
+    ? (def.regex as Array<RegexRule<C> | undefined>).filter((r): r is RegexRule<C> => r !== undefined)
+    : Object.entries(def.regex ?? {})
+        .filter(([, rule]) => rule !== undefined)
+        .map(([key, rule]) => {
+          const base = splitPattern(key)
+          return isFn(rule) ? { ...base, handler: rule as RegexHandler<C> } : { ...base, ...(rule as object) }
+        }) as NormalizedRegex<C>[]
 
   const events: NormalizedEvent<C>[] = Array.isArray(def.events)
-    ? (def.events as EventRule<C>[]).map(({ event, ...rest }) => ({ ...rest, event: Array.isArray(event) ? event : [event] }))
-    : Object.entries(def.events ?? {}).map(([event, rule]) =>
-        isFn(rule)
-          ? { event: [event as EventName], handler: rule as EventHandler<C> }
-          : { event: [event as EventName], ...(rule as object) },
-      ) as NormalizedEvent<C>[]
+    ? (def.events as Array<EventRule<C> | undefined>)
+        .filter((e): e is EventRule<C> => e !== undefined)
+        .map(({ event, ...rest }) => ({ ...rest, event: Array.isArray(event) ? event : [event] }))
+    : Object.entries(def.events ?? {})
+        .filter(([, rule]) => rule !== undefined)
+        .map(([event, rule]) =>
+          isFn(rule)
+            ? { event: [event as EventName], handler: rule as EventHandler<C> }
+            : { event: [event as EventName], ...(rule as object) },
+        ) as NormalizedEvent<C>[]
 
-  const buttons: NormalizedButton<C>[] = Object.entries(def.buttons ?? {}).map(([id, rule]) =>
-    isFn(rule) ? { id, handler: rule as ButtonHandler<C> } : { id, ...(rule as ButtonRule<C> & object) },
-  ) as NormalizedButton<C>[]
+  const buttons: NormalizedButton<C>[] = Object.entries(def.buttons ?? {})
+    .filter(([, rule]) => rule !== undefined)
+    .map(([id, rule]) =>
+      isFn(rule) ? { id, handler: rule as ButtonHandler<C> } : { id, ...(rule as ButtonRule<C> & object) },
+    ) as NormalizedButton<C>[]
 
   const cron: NormalizedCron<C>[] = Array.isArray(def.cron)
-    ? def.cron
-    : Object.entries(def.cron ?? {}).map(([name, job]) => ({ name, ...job }))
+    ? (def.cron as Array<CronJob<C> | undefined>).filter((job): job is CronJob<C> => job !== undefined)
+    : Object.entries(def.cron ?? {})
+        .filter(([, job]) => job !== undefined)
+        .map(([name, job]) => ({ name, ...job }))
 
   return { commands, regex, events, buttons, cron }
 }

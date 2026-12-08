@@ -1,6 +1,8 @@
 import type { EventName } from './events.js'
 import type { Interaction, InteractionCode, OutgoingMessage, Scene, Session } from './session.js'
 import type { Awaitable, PluginContext } from './context.js'
+import type { DurableContext, PLUGIN_DURABLE_BASE } from './durable.js'
+import type { PluginDurableObject } from './durableBase.js'
 import type { PluginTool } from './tools.js'
 
 /**
@@ -263,7 +265,12 @@ export interface PluginDefinition<C = unknown> {
   /** 向所有工具消费者公开的能力；由框架汇总，不需要依赖某个 Agent 插件。要求 apiVersion 5。 */
   tools?: Record<string, PluginTool<C>>
   /** 自带的 Durable Object 类；投影时加前缀重导出并注册 */
-  durableObjects?: Record<string, unknown>
+  durableObjects?: Record<
+    string,
+    (new (state: DurableObjectState, env: DurableContext) => PluginDurableObject) & {
+      readonly [PLUGIN_DURABLE_BASE]: true
+    }
+  >
 }
 
 /** 处理器参数是逆变的，收集不同 Config 的插件时用这个类型 */

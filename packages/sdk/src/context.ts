@@ -267,6 +267,8 @@ export interface GroupApi {
 
 /** QQ OpenAPI 访问口。`raw` 永远可用，框架未封装的接口直接调它 */
 export interface BotApi {
+  /** 机器人的 AppID（可用于拼头像 URL 等）；未配置或部分替身可能为空串或 undefined */
+  readonly appId?: string
   raw<T = unknown>(
     method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE',
     path: string,

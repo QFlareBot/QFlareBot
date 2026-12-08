@@ -156,6 +156,48 @@ describe('越界的表名一律拒绝', () => {
       /不属于本插件的表名 rt_installs/,
     )
   })
+
+  it('逗号连接绕不过去：FROM {a}, rt_installs 与子查询/括号后的逗号同样拦截', () => {
+    for (const sql of [
+      'SELECT * FROM {a}, rt_installs',
+      'SELECT * FROM {a} AS a, rt_installs AS r',
+      'SELECT * FROM {a}, {b}, sqlite_master',
+      'SELECT * FROM (SELECT 1), sqlite_master',
+      'SELECT * FROM (SELECT a, b FROM {x}) AS sub, sqlite_master',
+      'SELECT * FROM (SELECT * FROM {a}, rt_installs) AS sub',
+      'SELECT * FROM {a} JOIN {b} ON fn(a.id, b.id) = 1, rt_installs',
+      'SELECT * FROM {a}, "rt_installs"',
+      'SELECT * FROM (rt_installs)',
+      'SELECT * FROM ({a}, rt_installs)',
+    ]) {
+      expect(() => scope(sql), sql).toThrow(/不属于本插件的表名|不允许用引号包住表名/)
+    }
+  })
+
+  it('CTE 只在 SELECT 的只读 FROM/JOIN 放行，DML/DDL 写目标一律不豁免', () => {
+    for (const sql of [
+      'WITH rt_installs AS (SELECT 1) DELETE FROM rt_installs',
+      'WITH rt_installs AS (SELECT 1) UPDATE rt_installs SET x = 1',
+      'WITH rt_installs AS (SELECT 1) UPDATE OR IGNORE rt_installs SET x = 1',
+      'WITH rt_installs AS (SELECT 1) INSERT INTO rt_installs (a) VALUES (1)',
+      'WITH rt_installs AS (SELECT 1) INSERT OR REPLACE INTO rt_installs (a) VALUES (1)',
+      'WITH rt_installs AS (SELECT 1) REPLACE INTO rt_installs (a) VALUES (1)',
+      'WITH rt_installs AS (SELECT 1) ALTER TABLE rt_installs ADD COLUMN x INT',
+      'WITH rt_installs AS (SELECT 1) ALTER TABLE {notes} RENAME TO rt_installs',
+      'WITH rt_installs AS (SELECT 1) DROP TABLE rt_installs',
+      'WITH rt_installs AS (SELECT 1) CREATE TRIGGER {tr} AFTER INSERT ON rt_installs BEGIN SELECT 1; END',
+    ]) {
+      expect(() => scope(sql), sql).toThrow(/不属于本插件的表名 rt_installs/)
+    }
+  })
+
+  it('UPDATE OR 冲突策略只放行合法冲突词，真实表名仍校验且不污染非 UPDATE 语句', () => {
+    expect(() => scope('UPDATE OR IGNORE rt_installs SET x = 1')).toThrow(/不属于本插件的表名 rt_installs/)
+    expect(() => scope('UPDATE OR rt_installs SET x = 1')).toThrow(/不属于本插件的表名 rt_installs/)
+    expect(() => scope('UPDATE OR ABORT abort SET x = 1')).toThrow(/不属于本插件的表名 abort/)
+    expect(() => scope('SELECT * FROM or')).toThrow(/不属于本插件的表名 or/)
+    expect(() => scope('SELECT * FROM ignore')).toThrow(/不属于本插件的表名 ignore/)
+  })
 })
 
 describe('不该误伤的地方', () => {
@@ -253,6 +295,82 @@ describe('不该误伤的地方', () => {
 
   it('ctx.db.table() 拼出来的旧写法仍然能用：已经带前缀了', () => {
     expect(scope(`SELECT * FROM ${P}notes`)).toBe('SELECT * FROM p_hello_notes')
+  })
+
+  it('带转义双引号 / 反引号的标识符不让扫描器错位', () => {
+    expect(scope('SELECT "a""b" FROM {notes}')).toBe('SELECT "a""b" FROM p_hello_notes')
+    expect(scope('SELECT "a"" FROM rt_installs" FROM {notes}')).toBe(
+      'SELECT "a"" FROM rt_installs" FROM p_hello_notes',
+    )
+    expect(scope('SELECT `a``b` FROM {notes}')).toBe('SELECT `a``b` FROM p_hello_notes')
+  })
+
+  it('外键约束 ON UPDATE CASCADE / SET NULL / RESTRICT / NO ACTION 不当成 UPDATE 语句', () => {
+    for (const action of ['CASCADE', 'SET NULL', 'RESTRICT', 'NO ACTION']) {
+      const sql = `CREATE TABLE {child} (id INT, pid INT REFERENCES {parent}(id) ON UPDATE ${action})`
+      expect(scope(sql), action).toBe(
+        `CREATE TABLE p_hello_child (id INT, pid INT REFERENCES p_hello_parent(id) ON UPDATE ${action})`,
+      )
+    }
+  })
+
+  it('UPDATE OR ABORT|FAIL|IGNORE|REPLACE|ROLLBACK {t} 正常展开', () => {
+    for (const action of ['ABORT', 'FAIL', 'IGNORE', 'REPLACE', 'ROLLBACK']) {
+      expect(scope(`UPDATE OR ${action} {notes} SET x = 1`), action).toBe(
+        `UPDATE OR ${action} p_hello_notes SET x = 1`,
+      )
+    }
+  })
+
+  it('CREATE TRIGGER 的 ON 消费后立即复位，触发器体内的 ON CONFLICT 与 JOIN ON 不误伤', () => {
+    expect(
+      scope(
+        'CREATE TRIGGER {tr} AFTER INSERT ON {t} BEGIN INSERT INTO {log} (id) VALUES (NEW.id) ON CONFLICT(id) DO UPDATE SET n = n + 1; END',
+      ),
+    ).toBe(
+      'CREATE TRIGGER p_hello_tr AFTER INSERT ON p_hello_t BEGIN INSERT INTO p_hello_log (id) VALUES (NEW.id) ON CONFLICT(id) DO UPDATE SET n = n + 1; END',
+    )
+    expect(
+      scope('CREATE TRIGGER {tr} AFTER INSERT ON {t} BEGIN SELECT * FROM {a} JOIN {b} ON a.id = b.id; END'),
+    ).toBe('CREATE TRIGGER p_hello_tr AFTER INSERT ON p_hello_t BEGIN SELECT * FROM p_hello_a JOIN p_hello_b ON a.id = b.id; END')
+  })
+
+  it('ALTER TABLE 省略 COLUMN 的 RENAME a TO b 不误伤，RENAME TO {new} 仍正常展开', () => {
+    expect(scope('ALTER TABLE {notes} RENAME a TO b')).toBe('ALTER TABLE p_hello_notes RENAME a TO b')
+    expect(scope('ALTER TABLE {notes} RENAME "a" TO "b"')).toBe('ALTER TABLE p_hello_notes RENAME "a" TO "b"')
+    expect(scope('ALTER TABLE {notes} RENAME COLUMN rename TO b')).toBe(
+      'ALTER TABLE p_hello_notes RENAME COLUMN rename TO b',
+    )
+    expect(scope('ALTER TABLE {notes} RENAME rename TO b')).toBe('ALTER TABLE p_hello_notes RENAME rename TO b')
+    expect(scope('ALTER TABLE {notes} RENAME TO {notes2}')).toBe('ALTER TABLE p_hello_notes RENAME TO p_hello_notes2')
+  })
+
+  it('合法逗号连接与子句里的逗号（ORDER/GROUP/LIMIT/WINDOW/RETURNING/函数参数）不误伤', () => {
+    expect(scope('SELECT * FROM {a}, {b} WHERE a.id = b.id ORDER BY a.x, b.y GROUP BY a.x, b.y LIMIT 10, 20')).toBe(
+      'SELECT * FROM p_hello_a, p_hello_b WHERE a.id = b.id ORDER BY a.x, b.y GROUP BY a.x, b.y LIMIT 10, 20',
+    )
+    expect(scope('SELECT a, b FROM {notes} JOIN {tags} ON COALESCE(a, b) = 1')).toBe(
+      'SELECT a, b FROM p_hello_notes JOIN p_hello_tags ON COALESCE(a, b) = 1',
+    )
+    expect(scope('SELECT * FROM {notes} WINDOW w1 AS (ORDER BY a), w2 AS (ORDER BY b)')).toBe(
+      'SELECT * FROM p_hello_notes WINDOW w1 AS (ORDER BY a), w2 AS (ORDER BY b)',
+    )
+    expect(scope('DELETE FROM {notes} RETURNING id, text')).toBe('DELETE FROM p_hello_notes RETURNING id, text')
+    expect(scope('SELECT * FROM (SELECT 1, 2) AS t UNION SELECT 3, 4 FROM {notes}')).toBe(
+      'SELECT * FROM (SELECT 1, 2) AS t UNION SELECT 3, 4 FROM p_hello_notes',
+    )
+  })
+
+  it('CTE 搭配 DML 时：写目标用占位符，子查询或 SELECT 里引用 CTE 仍放行', () => {
+    expect(scope('WITH ids AS (SELECT id FROM {old}) DELETE FROM {notes} WHERE id IN (SELECT id FROM ids)')).toBe(
+      'WITH ids AS (SELECT id FROM p_hello_old) DELETE FROM p_hello_notes WHERE id IN (SELECT id FROM ids)',
+    )
+    expect(scope('WITH src AS (SELECT id, text FROM {old}) INSERT INTO {notes} SELECT id, text FROM src')).toBe(
+      'WITH src AS (SELECT id, text FROM p_hello_old) INSERT INTO p_hello_notes SELECT id, text FROM src',
+    )
+    expect(scope("WITH c AS (SELECT 'abc' AS s) SELECT replace(s, 'a', 'z') FROM c")).toBe(
+      "WITH c AS (SELECT 'abc' AS s) SELECT replace(s, 'a', 'z') FROM c",
+    )
   })
 })
 

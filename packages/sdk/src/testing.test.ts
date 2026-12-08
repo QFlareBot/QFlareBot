@@ -2,9 +2,16 @@
  * 测试替身要和线上一致：线上会拒绝的写法，本地测试里也得拒绝，否则测试全绿、装上机器人才报错。
  */
 import { describe, expect, it } from 'vitest'
-import type { DBStatement, ScopedDB } from './context.js'
+import type { DBStatement, Logger, ScopedDB } from './context.js'
 import { definePlugin } from './plugin.js'
-import { createMockContext, createMockSession, runCommand } from './testing.js'
+import {
+  createMemoryKV,
+  createMockContext,
+  createMockSession,
+  createRecordingApi,
+  runButton,
+  runCommand,
+} from './testing.js'
 
 /** 记录收到的 SQL 的 ScopedDB 替身 */
 function recordingDB() {
@@ -224,7 +231,127 @@ describe('mock session 的新字段与群接口路径', () => {
   it('审批入群申请记录的路径带群 id，和线上一致', async () => {
     const ctx = createMockContext(plugin)
     await ctx.api.group.reviewJoinRequest('G1', 'M1', { approve: true }, 'JR1')
-    const { calls } = ctx.api as typeof ctx.api & { calls: Array<{ method: string; path: string }> }
-    expect(calls.at(-1)).toMatchObject({ method: 'POST', path: '/v2/groups/G1/approval_join_request/M1' })
+    expect(ctx.api.calls.at(-1)).toMatchObject({ method: 'POST', path: '/v2/groups/G1/approval_join_request/M1' })
+    expect(ctx.api.appId).toBe('mock-bot')
+  })
+
+  it('canReply 默认由 messageId / EVENT_ID_REPLYABLE 推导，支持显式覆盖', async () => {
+    // 默认消息事件带 messageId -> 可被动回复
+    expect(createMockSession().canReply).toBe(true)
+    // 无 messageId 但事件在 EVENT_ID_REPLYABLE 里 -> 可被动回复
+    expect(createMockSession({ messageId: null, interaction: { buttonId: 'ok' } }).canReply).toBe(true)
+    expect(createMockSession({ messageId: null, rawType: 'GROUP_ADD_ROBOT' }).canReply).toBe(true)
+    expect(createMockSession({ messageId: null, event: 'qq.group.robot_added' }).canReply).toBe(true)
+    // 无 messageId 且不在 EVENT_ID_REPLYABLE 里 -> 不可被动回复，reply 返回失败
+    const nonReplyable = createMockSession({ messageId: null, event: 'qq.group.robot_removed' })
+    expect(nonReplyable.canReply).toBe(false)
+    expect(await nonReplyable.reply('hi')).toMatchObject({ ok: false, error: '当前事件不支持被动回复' })
+    expect(nonReplyable.replies).toEqual([])
+    // 显式覆盖
+    expect(createMockSession({ messageId: null, canReply: true }).canReply).toBe(true)
+    const forcedOff = createMockSession({ canReply: false })
+    expect(forcedOff.canReply).toBe(false)
+    expect((await forcedOff.reply('hi')).ok).toBe(false)
+  })
+
+  it('mock interaction.ack() 幂等：重复调用返回 false 且不重复记录', async () => {
+    const session = createMockSession({ interaction: { buttonId: 'ok' } })
+    expect(session.interaction!.acked).toBe(false)
+    expect(await session.interaction!.ack(0)).toBe(true)
+    expect(session.interaction!.acked).toBe(true)
+    expect(await session.interaction!.ack(4)).toBe(false)
+    expect(session.acks).toEqual([0])
+  })
+})
+
+describe('MockContext 与 runCommand / runButton 易用性', () => {
+  it('createMockContext 暴露带类型的 kv / r2 / api，支持注入 kv / api / logger 与 flushWaitUntil', async () => {
+    const kv = createMemoryKV()
+    const api = createRecordingApi()
+    const logs: string[] = []
+    const logger: Logger = {
+      debug: (m) => logs.push(`d:${m}`),
+      info: (m) => logs.push(`i:${m}`),
+      warn: (m) => logs.push(`w:${m}`),
+      error: (m) => logs.push(`e:${m}`),
+    }
+
+    const ctx = createMockContext(plugin, { kv, api, logger })
+    expect(ctx.kv).toBe(kv)
+    expect(ctx.api).toBe(api)
+    expect(ctx.api.appId).toBe('mock-bot')
+
+    ctx.logger.info('hello')
+    await ctx.kv.put('a', '1')
+    await ctx.r2.put('obj', 'bytes')
+    expect(ctx.kv.data.get('a')).toBe('1')
+    expect(ctx.r2.data.has('obj')).toBe(true)
+    expect(logs).toEqual(['i:hello'])
+
+    // waitUntil 收集后台任务（含链式 waitUntil），flushWaitUntil 等待全部完成
+    const order: string[] = []
+    ctx.waitUntil(
+      Promise.resolve().then(async () => {
+        order.push('first')
+        ctx.waitUntil(
+          Promise.resolve().then(() => {
+            order.push('second')
+          }),
+        )
+      }),
+    )
+    await ctx.flushWaitUntil()
+    expect(order).toEqual(['first', 'second'])
+
+    // 后台任务抛错时，flushWaitUntil 暴露错误且不残留
+    ctx.waitUntil(Promise.reject(new Error('bg-fail')))
+    await expect(ctx.flushWaitUntil()).rejects.toThrow('bg-fail')
+    await expect(ctx.flushWaitUntil()).resolves.toBeUndefined()
+  })
+
+  it('runCommand / runButton 支持不区分大小写匹配、复用注入的 ctx，并在结果上暴露 ctx', async () => {
+    const p = definePlugin({
+      name: 'counter',
+      commands: {
+        'Pixiv Random': {
+          aliases: ['PR'],
+          async handler({ ctx, argText }) {
+            const count = Number((await ctx.kv.get('count')) ?? '0') + 1
+            await ctx.kv.put('count', String(count))
+            ctx.waitUntil(ctx.kv.put('last', argText))
+            return `#${count}:${argText}`
+          },
+        },
+      },
+      buttons: {
+        reset: {
+          async handler({ ctx }) {
+            await ctx.kv.delete('count')
+            return 0
+          },
+        },
+      },
+    })
+
+    // 大小写和多余空格按 commandKey 归一化匹配，且返回结果直接带 ctx
+    const first = await runCommand(p, 'pixiv  random', 'cat')
+    expect(first.replies).toEqual(['#1:cat'])
+    await first.ctx.flushWaitUntil()
+    expect(first.ctx.kv.data.get('last')).toBe('cat')
+
+    // 注入同一个 MockContext 跨多次调用共享状态
+    const shared = createMockContext(p)
+    const r1 = await runCommand(p, 'pr', 'dog', { ctx: shared })
+    const r2 = await runCommand(p, 'PIXIV RANDOM', 'bird', { ctx: shared })
+    expect(r1.replies).toEqual(['#1:dog'])
+    expect(r2.replies).toEqual(['#2:bird'])
+    expect(r2.ctx).toBe(shared)
+    await shared.flushWaitUntil()
+    expect(shared.kv.data.get('last')).toBe('bird')
+
+    const btn = await runButton(p, 'reset', '', { ctx: shared })
+    expect(btn.code).toBe(0)
+    expect(btn.ctx).toBe(shared)
+    expect(shared.kv.data.has('count')).toBe(false)
   })
 })

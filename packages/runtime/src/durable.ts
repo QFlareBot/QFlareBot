@@ -10,7 +10,13 @@
  */
 import { QQBotClient } from '@qqbot/api'
 import { doExportName } from '@qqbot/projector'
-import { PLUGIN_SCOPE, type BotApi, type DurableContext, type ScopedDurableObjectClass, type ScopedDurableObjects } from '@qqbot/sdk'
+import {
+  PLUGIN_SCOPE,
+  type BotApi,
+  type DurableContext,
+  type DurableScopeFactory,
+  type ScopedDurableObjects,
+} from '@qqbot/sdk'
 import { createScopedDB, createScopedKV, createScopedR2 } from './scoped.js'
 import { createLogger } from './logger.js'
 import { refIndexes } from './refIndex.js'
@@ -18,10 +24,34 @@ import { kvTokenCache, readBotConfig } from './store.js'
 import { unavailableApi } from './unavailableApi.js'
 import type { BotConfig, RuntimeEnv } from './types.js'
 
-/** 给 DO 类挂上作用域工厂并原样返回；投影入口在重导出时调用 */
-export function durableScope<T>(Impl: T, pluginName: string): T {
-  ;(Impl as ScopedDurableObjectClass)[PLUGIN_SCOPE] = (env) => createDurableContext(env as RuntimeEnv, pluginName)
-  return Impl
+/** 与 `@qqbot/sdk` 的 `PLUGIN_SCOPED_ENV` 共享同一个全局 symbol，用于跨打包边界标记已装配好的作用域上下文 */
+const PLUGIN_SCOPED_ENV = Symbol.for('qqbot.durable.scopedEnv')
+
+function brandScoped(ctx: DurableContext): DurableContext {
+  Object.defineProperty(ctx, PLUGIN_SCOPED_ENV, { value: true })
+  return ctx
+}
+
+/**
+ * 返回继承自 `Impl` 的薄包装子类，在调用 `super(state, scopedEnv)` 之前就把裸 `RuntimeEnv`
+ * 换成本插件的作用域上下文，确保插件子类构造器（哪怕在 `super()` 之前）也接触不到裸 `env`，
+ * 且不修改原类 `Impl`。同时在包装类上挂 `PLUGIN_SCOPE` 保持向后兼容。
+ */
+export function durableScope<T extends new (...args: never[]) => unknown>(
+  Impl: T,
+  pluginName: string,
+): (new (state: DurableObjectState, env: unknown) => InstanceType<T>) & Omit<T, never> {
+  const scope: DurableScopeFactory = (env) => brandScoped(createDurableContext(env as RuntimeEnv, pluginName))
+  const Base = Impl as unknown as new (state: DurableObjectState, env: DurableContext) => object
+  class Scoped extends Base {
+    static [PLUGIN_SCOPE]: DurableScopeFactory = scope
+    constructor(state: DurableObjectState, env: unknown) {
+      super(state, scope(env))
+    }
+  }
+  const name = (Impl as { name?: string }).name
+  if (name) Object.defineProperty(Scoped, 'name', { value: name })
+  return Scoped as unknown as (new (state: DurableObjectState, env: unknown) => InstanceType<T>) & Omit<T, never>
 }
 
 /**

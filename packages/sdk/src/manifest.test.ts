@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { API_VERSION, definePlugin } from './plugin.js'
-import { extractManifest, validateManifest } from './manifest.js'
+import { extractManifest, validateManifest, type Manifest } from './manifest.js'
+import { normalizePlugin } from './normalize.js'
 import { toEventName, isMessageEvent } from './events.js'
 import { runCommand } from './testing.js'
 
@@ -80,6 +81,132 @@ describe('validateManifest', () => {
     expect(validateManifest({ ...m, apiVersion: API_VERSION + 1 })).toEqual([expect.stringContaining('请先升级机器人')])
     expect(validateManifest({ ...m, apiVersion: 0 })).toEqual([expect.stringContaining('apiVersion 非法')])
     expect(validateManifest({ ...m, apiVersion: 1.5 })).toEqual([expect.stringContaining('apiVersion 非法')])
+  })
+
+  it('畸形外部 manifest.json 返回可读错误，不抛 TypeError', () => {
+    expect(validateManifest(null as unknown as Manifest)).toEqual(['manifest 必须是对象'])
+    expect(validateManifest([] as unknown as Manifest)).toEqual(['manifest 必须是对象'])
+
+    const malformed = {
+      name: 123,
+      version: null,
+      apiVersion: '1',
+      services: 'not-array',
+      commands: 'not-array',
+      regex: null,
+      buttons: {},
+      cron: 42,
+      routes: false,
+      ui: {},
+      durableObjects: 'Room',
+      tools: 'nope',
+    } as unknown as Manifest
+    const errors = validateManifest(malformed)
+    expect(errors.some((e) => e.includes('name 非法'))).toBe(true)
+    expect(errors.some((e) => e.includes('version'))).toBe(true)
+    expect(errors.some((e) => e.includes('services 必须是数组'))).toBe(true)
+    expect(errors.some((e) => e.includes('commands 必须是数组'))).toBe(true)
+    expect(errors.some((e) => e.includes('regex 必须是数组'))).toBe(true)
+    expect(errors.some((e) => e.includes('buttons 必须是数组'))).toBe(true)
+    expect(errors.some((e) => e.includes('cron 必须是数组'))).toBe(true)
+    expect(errors.some((e) => e.includes('routes 必须是数组'))).toBe(true)
+    expect(errors.some((e) => e.includes('ui 必须是包含字符串 path 的对象'))).toBe(true)
+    expect(errors.some((e) => e.includes('durableObjects 必须是数组'))).toBe(true)
+    expect(errors.some((e) => e.includes('tools 必须是数组'))).toBe(true)
+
+    const badItems = {
+      ...extractManifest(plugin, { version: '1.0.0' }),
+      services: [123],
+      commands: [null, { name: 42 }, { name: 'ok', aliases: [1] }],
+      regex: [null, { pattern: 123 }, { pattern: 'a', flags: 1 }],
+      buttons: [null, { id: 1 }, { id: 'b', dataPattern: 123 }],
+      cron: [null, { name: 'c', cron: 123 }],
+      routes: [null, { method: 'GET', path: 123 }],
+      durableObjects: ['Valid_1', '$Ok', 'Not-Ident', '1Bad', 99],
+    } as unknown as Manifest
+    const itemErrors = validateManifest(badItems)
+    expect(itemErrors.some((e) => e.includes('services 条目必须是字符串'))).toBe(true)
+    expect(itemErrors.some((e) => e.includes('commands 条目必须是对象'))).toBe(true)
+    expect(itemErrors.some((e) => e.includes('aliases 必须是字符串数组'))).toBe(true)
+    expect(itemErrors.some((e) => e.includes('regex 条目非法'))).toBe(true)
+    expect(itemErrors.some((e) => e.includes('buttons 条目非法'))).toBe(true)
+    expect(itemErrors.some((e) => e.includes('dataPattern 必须是字符串'))).toBe(true)
+    expect(itemErrors.some((e) => e.includes('cron 条目非法'))).toBe(true)
+    expect(itemErrors.some((e) => e.includes('routes 条目非法'))).toBe(true)
+    expect(itemErrors.filter((e) => e.includes('Durable Object 类名非法'))).toHaveLength(3)
+  })
+
+  it('校验 durableObjects 类名合法性（兼容旧清单省略该字段）', () => {
+    const m = extractManifest(plugin, { version: '1.0.0' })
+    expect(validateManifest({ ...m, durableObjects: ['Room', '$Agent_1'] })).toEqual([])
+    expect(validateManifest({ ...m, durableObjects: undefined as unknown as string[] })).toEqual([])
+    expect(validateManifest({ ...m, durableObjects: ['bad-name'] })).toEqual([
+      expect.stringContaining('Durable Object 类名非法：bad-name'),
+    ])
+  })
+
+  it('路由通配只允许末尾单个 /*，拒绝中间通配或多通配', () => {
+    const base = extractManifest(plugin, { version: '1.0.0' })
+    expect(validateManifest({ ...base, routes: [{ method: 'GET', path: '/files/*' }] })).toEqual([])
+    for (const badPath of ['/*/*', '/a/*/b/*', '/a/*/b', '/a**', '/files*']) {
+      expect(
+        validateManifest({ ...base, routes: [{ method: 'GET', path: badPath }] }),
+        badPath,
+      ).toEqual([expect.stringContaining('通配只能出现在末尾')])
+    }
+  })
+})
+
+describe('normalizePlugin', () => {
+  it('splitPattern 只拆分合法且不重复的 JS 正则 flags，不误拆路径形式的模式', () => {
+    const n = normalizePlugin(
+      definePlugin({
+        name: 're',
+        regex: {
+          '/^ping$/i': () => 'pong',
+          '/^hi$/gimsu': () => 'hi',
+          '/^exact$/': () => 'exact',
+          '/api/v1/items': () => 'items',
+          '/foo/ii': () => 'dup-flag',
+          '/a/uv': () => 'conflict-flag',
+        },
+      }),
+    )
+    expect(n.regex.map(({ pattern, flags }) => ({ pattern, flags }))).toEqual([
+      { pattern: '^ping$', flags: 'i' },
+      { pattern: '^hi$', flags: 'gimsu' },
+      { pattern: '^exact$', flags: undefined },
+      { pattern: '/api/v1/items', flags: undefined },
+      { pattern: '/foo/ii', flags: undefined },
+      { pattern: '/a/uv', flags: undefined },
+    ])
+  })
+
+  it('跳过 commands / regex / events / buttons / cron 中的 undefined 条目', () => {
+    const noop = () => {}
+    const n = normalizePlugin({
+      name: 'sparse',
+      commands: { ok: noop, skip: undefined as never },
+      regex: { '^a$': noop, '^b$': undefined as never },
+      events: { 'qq.group.robot_added': noop, 'qq.group.robot_removed': undefined },
+      buttons: { ok: noop, skip: undefined as never },
+      cron: { daily: { cron: '0 9 * * *', handler: noop }, off: undefined as never },
+    })
+    expect(n.commands.map((c) => c.name)).toEqual(['ok'])
+    expect(n.regex.map((r) => r.pattern)).toEqual(['^a$'])
+    expect(n.events.map((e) => e.event)).toEqual([['qq.group.robot_added']])
+    expect(n.buttons.map((b) => b.id)).toEqual(['ok'])
+    expect(n.cron.map((c) => c.name)).toEqual(['daily'])
+
+    const nArr = normalizePlugin({
+      name: 'sparse-arr',
+      regex: [{ pattern: '^a$', handler: noop }, undefined as never],
+      events: [{ event: 'qq.group.robot_added', handler: noop }, undefined as never],
+      cron: [{ name: 'daily', cron: '0 9 * * *', handler: noop }, undefined as never],
+    })
+    expect(nArr.regex).toHaveLength(1)
+    expect(nArr.events).toHaveLength(1)
+    expect(nArr.cron).toHaveLength(1)
   })
 })
 

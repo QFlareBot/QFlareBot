@@ -95,7 +95,9 @@ export interface PluginToolManifest extends PluginToolSpec {
 
 export function pluginToolMetadata<C>(name: string, tool: PluginTool<C>): PluginToolManifest {
   const { handler: _handler, mapInput: _input, mapOutput: _output, ...spec } = tool
-  return { name, ...spec }
+  return Object.fromEntries(
+    Object.entries({ name, ...spec }).filter(([, value]) => value !== undefined),
+  ) as unknown as PluginToolManifest
 }
 
 export interface PluginToolCallOptions {

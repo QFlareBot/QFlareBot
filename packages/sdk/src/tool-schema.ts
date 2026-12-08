@@ -106,6 +106,7 @@ export function stableJson(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stableJson).join(',')}]`
   if (object(value))
     return `{${Object.keys(value)
+      .filter(k => value[k] !== undefined)
       .sort()
       .map(k => `${JSON.stringify(k)}:${stableJson(value[k])}`)
       .join(',')}}`
@@ -197,6 +198,7 @@ export function validateToolValue(
       return `${path} 不符合 pattern`
   }
   if (typeof value === 'number') {
+    if (!Number.isFinite(value)) return `${path} 必须是有限数字`
     if (
       (typeof schema.minimum === 'number' && value < schema.minimum) ||
       (typeof schema.maximum === 'number' && value > schema.maximum) ||
@@ -204,11 +206,11 @@ export function validateToolValue(
       (typeof schema.exclusiveMaximum === 'number' && value >= schema.exclusiveMaximum)
     )
       return `${path} 数值超限`
-    if (
-      typeof schema.multipleOf === 'number' &&
-      Math.abs(value / schema.multipleOf - Math.round(value / schema.multipleOf)) > 1e-9
-    )
-      return `${path} 不符合 multipleOf`
+    if (typeof schema.multipleOf === 'number') {
+      const quotient = value / schema.multipleOf
+      if (!Number.isFinite(quotient) || Math.abs(quotient - Math.round(quotient)) > 1e-9)
+        return `${path} 不符合 multipleOf`
+    }
   }
   return null
 }

@@ -1,4 +1,11 @@
-import { PLUGIN_SCOPE, PluginDurableObject, type ScopedDurableObjectClass } from '@qqbot/sdk'
+import {
+  definePlugin,
+  PLUGIN_DURABLE_BASE,
+  PLUGIN_SCOPE,
+  PluginDurableObject,
+  type DurableContext,
+  type ScopedDurableObjectClass,
+} from '@qqbot/sdk'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createDurableContext, createScopedDurable, durableScope } from './durable.js'
 import { Keys, resetSnapshotCache, writeBotConfig } from './store.js'
@@ -74,13 +81,72 @@ describe('durableScope + PluginDurableObject', () => {
   it('挂上工厂之后，基类构造时把裸 env 换成作用域上下文', () => {
     const Scoped = durableScope(Room, 'game')
     expect((Scoped as unknown as ScopedDurableObjectClass)[PLUGIN_SCOPE]).toBeTypeOf('function')
+    expect(Scoped[PLUGIN_DURABLE_BASE]).toBe(true)
 
     const env = createEnv()
     const room = new Scoped({} as DurableObjectState, env)
+    expect(room).toBeInstanceOf(Room)
+    expect(room).toBeInstanceOf(PluginDurableObject)
     // this.env 已经不是裸 env：拿不到 secret，存储也都是带前缀的
     expect(room.seat()).toBe('game')
     expect((room as unknown as { env: Record<string, unknown> }).env['BOT_SECRET']).toBeUndefined()
     expect(room.seat()).not.toBe(undefined)
+  })
+
+  it('子类构造器在 super() 之前也只能拿到已隔离的 DurableContext，裸 env 不泄漏且引用一致', async () => {
+    let seenBeforeSuper: unknown
+    class RoomWithCtor extends PluginDurableObject {
+      readonly ctorEnv: DurableContext
+      constructor(state: DurableObjectState, env: DurableContext) {
+        seenBeforeSuper = env
+        super(state, env)
+        this.ctorEnv = env
+      }
+      sameReference(): boolean {
+        return this.ctorEnv === this.env && this.ctorEnv === this.plugin
+      }
+    }
+
+    const def = definePlugin({ name: 'game', durableObjects: { RoomWithCtor } })
+    expect(Object.keys(def.durableObjects ?? {})).toEqual(['RoomWithCtor'])
+
+    const Scoped = durableScope(RoomWithCtor, 'game')
+    const rawEnv = createEnv()
+    const room = new Scoped({} as DurableObjectState, rawEnv)
+
+    expect(seenBeforeSuper).not.toBe(rawEnv)
+    expect((seenBeforeSuper as Record<string, unknown>)['BOT_SECRET']).toBeUndefined()
+    expect((seenBeforeSuper as DurableContext).plugin.name).toBe('game')
+    expect(room.sameReference()).toBe(true)
+    await room.ctorEnv.kv.put('k', 'v')
+    expect(await rawEnv.KV.get('p:game:k')).toBe('v')
+  })
+
+  it('durableScope 不修改原类，同一 DO 类包装成不同插件时互不干扰', () => {
+    class Shared extends PluginDurableObject {
+      owner(): string {
+        return this.plugin.plugin.name
+      }
+    }
+
+    const ScopedA = durableScope(Shared, 'alpha')
+    const ScopedB = durableScope(Shared, 'beta')
+    expect((Shared as unknown as ScopedDurableObjectClass)[PLUGIN_SCOPE]).toBeUndefined()
+    expect(() => new Shared({} as DurableObjectState, createEnv())).toThrow('没有作用域工厂')
+    expect(new ScopedA({} as DurableObjectState, createEnv()).owner()).toBe('alpha')
+    expect(new ScopedB({} as DurableObjectState, createEnv()).owner()).toBe('beta')
+  })
+
+  it('兼容旧方式：直接给类挂 PLUGIN_SCOPE 仍可正常构造', () => {
+    class LegacyRoom extends PluginDurableObject {
+      owner(): string {
+        return this.plugin.plugin.name
+      }
+    }
+    ;(LegacyRoom as unknown as ScopedDurableObjectClass)[PLUGIN_SCOPE] = (env) =>
+      createDurableContext(env as ReturnType<typeof createEnv>, 'legacy')
+    const room = new LegacyRoom({} as DurableObjectState, createEnv())
+    expect(room.owner()).toBe('legacy')
   })
 
   it('没经过投影入口（工厂缺失）直接构造会抛错点名原因', () => {

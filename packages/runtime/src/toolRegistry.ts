@@ -44,15 +44,26 @@ interface Options {
   ) => Promise<{ def: PluginDefinition<unknown>; ctx: PluginContext<unknown> }>
 }
 
+interface ExecutedResult {
+  value: PluginToolResult
+  json: string
+}
+
 const TOKEN_TTL = 24 * 3600_000
 const logger = createLogger('tools')
 const encoder = new TextEncoder()
+/** 按 PluginRegistry 缓存已求值完成的目录（不跨请求存未决 Promise），避免每次请求重复校验清单与计算 SHA-256。 */
+const catalogCache = new WeakMap<PluginRegistry, PluginToolDescriptor[]>()
 const failure = (
   code: string,
   message: string,
   status: PluginToolResult['status'] = 'failed',
   retryable = false,
 ): PluginToolResult => ({ status, error: { code, message, retryable } })
+const asExecuted = (value: PluginToolResult, json?: string): ExecutedResult => ({
+  value,
+  json: json ?? JSON.stringify(value),
+})
 const hex = (bytes: ArrayBuffer) =>
   [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('')
 const digest = async (text: string) =>
@@ -76,7 +87,7 @@ export class ToolRegistryHost {
   private readonly executingProviders = new Map<string, number>()
   private readonly calls = new Map<
     string,
-    { fingerprint: string; result: Promise<PluginToolResult> }
+    { fingerprint: string; result: Promise<ExecutedResult> }
   >()
 
   constructor(private readonly options: Options) {}
@@ -94,6 +105,8 @@ export class ToolRegistryHost {
 
   /** 管理 API 的目录也走同一份清单。 */
   all(): Promise<PluginToolDescriptor[]> {
+    const cached = catalogCache.get(this.options.registry)
+    if (cached) return Promise.resolve(cached)
     return (this.catalog ??= (async () => {
       const result: PluginToolDescriptor[] = []
       for (const plugin of this.options.registry.all()) {
@@ -121,7 +134,9 @@ export class ToolRegistryHost {
           })
         }
       }
-      return result.sort((a, b) => a.id.localeCompare(b.id))
+      result.sort((a, b) => a.id.localeCompare(b.id))
+      catalogCache.set(this.options.registry, result)
+      return result
     })())
   }
 
@@ -283,11 +298,11 @@ export class ToolRegistryHost {
       const existing = this.calls.get(key)
       if (existing)
         return existing.fingerprint === fingerprint
-          ? structuredClone(await existing.result)
+          ? (JSON.parse((await existing.result).json) as PluginToolResult)
           : failure('call_id_conflict', '同一 callId 不能用于不同参数')
       const result = this.execute(consumer, ticket.actor, tool, input, options, key)
       this.calls.set(key, { fingerprint, result })
-      return structuredClone(await result)
+      return (await result).value
     } catch (error) {
       return failure(
         'invalid_invocation',
@@ -304,32 +319,34 @@ export class ToolRegistryHost {
     input: unknown,
     options: PluginToolCallOptions,
     key: string,
-  ): Promise<PluginToolResult> {
+  ): Promise<ExecutedResult> {
     const startedAt = Date.now()
     const controller = new AbortController()
     const deadline = Math.min(startedAt + tool.timeoutMs, options.deadline ?? Infinity)
-    if (options.signal?.aborted) return failure('cancelled', '调用已取消', 'cancelled')
+    if (options.signal?.aborted) return asExecuted(failure('cancelled', '调用已取消', 'cancelled'))
     if (!Number.isFinite(deadline) || deadline <= startedAt)
-      return failure('deadline_exceeded', '调用预算已耗尽', 'timeout', true)
+      return asExecuted(failure('deadline_exceeded', '调用预算已耗尽', 'timeout', true))
     let invoked = false
     let timer: ReturnType<typeof setTimeout> | undefined
     let onAbort: (() => void) | undefined
     this.executingProviders.set(tool.owner, (this.executingProviders.get(tool.owner) ?? 0) + 1)
     try {
-      const interrupted = new Promise<PluginToolResult>(resolve => {
+      const interrupted = new Promise<ExecutedResult>(resolve => {
         const interrupt = (reason: 'cancelled' | 'timeout') => {
           controller.abort(reason)
           const unknown = invoked && tool.sideEffect !== 'none'
           resolve(
-            failure(
-              unknown ? 'outcome_unknown' : reason,
-              unknown
-                ? '操作已发出，结果尚未确认；不要自动重试'
-                : reason === 'timeout'
-                  ? '工具调用超时'
-                  : '调用已取消',
-              unknown ? 'unknown' : reason,
-              !unknown && reason === 'timeout',
+            asExecuted(
+              failure(
+                unknown ? 'outcome_unknown' : reason,
+                unknown
+                  ? '操作已发出，结果尚未确认；不要自动重试'
+                  : reason === 'timeout'
+                    ? '工具调用超时'
+                    : '调用已取消',
+                unknown ? 'unknown' : reason,
+                !unknown && reason === 'timeout',
+              ),
             ),
           )
         }
@@ -337,17 +354,19 @@ export class ToolRegistryHost {
         onAbort = () => interrupt('cancelled')
         options.signal?.addEventListener('abort', onAbort, { once: true })
       })
-      const execution = (async (): Promise<PluginToolResult> => {
+      const execution = (async (): Promise<ExecutedResult> => {
         const provider = this.options.registry.get(tool.owner)!
         const { def, ctx } = await this.options.prepare(provider)
-        if (controller.signal.aborted) return failure('cancelled', '调用已取消', 'cancelled')
+        if (controller.signal.aborted)
+          return asExecuted(failure('cancelled', '调用已取消', 'cancelled'))
         const implementation = def.tools?.[tool.name]
         const manifestSpec = provider.manifest.tools?.find(t => t.name === tool.name)
-        if (!implementation) return failure('tool_unavailable', '清单中的工具没有对应的实现')
+        if (!implementation)
+          return asExecuted(failure('tool_unavailable', '清单中的工具没有对应的实现'))
         if (
           stableJson(pluginToolMetadata(tool.name, implementation)) !== stableJson(manifestSpec)
         ) {
-          return failure('tool_changed', '工具实现声明与部署清单不一致')
+          return asExecuted(failure('tool_changed', '工具实现声明与部署清单不一致'))
         }
         const call = {
           ctx,
@@ -362,53 +381,82 @@ export class ToolRegistryHost {
         let returned: PluginToolResult
         if (implementation.service !== undefined) {
           if (implementation.handler || typeof implementation.mapOutput !== 'function') {
-            return failure('tool_unavailable', '服务工具需要独立的 mapOutput')
+            return asExecuted(failure('tool_unavailable', '服务工具需要独立的 mapOutput'))
           }
           const instance = await this.options.service(provider, implementation.service)
           const method =
             instance == null ? undefined : Reflect.get(Object(instance), implementation.method)
           if (typeof method !== 'function')
-            return failure('tool_unavailable', '绑定的服务方法不存在')
+            return asExecuted(failure('tool_unavailable', '绑定的服务方法不存在'))
           const args = implementation.mapInput ? await implementation.mapInput(call) : [input]
-          if (!Array.isArray(args)) return failure('invalid_arguments', 'mapInput 必须返回参数数组')
-          if (controller.signal.aborted) return failure('cancelled', '调用已取消', 'cancelled')
+          if (!Array.isArray(args))
+            return asExecuted(failure('invalid_arguments', 'mapInput 必须返回参数数组'))
+          if (controller.signal.aborted)
+            return asExecuted(failure('cancelled', '调用已取消', 'cancelled'))
           invoked = true
           const value: unknown = await Reflect.apply(method, instance, args)
           returned = await implementation.mapOutput(value)
         } else {
           if (typeof implementation.handler !== 'function')
-            return failure('tool_unavailable', '工具缺少 handler')
+            return asExecuted(failure('tool_unavailable', '工具缺少 handler'))
           invoked = true
           returned = await implementation.handler(call)
         }
         // 统一返回 JSON 数据，避免 Date/函数等在返回或持久化阶段再抛错，丢失写入状态。
-        const result = JSON.parse(JSON.stringify(returned)) as PluginToolResult
+        // 单次序列化后直接校验 UTF-8 字节数再解析，避免二次 JSON.stringify 与超大对象白占内存。
+        const json = JSON.stringify(returned)
+        if (json === undefined)
+          return asExecuted(
+            failure(
+              'invalid_result',
+              '工具返回值缺少有效 status',
+              tool.sideEffect === 'none' ? 'failed' : 'unknown',
+            ),
+          )
+        if (encoder.encode(json).length > 2_500_000)
+          return asExecuted(
+            failure(
+              'invalid_result',
+              '工具返回值超过 2.5 MB，请使用文件 URL',
+              tool.sideEffect === 'none' ? 'failed' : 'unknown',
+            ),
+          )
+        const result = JSON.parse(json) as PluginToolResult
         const error = resultError(result, tool)
         if (error)
-          return failure('invalid_result', error, tool.sideEffect === 'none' ? 'failed' : 'unknown')
+          return asExecuted(
+            failure('invalid_result', error, tool.sideEffect === 'none' ? 'failed' : 'unknown'),
+          )
         if (
           tool.sideEffect !== 'none' &&
           (result.status === 'timeout' || result.status === 'cancelled')
         ) {
-          return failure('outcome_unknown', '操作已发出，结果尚未确认；不要自动重试', 'unknown')
+          return asExecuted(
+            failure('outcome_unknown', '操作已发出，结果尚未确认；不要自动重试', 'unknown'),
+          )
         }
-        if (result.status === 'unknown') result.error = { ...result.error!, retryable: false }
-        return result
+        if (result.status === 'unknown') {
+          result.error = { ...result.error!, retryable: false }
+          return asExecuted(result)
+        }
+        return asExecuted(result, json)
       })().catch((error: unknown) =>
-        failure(
-          invoked && tool.sideEffect !== 'none' ? 'outcome_unknown' : 'tool_failed',
-          error instanceof Error ? error.message : String(error),
-          invoked && tool.sideEffect !== 'none' ? 'unknown' : 'failed',
+        asExecuted(
+          failure(
+            invoked && tool.sideEffect !== 'none' ? 'outcome_unknown' : 'tool_failed',
+            error instanceof Error ? error.message : String(error),
+            invoked && tool.sideEffect !== 'none' ? 'unknown' : 'failed',
+          ),
         ),
       )
-      const result = await Promise.race([execution, interrupted])
+      const outcome = await Promise.race([execution, interrupted])
       logger.info('工具调用完成', {
         caller: consumer,
         provider: tool.owner,
         tool: tool.id,
         callId: options.callId,
-        status: result.status,
-        code: result.error?.code,
+        status: outcome.value.status,
+        code: outcome.value.error?.code,
         durationMs: Date.now() - startedAt,
       })
       // 丢失执行结果时保持禁止递归，直到底层 handler 真正结束；不把超时误认为取消成功。
@@ -417,7 +465,7 @@ export class ToolRegistryHost {
         if (count) this.executingProviders.set(tool.owner, count)
         else this.executingProviders.delete(tool.owner)
       })
-      return result
+      return outcome
     } finally {
       if (timer) clearTimeout(timer)
       if (onAbort) options.signal?.removeEventListener('abort', onAbort)
@@ -441,8 +489,6 @@ function resultError(value: PluginToolResult, tool: PluginToolDescriptor): strin
       typeof value.error.retryable !== 'boolean')
   )
     return '失败结果必须包含结构化 error'
-  const json = JSON.stringify(value)
-  if (encoder.encode(json).length > 2_500_000) return '工具返回值超过 2.5 MB，请使用文件 URL'
   if (value.artifacts !== undefined) {
     if (!Array.isArray(value.artifacts) || value.artifacts.length > 10)
       return 'artifacts 必须是至多 10 项的数组'

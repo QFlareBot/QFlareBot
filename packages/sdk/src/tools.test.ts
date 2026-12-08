@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { definePlugin, extractManifest, validateManifest, validateToolValue } from './index.js'
+import {
+  definePlugin,
+  extractManifest,
+  pluginToolMetadata,
+  stableJson,
+  validateManifest,
+  validateToolValue,
+} from './index.js'
 
 const spec = {
   description: '查询天气',
@@ -94,4 +101,62 @@ it('服务绑定只提取目标和说明，转换函数不进入清单', () => {
   expect(validateManifest(manifest).join()).toContain('本插件声明的服务')
   manifest.tools![0]!.method = 'constructor'
   expect(validateManifest(manifest).join()).toContain('公开方法名')
+})
+
+describe('stableJson、pluginToolMetadata 与数值校验边界', () => {
+  it('对象中的 undefined 键被省略，数组中的 undefined 仍序列化为 null', () => {
+    expect(stableJson({ b: 1, a: undefined })).toBe('{"b":1}')
+    expect(stableJson({ a: undefined })).toBe('{}')
+    expect(stableJson({ a: null })).toBe('{"a":null}')
+    expect(stableJson({ a: undefined })).not.toBe(stableJson({ a: null }))
+    expect(stableJson([1, undefined, 2])).toBe('[1,null,2]')
+    expect(stableJson([undefined])).toBe('[null]')
+
+    // validateToolValue 中的 equal({ a: undefined }, { a: null }) 为 false
+    expect(validateToolValue({ const: { a: null } }, { a: undefined })).toContain('const')
+    expect(validateToolValue({ enum: [{ a: null }] }, { a: undefined })).toContain('enum')
+    expect(
+      validateToolValue({ type: 'array', uniqueItems: true }, [{ a: undefined }, { a: null }]),
+    ).toBeNull()
+  })
+
+  it('显式传了 undefined 可选字段的工具，元数据与 JSON 往返后的清单保持一致', () => {
+    const toolWithUndefined = {
+      ...spec,
+      outputSchema: undefined,
+      timeoutMs: undefined,
+      version: undefined,
+      scenes: undefined,
+    }
+    const meta = pluginToolMetadata('query', toolWithUndefined)
+    expect('outputSchema' in meta).toBe(false)
+    expect('timeoutMs' in meta).toBe(false)
+    expect('version' in meta).toBe(false)
+    expect('scenes' in meta).toBe(false)
+
+    const manifest = extractManifest(
+      definePlugin({ name: 'weather', version: '1.0.0', tools: { query: toolWithUndefined } }),
+    )
+    const roundtripped = JSON.parse(JSON.stringify(manifest))
+    expect(stableJson(pluginToolMetadata('query', toolWithUndefined))).toBe(
+      stableJson(roundtripped.tools[0]),
+    )
+  })
+
+  it('拒绝 NaN / Infinity 与溢出 multipleOf 的极大数值', () => {
+    for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      expect(validateToolValue({ minimum: 0 }, bad)).toContain('有限数字')
+      expect(validateToolValue({ multipleOf: 1 }, bad)).toContain('有限数字')
+      expect(validateToolValue({}, bad)).toContain('有限数字')
+      expect(validateToolValue({ type: 'number' }, bad)).toContain('类型不匹配')
+    }
+    // 1e308 / 0.1 溢出为 Infinity，不能因 Infinity - Infinity = NaN 而静默放行
+    expect(validateToolValue({ type: 'number', multipleOf: 0.1 }, 1e308)).toContain('multipleOf')
+    expect(validateToolValue({ type: 'number', multipleOf: 1e-10 }, 1e308)).toContain('multipleOf')
+    // 正常未溢出的大数与小数仍正常通过
+    expect(validateToolValue({ type: 'number', multipleOf: 2 }, 1e308)).toBeNull()
+    expect(validateToolValue({ type: 'number', maximum: 1e308 }, 1e308)).toBeNull()
+    expect(validateToolValue({ type: 'number', multipleOf: 0.1 }, 0.3)).toBeNull()
+    expect(validateToolValue({ type: 'number', multipleOf: 0.1 }, 0.35)).toContain('multipleOf')
+  })
 })

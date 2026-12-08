@@ -30,6 +30,20 @@ export const PLUGIN_SCOPE = Symbol.for('qqbot.durable.scope')
 export const PLUGIN_DURABLE_BASE = Symbol.for('qqbot.durable.base')
 
 /**
+ * 已经由 `durableScope()` 包装器装配好的 `DurableContext` 标记。
+ *
+ * 用 `Symbol.for` 跨打包边界识别：`durableScope()` 在把 `env` 传给插件子类构造器之前
+ * 就完成作用域装配并打上此标记，确保插件子类构造器里 `super()` 之前也拿不到裸 `RuntimeEnv`，
+ * 同时 `PluginDurableObject` 构造器识别后直接透传，保证 `env === this.env === this.plugin`。
+ */
+export const PLUGIN_SCOPED_ENV = Symbol.for('qqbot.durable.scopedEnv')
+
+/** 判断一个 env 是否已经由 `durableScope()` 装配为作用域上下文 */
+export function isScopedDurableContext(env: unknown): env is DurableContext {
+  return typeof env === 'object' && env !== null && (env as Record<symbol, unknown>)[PLUGIN_SCOPED_ENV] === true
+}
+
+/**
  * DO 里可用的插件上下文。与 `PluginContext` 的存储三件套同源，前缀隔离一致。
  *
  * `api` 是**惰性初始化**的：DO 的构造器是同步的，而读机器人凭证要走 KV，

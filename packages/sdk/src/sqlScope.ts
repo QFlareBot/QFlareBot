@@ -21,13 +21,34 @@ const SCHEMA_KEYWORDS = new Set(['INDEX', 'VIEW', 'TRIGGER'])
 const SCHEMA_LEADS = new Set(['CREATE', 'DROP', 'TEMP', 'TEMPORARY', 'UNIQUE'])
 /**
  * 紧跟在这些词后面的 UPDATE 不是 UPDATE 语句，后面也不是表名：UPSERT 的 `ON CONFLICT ... DO UPDATE SET`，
- * 触发器的 `AFTER UPDATE [OF 列] ON {t}` / `INSTEAD OF UPDATE ON`（挂的表由后面的 ON 管）
+ * 触发器的 `AFTER UPDATE [OF 列] ON {t}` / `INSTEAD OF UPDATE ON`（挂的表由后面的 ON 管），
+ * 以及外键约束的 `REFERENCES {p}(id) ON UPDATE CASCADE / SET NULL / RESTRICT / NO ACTION`
  */
-const UPDATE_NOT_STATEMENT = new Set(['DO', 'BEFORE', 'AFTER', 'OF'])
+const UPDATE_NOT_STATEMENT = new Set(['DO', 'BEFORE', 'AFTER', 'OF', 'ON'])
+/** `UPDATE OR ABORT|FAIL|IGNORE|REPLACE|ROLLBACK {t}` 里紧跟 `UPDATE OR` 的冲突策略词 */
+const UPDATE_CONFLICT_ACTIONS = new Set(['ABORT', 'FAIL', 'IGNORE', 'REPLACE', 'ROLLBACK'])
 /** `CREATE TABLE IF NOT EXISTS x`：表名前允许夹这几个词 */
 const NOISE = new Set(['IF', 'NOT', 'EXISTS'])
 /** 能绕开表前缀或窥探整库结构，整条语句拒绝 */
 const BANNED = new Set(['ATTACH', 'DETACH', 'PRAGMA'])
+/** 结束当前层 `FROM` 表清单的子句关键字 */
+const FROM_END_KEYWORDS = new Set([
+  'WHERE',
+  'GROUP',
+  'HAVING',
+  'ORDER',
+  'LIMIT',
+  'UNION',
+  'EXCEPT',
+  'INTERSECT',
+  'WINDOW',
+  'RETURNING',
+  'SET',
+])
+/** 出现在 `FROM (` / `JOIN (` 开头、表示子查询而非括号表连接的关键字 */
+const SUBQUERY_STARTS = new Set(['SELECT', 'WITH', 'VALUES'])
+/** 非 SELECT 语句关键字：出现后当前层不再处于 SELECT 只读上下文（注意不放 REPLACE，避免误伤 replace() 函数） */
+const NON_SELECT_STARTS = new Set(['DELETE', 'UPDATE', 'INSERT', 'ALTER', 'DROP', 'CREATE'])
 const PLACEHOLDER_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 /** 插件名到表前缀；非法字符换成下划线，保证生成的名字是合法裸标识符 */
@@ -46,29 +67,52 @@ interface Token {
   owner?: string
 }
 
+/** 括号层级的上下文（栈底为语句顶层深度 0） */
+interface ScopeFrame {
+  /** 与该层 `(` 前面紧挨着的名字（不是名字就是空串） */
+  owner: string
+  /** 当前层是否正处于 FROM 后的表清单，遇到 WHERE/GROUP/.../)/; 结束 */
+  inFrom: boolean
+  /** 当前层的 FROM 表清单是否允许 CTE（只有 SELECT 的只读 FROM 才为 true） */
+  fromAllowCte: boolean
+  /** 刚进入表位置的 `(`（如 `FROM (`），用来区分 `(SELECT ...)` 与 `({a}, {b})` */
+  afterFromParen: boolean
+  /** 当前层是否处于 SELECT 只读子句 */
+  inSelect: boolean
+}
+
 interface Stmt {
   /** 上一个有意义的词是表关键字，下一个标识符应当是表名 */
   expectTable: boolean
+  /** 当前期待的表位是否允许 CTE（仅 SELECT 的 FROM / JOIN / 逗号连接为 true，DML/DDL 写目标一律为 false） */
+  allowCte: boolean
   /** CREATE INDEX/TRIGGER 里 `ON` 后面跟的是表名；普通 `JOIN ... ON` 后面是连接条件 */
   onMeansTable: boolean
-  sawRename: boolean
   sawColumn: boolean
-  /** 本语句内定义的 CTE 名（小写）。CTE 会遮蔽同名真实表，所以放行是安全的 */
+  /** 本语句内定义的 CTE 名（小写）。只在 SELECT 只读表位放行，写目标绝不豁免 */
   cte: Set<string>
   /** 最近几个记号，用来回看上下文 */
   recent: Token[]
-  /** 每个还没闭合的 `(` 前面紧挨着的名字（不是名字就是空串） */
-  parens: string[]
+  /** 括号上下文栈，始终至少含一个深度 0 的根帧 */
+  frames: ScopeFrame[]
 }
+
+const newFrame = (owner = ''): ScopeFrame => ({
+  owner,
+  inFrom: false,
+  fromAllowCte: false,
+  afterFromParen: false,
+  inSelect: false,
+})
 
 const newStmt = (): Stmt => ({
   expectTable: false,
+  allowCte: false,
   onMeansTable: false,
-  sawRename: false,
   sawColumn: false,
   cte: new Set(),
   recent: [],
-  parens: [],
+  frames: [newFrame()],
 })
 
 function fail(reason: string): never {
@@ -93,6 +137,7 @@ export function scopeSql(sql: string, prefix: string): string {
   let stmt = newStmt()
   let i = 0
 
+  const frame = (): ScopeFrame => stmt.frames[stmt.frames.length - 1]!
   const push = (token: Token): void => {
     stmt.recent.push(token)
     if (stmt.recent.length > 6) stmt.recent.shift()
@@ -119,30 +164,26 @@ export function scopeSql(sql: string, prefix: string): string {
 
     // ---- 字符串字面量：里面的 {} 不是占位符（插件常往库里塞 JSON） ----
     if (c === "'") {
-      let j = i + 1
-      while (j < sql.length) {
-        if (sql[j] === "'") {
-          if (sql[j + 1] === "'") j += 2 // '' 是转义的单引号
-          else break
-        } else j++
-      }
-      const end = Math.min(j + 1, sql.length)
-      out += sql.slice(i, end)
-      push({ raw: sql.slice(i, end), up: '', name: false })
-      i = end
+      const end = quotedEnd(sql, i)
+      const sliceEnd = end < 0 ? sql.length : end
+      const lit = sql.slice(i, sliceEnd)
+      frame().afterFromParen = false
+      out += lit
+      push({ raw: lit, up: '', name: false })
+      i = sliceEnd
       continue
     }
 
     // ---- 带引号的标识符：表位置上一律拒绝，否则 "rt_installs" 就绕过去了 ----
     if (c === '"' || c === '`' || c === '[') {
-      const closer = c === '[' ? ']' : c
-      const close = sql.indexOf(closer, i + 1)
-      const end = close < 0 ? sql.length : close + 1
-      const quoted = sql.slice(i, end)
+      const end = quotedEnd(sql, i)
+      const sliceEnd = end < 0 ? sql.length : end
+      const quoted = sql.slice(i, sliceEnd)
+      frame().afterFromParen = false
       if (stmt.expectTable) fail(`不允许用引号包住表名 ${quoted}`)
       out += quoted
-      i = end
-      push({ raw: quoted.replace(/^.|.$/g, ''), up: '', name: true })
+      i = sliceEnd
+      push({ raw: end < 0 ? quoted.slice(1) : quoted.slice(1, -1), up: '', name: true })
       continue
     }
 
@@ -154,7 +195,9 @@ export function scopeSql(sql: string, prefix: string): string {
       if (!PLACEHOLDER_NAME.test(inner)) fail(`表名占位 {${inner}} 不合法，只能是字母、数字和下划线`)
       out += prefix + inner
       i = close + 1
+      frame().afterFromParen = false
       stmt.expectTable = false
+      stmt.allowCte = false
       push({ raw: inner, up: inner.toUpperCase(), name: true })
       continue
     }
@@ -166,33 +209,95 @@ export function scopeSql(sql: string, prefix: string): string {
       const raw = sql.slice(i, j)
       const up = raw.toUpperCase()
       const prev = stmt.recent[stmt.recent.length - 1]
+      const cur = frame()
 
       if (BANNED.has(up)) throw new Error(`插件 SQL 不允许使用 ${up}`)
 
-      if (stmt.expectTable && !NOISE.has(up)) {
-        // 表位置上的裸标识符：要么是占位符展开的，要么是插件自己前缀下的
-        // （`ctx.db.table()` 拼出来的旧写法），要么是本语句定义的 CTE
-        if (!raw.toLowerCase().startsWith(lowerPrefix) && !stmt.cte.has(raw.toLowerCase())) {
-          fail(`SQL 里出现了不属于本插件的表名 ${raw}`)
+      if (cur.afterFromParen) {
+        cur.afterFromParen = false
+        if (SUBQUERY_STARTS.has(up)) {
+          // `FROM (SELECT ...)` / `FROM (WITH ...)` / `FROM (VALUES ...)` 是子查询，不是表名
+          cur.inFrom = false
+          cur.fromAllowCte = false
+          cur.inSelect = up === 'SELECT'
+          stmt.expectTable = false
+          stmt.allowCte = false
+          out += raw
+          i = j
+          push({ raw, up, name: true })
+          continue
         }
-        stmt.expectTable = false
+      }
+
+      if (stmt.expectTable && !NOISE.has(up)) {
+        // `UPDATE OR ABORT|FAIL|IGNORE|REPLACE|ROLLBACK {t}`：仅在紧跟 UPDATE 之后放行冲突策略词
+        if (
+          (up === 'OR' && prev?.up === 'UPDATE') ||
+          (UPDATE_CONFLICT_ACTIONS.has(up) &&
+            prev?.up === 'OR' &&
+            stmt.recent[stmt.recent.length - 2]?.up === 'UPDATE')
+        ) {
+          // 保持 expectTable = true（allowCte = false），继续等待真实表名
+        } else {
+          // 表位置上的裸标识符：要么是占位符展开的，要么是插件自己前缀下的
+          // （`ctx.db.table()` 拼出来的旧写法），要么是 SELECT 只读表位置上的 CTE
+          if (
+            !raw.toLowerCase().startsWith(lowerPrefix) &&
+            !(stmt.allowCte && stmt.cte.has(raw.toLowerCase()))
+          ) {
+            fail(`SQL 里出现了不属于本插件的表名 ${raw}`)
+          }
+          stmt.expectTable = false
+          stmt.allowCte = false
+        }
       } else if (TABLE_KEYWORDS.has(up) || (SCHEMA_KEYWORDS.has(up) && SCHEMA_LEADS.has(prev?.up ?? ''))) {
         if (up === 'UPDATE' && UPDATE_NOT_STATEMENT.has(prev?.up ?? '')) {
           stmt.expectTable = false
+          stmt.allowCte = false
         } else if (up === 'FROM' && isDistinctFrom(stmt.recent)) {
           stmt.expectTable = false
+          stmt.allowCte = false
         } else {
+          const isReadFrom = up === 'FROM' && prev?.up !== 'DELETE' && cur.inSelect
+          const isReadJoin = up === 'JOIN' && cur.inSelect
           stmt.expectTable = true
+          stmt.allowCte = isReadFrom || isReadJoin
+          if (up === 'FROM') {
+            cur.inFrom = true
+            cur.fromAllowCte = isReadFrom
+          }
+          if (up === 'UPDATE') {
+            cur.inSelect = false
+            cur.inFrom = false
+            cur.fromAllowCte = false
+          }
           if (up === 'INDEX' || up === 'TRIGGER') stmt.onMeansTable = true
         }
       } else if (up === 'ON' && stmt.onMeansTable) {
         stmt.expectTable = true
-      } else if (up === 'TO' && stmt.sawRename && !stmt.sawColumn) {
+        stmt.allowCte = false
+        stmt.onMeansTable = false
+      } else if (
+        up === 'TO' &&
+        prev?.up === 'RENAME' &&
+        !stmt.sawColumn &&
+        stmt.recent[stmt.recent.length - 2]?.up !== 'RENAME'
+      ) {
         // ALTER TABLE {t} RENAME TO x：改名逃出命名空间也得拦；
-        // RENAME COLUMN a TO b 里的 b 是列名，不能当表名查
+        // RENAME [COLUMN] a TO b 里的 b 是列名，不能当表名查
         stmt.expectTable = true
+        stmt.allowCte = false
+      } else if (FROM_END_KEYWORDS.has(up)) {
+        cur.inFrom = false
+        cur.fromAllowCte = false
       } else if (!NOISE.has(up)) {
-        if (up === 'RENAME') stmt.sawRename = true
+        if (up === 'SELECT') {
+          cur.inSelect = true
+        } else if (NON_SELECT_STARTS.has(up)) {
+          cur.inSelect = false
+          cur.inFrom = false
+          cur.fromAllowCte = false
+        }
         if (up === 'COLUMN') stmt.sawColumn = true
       }
 
@@ -213,9 +318,17 @@ export function scopeSql(sql: string, prefix: string): string {
         if (name) stmt.cte.add(name.toLowerCase())
       }
       const prev = stmt.recent[stmt.recent.length - 1]
-      stmt.parens.push(prev?.name ? prev.raw : '')
-      // `FROM (SELECT ...)` 是子查询，不是表名
-      stmt.expectTable = false
+      const cur = frame()
+      cur.afterFromParen = false
+      const next = newFrame(prev?.name ? prev.raw : '')
+      if (stmt.expectTable) {
+        // 可能是 `FROM (SELECT ...)` 子查询，也可能是 `FROM ({a}, {b})` 括号表连接；由括号内首个词裁定
+        next.inFrom = true
+        next.fromAllowCte = stmt.allowCte
+        next.afterFromParen = true
+        next.inSelect = cur.inSelect
+      }
+      stmt.frames.push(next)
       out += c
       i++
       push({ raw: c, up: c, name: false })
@@ -223,9 +336,25 @@ export function scopeSql(sql: string, prefix: string): string {
     }
 
     if (c === ')') {
+      const popped = stmt.frames.length > 1 ? stmt.frames.pop() : undefined
+      stmt.expectTable = false
+      stmt.allowCte = false
       out += c
       i++
-      push({ raw: c, up: c, name: false, owner: stmt.parens.pop() ?? '' })
+      push({ raw: c, up: c, name: false, owner: popped?.owner ?? '' })
+      continue
+    }
+
+    if (c === ',') {
+      const cur = frame()
+      cur.afterFromParen = false
+      if (cur.inFrom) {
+        stmt.expectTable = true
+        stmt.allowCte = cur.fromAllowCte
+      }
+      out += c
+      i++
+      push({ raw: c, up: c, name: false })
       continue
     }
 
@@ -241,6 +370,7 @@ export function scopeSql(sql: string, prefix: string): string {
       let j = i + 1
       while (j < sql.length && /[0-9A-Za-z_.]/.test(sql[j]!)) j++
       const raw = sql.slice(i, j)
+      frame().afterFromParen = false
       out += raw
       i = j
       push({ raw, up: '', name: false })
@@ -248,7 +378,10 @@ export function scopeSql(sql: string, prefix: string): string {
     }
 
     // 其余标点也记下来：`a INTEGER UNIQUE, view INTEGER` 里 view 前面隔着逗号，不能当成紧跟 UNIQUE
-    if (!/\s/.test(c)) push({ raw: c, up: c, name: false })
+    if (!/\s/.test(c)) {
+      frame().afterFromParen = false
+      push({ raw: c, up: c, name: false })
+    }
     out += c
     i++
   }

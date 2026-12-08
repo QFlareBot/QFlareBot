@@ -49,6 +49,10 @@ export interface Manifest {
 }
 
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-_]{0,63}$/
+const DO_CLASS_PATTERN = /^[A-Za-z_$][\w$]*$/
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  typeof v === 'object' && v !== null && !Array.isArray(v)
 
 /** 去掉值为 undefined 的键，保证 JSON 序列化后的清单稳定 */
 function compact<T extends object>(obj: T): T {
@@ -63,7 +67,7 @@ function compact<T extends object>(obj: T): T {
  * 建的表框架不认识、卸载时清不掉。这种「忘了就出事、出事还看不见」的约定必须在构建期挡住，
  * 跟 D1 表名占位符一样，不能只写在文档里。
  */
-function assertDurableObjectsScoped(def: PluginDefinition<unknown>): void {
+function assertDurableObjectsScoped(def: Pick<PluginDefinition<unknown>, 'name' | 'durableObjects'>): void {
   const bad = Object.entries(def.durableObjects ?? {})
     .filter(([, cls]) => typeof cls !== 'function' || (cls as unknown as Record<symbol, unknown>)[PLUGIN_DURABLE_BASE] !== true)
     .map(([name]) => name)
@@ -77,8 +81,8 @@ function assertDurableObjectsScoped(def: PluginDefinition<unknown>): void {
 }
 
 /** 从插件定义提取清单；`pkg` 用于补齐 version */
-export function extractManifest(
-  def: PluginDefinition<unknown>,
+export function extractManifest<C = unknown>(
+  def: PluginDefinition<C>,
   pkg?: { version?: string },
 ): Manifest {
   const version = def.version ?? pkg?.version
@@ -144,38 +148,54 @@ export function commandKey(name: string): string {
 
 /** 校验清单基本合法性，返回错误列表（空数组即合法） */
 export function validateManifest(m: Manifest): string[] {
+  if (!isRecord(m)) return ['manifest 必须是对象']
   const errors: string[] = []
-  if (!NAME_PATTERN.test(m.name)) errors.push(`name 非法：${m.name}（小写字母、数字、- 或 _）`)
-  if (!/^\d+\.\d+\.\d+/.test(m.version)) errors.push(`version 不是合法 semver：${m.version}`)
+  if (typeof m.name !== 'string' || !NAME_PATTERN.test(m.name))
+    errors.push(`name 非法：${String(m.name)}（小写字母、数字、- 或 _）`)
+  if (typeof m.version !== 'string' || !/^\d+\.\d+\.\d+/.test(m.version))
+    errors.push(`version 不是合法 semver：${String(m.version)}`)
   // 清单里写的是最低要求：不高于当前契约就能装（见 API_VERSION）
-  if (!Number.isInteger(m.apiVersion) || m.apiVersion < 1) errors.push(`apiVersion 非法：${m.apiVersion}（应为正整数）`)
-  else if (m.apiVersion > API_VERSION) errors.push(`插件要求契约版本 ${m.apiVersion}，当前框架只支持到 ${API_VERSION}：请先升级机器人`)
+  if (!Number.isInteger(m.apiVersion) || m.apiVersion < 1)
+    errors.push(`apiVersion 非法：${String(m.apiVersion)}（应为正整数）`)
+  else if (m.apiVersion > API_VERSION)
+    errors.push(`插件要求契约版本 ${m.apiVersion}，当前框架只支持到 ${API_VERSION}：请先升级机器人`)
 
-  const seen = new Set<string>()
-  if (m.services.some(name => name.startsWith('core.')))
-    errors.push('core.* 是框架保留服务名，插件不能提供')
-  if (m.tools?.length && m.apiVersion < 5) errors.push('公开 tools 要求 apiVersion >= 5')
-  const toolNames = new Set<string>()
+  let serviceList: string[] = []
+  if (!Array.isArray(m.services)) {
+    errors.push('services 必须是数组')
+  } else {
+    if (!m.services.every((name) => typeof name === 'string')) errors.push('services 条目必须是字符串')
+    serviceList = m.services.filter((name): name is string => typeof name === 'string')
+    if (serviceList.some((name) => name.startsWith('core.')))
+      errors.push('core.* 是框架保留服务名，插件不能提供')
+  }
+
   if (m.tools !== undefined && !Array.isArray(m.tools)) errors.push('tools 必须是数组')
+  if (Array.isArray(m.tools) && m.tools.length && m.apiVersion < 5)
+    errors.push('公开 tools 要求 apiVersion >= 5')
+  const toolNames = new Set<string>()
   for (const tool of Array.isArray(m.tools) ? m.tools : []) {
-    if (!tool || typeof tool !== 'object') {
+    if (!isRecord(tool)) {
       errors.push('tools 条目必须是对象')
       continue
     }
     if (typeof tool.name !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$/.test(tool.name))
-      errors.push(`工具名非法：${tool.name}`)
-    if (toolNames.has(tool.name)) errors.push(`工具名重复：${tool.name}`)
-    toolNames.add(tool.name)
+      errors.push(`工具名非法：${String(tool.name)}`)
+    if (typeof tool.name === 'string') {
+      if (toolNames.has(tool.name)) errors.push(`工具名重复：${tool.name}`)
+      toolNames.add(tool.name)
+    }
+    const toolLabel = typeof tool.name === 'string' ? tool.name : String(tool.name)
     if (tool.service !== undefined || tool.method !== undefined) {
-      if (typeof tool.service !== 'string' || !m.services.includes(tool.service)) {
-        errors.push(`工具 ${tool.name} 只能绑定本插件声明的服务`)
+      if (typeof tool.service !== 'string' || !serviceList.includes(tool.service)) {
+        errors.push(`工具 ${toolLabel} 只能绑定本插件声明的服务`)
       }
       if (
         typeof tool.method !== 'string' ||
         !/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(tool.method) ||
         ['constructor', '__proto__', 'prototype'].includes(tool.method)
       ) {
-        errors.push(`工具 ${tool.name} 的 method 必须是公开方法名`)
+        errors.push(`工具 ${toolLabel} 的 method 必须是公开方法名`)
       }
     }
     if (
@@ -183,63 +203,149 @@ export function validateManifest(m: Manifest): string[] {
       !tool.description.trim() ||
       tool.description.length > 1000
     )
-      errors.push(`工具 ${tool.name} 的描述需为 1–1000 字符`)
-    if (!['member', 'group_admin', 'bot_admin'].includes(tool.permission))
-      errors.push(`工具 ${tool.name} 缺少有效 permission`)
-    if (!['none', 'workspace_write', 'external_write', 'dangerous'].includes(tool.sideEffect))
-      errors.push(`工具 ${tool.name} 缺少有效 sideEffect`)
+      errors.push(`工具 ${toolLabel} 的描述需为 1–1000 字符`)
+    if (typeof tool.permission !== 'string' || !['member', 'group_admin', 'bot_admin'].includes(tool.permission))
+      errors.push(`工具 ${toolLabel} 缺少有效 permission`)
+    if (
+      typeof tool.sideEffect !== 'string' ||
+      !['none', 'workspace_write', 'external_write', 'dangerous'].includes(tool.sideEffect)
+    )
+      errors.push(`工具 ${toolLabel} 缺少有效 sideEffect`)
     if (
       tool.timeoutMs !== undefined &&
-      (!Number.isInteger(tool.timeoutMs) || tool.timeoutMs < 1 || tool.timeoutMs > 30_000)
+      (!Number.isInteger(tool.timeoutMs) || (tool.timeoutMs as number) < 1 || (tool.timeoutMs as number) > 30_000)
     )
-      errors.push(`工具 ${tool.name} 的 timeoutMs 应在 1–30000 之间`)
-    if (tool.version !== undefined && (!Number.isInteger(tool.version) || tool.version < 1))
-      errors.push(`工具 ${tool.name} 的 version 应为正整数`)
+      errors.push(`工具 ${toolLabel} 的 timeoutMs 应在 1–30000 之间`)
+    if (tool.version !== undefined && (!Number.isInteger(tool.version) || (tool.version as number) < 1))
+      errors.push(`工具 ${toolLabel} 的 version 应为正整数`)
     if (
       tool.scenes !== undefined &&
       (!Array.isArray(tool.scenes) ||
-        !tool.scenes.every(scene =>
-          ['group', 'c2c', 'guild', 'guild_dm', 'unknown'].includes(scene),
+        !tool.scenes.every(
+          (scene) =>
+            typeof scene === 'string' &&
+            ['group', 'c2c', 'guild', 'guild_dm', 'unknown'].includes(scene),
         ))
     )
-      errors.push(`工具 ${tool.name} 的 scenes 非法`)
-    if (tool.inputSchema?.type !== 'object')
-      errors.push(`工具 ${tool.name} 的 inputSchema 必须声明 type: object`)
-    for (const schema of [tool.inputSchema, tool.outputSchema].filter(s => s !== undefined)) {
+      errors.push(`工具 ${toolLabel} 的 scenes 非法`)
+    if (!isRecord(tool.inputSchema) || tool.inputSchema.type !== 'object')
+      errors.push(`工具 ${toolLabel} 的 inputSchema 必须声明 type: object`)
+    for (const schema of [tool.inputSchema, tool.outputSchema].filter((s) => s !== undefined)) {
       const error = toolSchemaError(schema)
-      if (error) errors.push(`工具 ${tool.name}：${error}`)
+      if (error) errors.push(`工具 ${toolLabel}：${error}`)
     }
   }
-  for (const cmd of m.commands) {
-    for (const n of [cmd.name, ...(cmd.aliases ?? [])]) {
-      const key = commandKey(n)
-      if (!key) errors.push(`命令名不能为空（${cmd.name || '未命名命令'}）`)
-      else if (seen.has(key)) errors.push(`命令名重复：${n}`)
-      seen.add(key)
+
+  const seen = new Set<string>()
+  if (!Array.isArray(m.commands)) {
+    errors.push('commands 必须是数组')
+  } else {
+    for (const cmd of m.commands) {
+      if (!isRecord(cmd)) {
+        errors.push('commands 条目必须是对象')
+        continue
+      }
+      if (typeof cmd.name !== 'string') {
+        errors.push('命令缺少有效的 name')
+        continue
+      }
+      if (cmd.aliases !== undefined && (!Array.isArray(cmd.aliases) || !cmd.aliases.every((a) => typeof a === 'string'))) {
+        errors.push(`命令 ${cmd.name} 的 aliases 必须是字符串数组`)
+      }
+      const aliases = Array.isArray(cmd.aliases)
+        ? cmd.aliases.filter((a): a is string => typeof a === 'string')
+        : []
+      for (const n of [cmd.name, ...aliases]) {
+        const key = commandKey(n)
+        if (!key) errors.push(`命令名不能为空（${cmd.name || '未命名命令'}）`)
+        else if (seen.has(key)) errors.push(`命令名重复：${n}`)
+        seen.add(key)
+      }
     }
   }
-  for (const r of m.regex) {
-    try {
-      new RegExp(r.pattern, r.flags)
-    } catch {
-      errors.push(`正则非法：/${r.pattern}/${r.flags ?? ''}`)
+
+  if (!Array.isArray(m.regex)) {
+    errors.push('regex 必须是数组')
+  } else {
+    for (const r of m.regex) {
+      if (!isRecord(r) || typeof r.pattern !== 'string' || (r.flags !== undefined && typeof r.flags !== 'string')) {
+        errors.push('regex 条目非法（需含字符串 pattern）')
+        continue
+      }
+      try {
+        new RegExp(r.pattern, r.flags)
+      } catch {
+        errors.push(`正则非法：/${r.pattern}/${r.flags ?? ''}`)
+      }
     }
   }
-  for (const b of m.buttons) {
-    if (!b.dataPattern) continue
-    try {
-      new RegExp(b.dataPattern)
-    } catch {
-      errors.push(`按键 ${b.id} 的 dataPattern 非法：${b.dataPattern}`)
+
+  if (!Array.isArray(m.buttons)) {
+    errors.push('buttons 必须是数组')
+  } else {
+    for (const b of m.buttons) {
+      if (!isRecord(b) || typeof b.id !== 'string') {
+        errors.push('buttons 条目非法（需含字符串 id）')
+        continue
+      }
+      if (b.dataPattern !== undefined && typeof b.dataPattern !== 'string') {
+        errors.push(`按键 ${b.id} 的 dataPattern 必须是字符串`)
+        continue
+      }
+      if (!b.dataPattern) continue
+      try {
+        new RegExp(b.dataPattern)
+      } catch {
+        errors.push(`按键 ${b.id} 的 dataPattern 非法：${b.dataPattern}`)
+      }
     }
   }
-  for (const c of m.cron) {
-    if (c.cron.trim().split(/\s+/).length !== 5) errors.push(`cron 表达式需 5 段：${c.cron}`)
+
+  if (!Array.isArray(m.cron)) {
+    errors.push('cron 必须是数组')
+  } else {
+    for (const c of m.cron) {
+      if (!isRecord(c) || typeof c.name !== 'string' || typeof c.cron !== 'string') {
+        errors.push('cron 条目非法（需含字符串 name 和 cron）')
+        continue
+      }
+      if (c.cron.trim().split(/\s+/).length !== 5) errors.push(`cron 表达式需 5 段：${c.cron}`)
+    }
   }
-  for (const r of m.routes) {
-    if (!r.path.startsWith('/')) errors.push(`路由路径需以 / 开头：${r.path}`)
-    if (r.path.includes('*') && !r.path.endsWith('/*')) errors.push(`通配只能出现在末尾 /*：${r.path}`)
+
+  if (!Array.isArray(m.routes)) {
+    errors.push('routes 必须是数组')
+  } else {
+    for (const r of m.routes) {
+      if (!isRecord(r) || typeof r.path !== 'string') {
+        errors.push('routes 条目非法（需含字符串 path）')
+        continue
+      }
+      if (!r.path.startsWith('/')) errors.push(`路由路径需以 / 开头：${r.path}`)
+      if (r.path.includes('*') && (!r.path.endsWith('/*') || r.path.indexOf('*') !== r.path.length - 1))
+        errors.push(`通配只能出现在末尾 /*：${r.path}`)
+    }
   }
-  if (m.ui && !m.ui.path.startsWith('/')) errors.push(`ui.path 需以 / 开头：${m.ui.path}`)
+
+  if (m.ui !== undefined) {
+    if (!isRecord(m.ui) || typeof m.ui.path !== 'string') {
+      errors.push('ui 必须是包含字符串 path 的对象')
+    } else if (!m.ui.path.startsWith('/')) {
+      errors.push(`ui.path 需以 / 开头：${m.ui.path}`)
+    }
+  }
+
+  if (m.durableObjects !== undefined) {
+    if (!Array.isArray(m.durableObjects)) {
+      errors.push('durableObjects 必须是数组')
+    } else {
+      for (const cls of m.durableObjects) {
+        if (typeof cls !== 'string' || !DO_CLASS_PATTERN.test(cls)) {
+          errors.push(`Durable Object 类名非法：${String(cls)}`)
+        }
+      }
+    }
+  }
+
   return errors
 }

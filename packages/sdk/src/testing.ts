@@ -7,7 +7,7 @@
  */
 import type { BotApi, DBStatement, GroupApi, Logger, PluginContext, PluginDB, ScopedDB, ScopedKV, ScopedR2, StoredObject } from './context.js'
 import type { ScopedDurableObjects } from './durable.js'
-import type { EventName } from './events.js'
+import { EVENT_ID_REPLYABLE, QQ_EVENT_MAP, type EventName } from './events.js'
 import type {
   Attachment,
   Interaction,
@@ -23,6 +23,7 @@ import type {
   StreamWriter,
 } from './session.js'
 import type { ButtonInput, CommandInput, PluginDefinition } from './plugin.js'
+import { commandKey } from './manifest.js'
 import { normalizePlugin } from './normalize.js'
 import { deliverReply } from './reply.js'
 import { qqAvatar } from './identity.js'
@@ -56,6 +57,8 @@ export interface MockSessionOptions {
   attachments?: Attachment[]
   /** 这条消息引用的消息；给了就有 `session.quote`，没给的字段取默认值（messageId 为 `mock-quoted-msg`） */
   quote?: Partial<QuotedMessage>
+  /** 是否允许被动回复；不传时按 messageId 或 EVENT_ID_REPLYABLE 自动推导（与线上一致） */
+  canReply?: boolean
   interaction?: Partial<Pick<Interaction, 'id' | 'type' | 'buttonId' | 'buttonData' | 'featureId' | 'messageId' | 'feedback'>>
   /**
    * 被动回复上限，默认 5（和线上一样）。超出的 `reply` 像线上一样返回 `ok: false`，不记进 `replies`。
@@ -79,6 +82,13 @@ export interface MockSession extends Session {
 
 const OK: SendResult = { ok: true, status: 200, messageId: 'mock-msg', raw: {} }
 
+function eventToRawType(event: EventName): string | undefined {
+  for (const [raw, name] of Object.entries(QQ_EVENT_MAP)) {
+    if (name === event) return raw
+  }
+  return undefined
+}
+
 export function createMockSession(options: MockSessionOptions = {}): MockSession {
   const replies: OutgoingMessage[] = []
   const sent: MockSession['sent'] = []
@@ -89,21 +99,10 @@ export function createMockSession(options: MockSessionOptions = {}): MockSession
 
   const messageId = options.messageId === null ? undefined : (options.messageId ?? 'mock-message-id')
 
-  // 与运行时 session.reply 同样的上限和同样的失败结果：超了不抛错，只是发不出去
-  const maxPassiveReplies = options.maxPassiveReplies ?? DEFAULT_MAX_PASSIVE_REPLIES
-  let passiveCount = 0
-  const passiveReply = (message: OutgoingMessage): SendResult => {
-    if (passiveCount >= maxPassiveReplies) {
-      return { ok: false, status: 0, error: `被动回复已达上限 ${maxPassiveReplies} 条`, raw: null }
-    }
-    passiveCount += 1
-    replies.push(message)
-    return OK
-  }
-
   let interaction: Interaction | undefined
   if (options.interaction) {
     const i = options.interaction
+    let acked = false
     interaction = {
       id: i.id ?? 'mock-interaction',
       type: i.type ?? 'button',
@@ -114,9 +113,11 @@ export function createMockSession(options: MockSessionOptions = {}): MockSession
       messageId: i.messageId ?? '',
       feedback: i.feedback,
       get acked() {
-        return acks.length > 0
+        return acked
       },
       async ack(code = 0) {
+        if (acked) return false
+        acked = true
         acks.push(code)
         return true
       },
@@ -124,19 +125,44 @@ export function createMockSession(options: MockSessionOptions = {}): MockSession
   }
 
   const scene = options.scene ?? 'group'
+  const targetId = options.targetId ?? 'mock-group'
+  const event: EventName = options.event ?? (interaction ? 'qq.interaction' : 'qq.group.at_message')
+  const rawType =
+    options.rawType ??
+    (options.event ? eventToRawType(options.event) : undefined) ??
+    (interaction ? 'INTERACTION_CREATE' : 'GROUP_AT_MESSAGE_CREATE')
+  const canReply =
+    options.canReply ??
+    (scene !== 'unknown' && targetId !== '' && (Boolean(messageId) || EVENT_ID_REPLYABLE.has(rawType)))
+
+  // 与运行时 session.reply 同样的上限和同样的失败结果：超了不抛错，只是发不出去
+  const maxPassiveReplies = options.maxPassiveReplies ?? DEFAULT_MAX_PASSIVE_REPLIES
+  let passiveCount = 0
+  const passiveReply = (message: OutgoingMessage): SendResult => {
+    if (!canReply) {
+      return { ok: false, status: 0, error: '当前事件不支持被动回复', raw: null }
+    }
+    if (passiveCount >= maxPassiveReplies) {
+      return { ok: false, status: 0, error: `被动回复已达上限 ${maxPassiveReplies} 条`, raw: null }
+    }
+    passiveCount += 1
+    replies.push(message)
+    return OK
+  }
+
   const groupNickname = scene === 'group' ? options.groupNickname?.trim() : undefined
   return {
     botId: options.botId ?? 'test-bot',
     botName: options.botName ?? '',
     botAvatar: options.botAvatar ?? '',
     platform: 'qq',
-    event: options.event ?? (interaction ? 'qq.interaction' : 'qq.group.at_message'),
-    rawType: options.rawType ?? (interaction ? 'INTERACTION_CREATE' : 'GROUP_AT_MESSAGE_CREATE'),
+    event,
+    rawType,
     id: 'mock-event-id',
     timestamp: Date.now(),
     raw: options.raw ?? {},
     scene,
-    targetId: options.targetId ?? 'mock-group',
+    targetId,
     userId: options.userId ?? 'mock-user',
     userName: options.userName ?? '测试用户',
     ...(groupNickname ? { groupNickname } : {}),
@@ -151,7 +177,7 @@ export function createMockSession(options: MockSessionOptions = {}): MockSession
       attachments: options.quote.attachments ?? [],
       refIndex: options.quote.refIndex,
     },
-    canReply: true,
+    canReply,
     content: options.content ?? '',
     displayContent: options.displayContent ?? options.content ?? '',
     // 默认事件是 at_message（已被 @），atMe 跟着默认走
@@ -206,7 +232,9 @@ export function createMockSession(options: MockSessionOptions = {}): MockSession
   }
 }
 
-export function createMemoryKV(): ScopedKV & { readonly data: Map<string, string> } {
+export type MemoryKV = ScopedKV & { readonly data: Map<string, string> }
+
+export function createMemoryKV(): MemoryKV {
   const data = new Map<string, string>()
   return {
     data,
@@ -229,8 +257,10 @@ export function createMemoryKV(): ScopedKV & { readonly data: Map<string, string
   }
 }
 
+export type MemoryR2 = ScopedR2 & { readonly data: Map<string, { body: ArrayBuffer; meta: StoredObject }> }
+
 /** 内存版 ScopedR2，值统一按 ArrayBuffer 存，便于断言字节 */
-export function createMemoryR2(): ScopedR2 & { readonly data: Map<string, { body: ArrayBuffer; meta: StoredObject }> } {
+export function createMemoryR2(): MemoryR2 {
   const data = new Map<string, { body: ArrayBuffer; meta: StoredObject }>()
   const encoder = new TextEncoder()
   const toBuffer = (v: ArrayBuffer | ArrayBufferView | string | ReadableStream | Blob): ArrayBuffer => {
@@ -294,8 +324,10 @@ export interface RecordedCall {
   body?: unknown
 }
 
+export type RecordingApi = BotApi & { readonly appId: string; readonly calls: RecordedCall[] }
+
 /** 记录所有 OpenAPI 调用的假客户端；群管理接口全部走 raw 记录 */
-export function createRecordingApi(): BotApi & { readonly calls: RecordedCall[] } {
+export function createRecordingApi(): RecordingApi {
   const calls: RecordedCall[] = []
   const record = (method: string, path: string, body?: unknown) => {
     calls.push(body === undefined ? { method, path } : { method, path, body })
@@ -367,6 +399,7 @@ export function createRecordingApi(): BotApi & { readonly calls: RecordedCall[] 
     },
   }
   return {
+    appId: 'mock-bot',
     calls,
     group,
     async raw(method, path, body) {
@@ -403,9 +436,10 @@ export function createRecordingApi(): BotApi & { readonly calls: RecordedCall[] 
   }
 }
 
-export interface MockContextOptions<C> {
+export interface MockContextOptions<C = unknown> {
   config?: C
   services?: Record<string, unknown>
+  kv?: ScopedKV
   /**
    * ctx.db 的替身。插件的 SQL 先按线上的规则检查（`{表名}` 占位、越界表名一律抛错，`exec` 还查引号内换行），
    * 不合规就抛和线上一样的错；通过了再原样交给替身——替身收到的仍是插件写的 SQL，按原文断言的测试不受影响。
@@ -413,6 +447,8 @@ export interface MockContextOptions<C> {
    */
   db?: ScopedDB
   r2?: ScopedR2
+  api?: BotApi
+  logger?: Logger
   images?: ImagesBinding
   browser?: BrowserRun
   email?: SendEmail
@@ -425,10 +461,18 @@ export interface MockContextOptions<C> {
   durable?: Record<string, DurableObjectStub>
 }
 
+export interface MockContext<C = unknown> extends PluginContext<C> {
+  readonly kv: MemoryKV
+  readonly r2: MemoryR2
+  readonly api: RecordingApi
+  /** 等待并清空所有通过 `ctx.waitUntil()` 注册的后台任务 */
+  flushWaitUntil(): Promise<void>
+}
+
 export function createMockContext<C = unknown>(
   plugin: Pick<PluginDefinition<C>, 'name' | 'version' | 'defaultConfig'>,
   options: MockContextOptions<C> = {},
-): PluginContext<C> {
+): MockContext<C> {
   const services = options.services ?? {}
   const unavailable = (): never => {
     throw new Error('mock 环境未提供 db，请通过 createMockContext 的 options.db 注入')
@@ -482,40 +526,80 @@ export function createMockContext<C = unknown>(
     },
   }
 
+  const pending: Promise<unknown>[] = []
+
   return {
     plugin: { name: plugin.name, version: plugin.version ?? '0.0.0' },
     botId: options.botId ?? 'test-bot',
     ...(options.publicUrl ? { publicUrl: options.publicUrl } : {}),
     botAdmins: Object.freeze([...(options.botAdmins ?? [])]),
     config: (options.config ?? plugin.defaultConfig ?? {}) as C,
-    logger: createSilentLogger(),
-    kv: createMemoryKV(),
+    logger: options.logger ?? createSilentLogger(),
+    kv: (options.kv ?? createMemoryKV()) as MemoryKV,
     db,
-    r2: options.r2 ?? createMemoryR2(),
+    r2: (options.r2 ?? createMemoryR2()) as MemoryR2,
     ...(options.images ? { images: options.images } : {}),
     ...(options.browser ? { browser: options.browser } : {}),
     ...(options.email ? { email: options.email } : {}),
-    api: createRecordingApi(),
+    api: (options.api ?? createRecordingApi()) as RecordingApi,
     durable,
     service<T>(name: string): T {
       if (!(name in services)) throw new Error(`服务未提供：${name}`)
       return services[name] as T
     },
-    waitUntil() {},
+    waitUntil(promise) {
+      const task = Promise.resolve(promise)
+      // 避免 flushWaitUntil() 调用前触发 Node 的 UnhandledRejection；原 task 仍保留在队列里，flush 时照常抛出
+      void task.catch(() => {})
+      pending.push(task)
+    },
+    async flushWaitUntil() {
+      while (pending.length > 0) {
+        const batch = pending.splice(0)
+        await Promise.all(batch)
+      }
+    },
   }
 }
 
-/** 直接触发插件的某个命令，返回记录了出站行为的 session */
+function isPluginContext<C>(
+  value: MockContextOptions<C> | PluginContext<C> | undefined,
+): value is PluginContext<C> {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as PluginContext<C>).waitUntil === 'function' &&
+    typeof (value as PluginContext<C>).service === 'function' &&
+    typeof (value as PluginContext<C>).plugin === 'object'
+  )
+}
+
+/** 直接触发插件的某个命令，返回记录了出站行为的 session（附带本次使用的 ctx） */
+export async function runCommand<C>(
+  plugin: PluginDefinition<C>,
+  command: string,
+  argText?: string,
+  options?: { session?: MockSessionOptions; ctx?: MockContextOptions<C> | MockContext<C> },
+): Promise<MockSession & { readonly ctx: MockContext<C> }>
+export async function runCommand<C>(
+  plugin: PluginDefinition<C>,
+  command: string,
+  argText: string,
+  options: { session?: MockSessionOptions; ctx: PluginContext<C> },
+): Promise<MockSession & { readonly ctx: PluginContext<C> }>
 export async function runCommand<C>(
   plugin: PluginDefinition<C>,
   command: string,
   argText = '',
-  options: { session?: MockSessionOptions; ctx?: MockContextOptions<C> } = {},
-): Promise<MockSession> {
-  const cmd = normalizePlugin(plugin).commands.find((c) => c.name === command || c.aliases?.includes(command))
+  options: { session?: MockSessionOptions; ctx?: MockContextOptions<C> | PluginContext<C> } = {},
+): Promise<MockSession & { readonly ctx: PluginContext<C> }> {
+  const target = commandKey(command)
+  const cmd = normalizePlugin(plugin).commands.find(
+    (c) => commandKey(c.name) === target || c.aliases?.some((a) => commandKey(a) === target),
+  )
   if (!cmd) throw new Error(`插件 ${plugin.name} 没有命令 ${command}`)
   const session = createMockSession({ content: `/${command} ${argText}`.trim(), ...options.session })
-  const ctx = createMockContext(plugin, options.ctx)
+  const ctx = isPluginContext(options.ctx) ? options.ctx : createMockContext(plugin, options.ctx)
   const input: CommandInput<C> = {
     session,
     ctx,
@@ -525,16 +609,28 @@ export async function runCommand<C>(
   }
   // 与运行时一致：返回值即回复
   await deliverReply(session, await cmd.handler(input))
-  return session
+  return Object.assign(session, { ctx })
 }
 
-/** 直接触发插件的某个回调按键；返回 session 与处理器返回的 code */
+/** 直接触发插件的某个回调按键；返回 session、处理器返回的 code 与本次使用的 ctx */
+export async function runButton<C>(
+  plugin: PluginDefinition<C>,
+  buttonId: string,
+  buttonData?: string,
+  options?: { session?: MockSessionOptions; ctx?: MockContextOptions<C> | MockContext<C> },
+): Promise<{ session: MockSession; code: number | undefined; ctx: MockContext<C> }>
+export async function runButton<C>(
+  plugin: PluginDefinition<C>,
+  buttonId: string,
+  buttonData: string,
+  options: { session?: MockSessionOptions; ctx: PluginContext<C> },
+): Promise<{ session: MockSession; code: number | undefined; ctx: PluginContext<C> }>
 export async function runButton<C>(
   plugin: PluginDefinition<C>,
   buttonId: string,
   buttonData = '',
-  options: { session?: MockSessionOptions; ctx?: MockContextOptions<C> } = {},
-): Promise<{ session: MockSession; code: number | undefined }> {
+  options: { session?: MockSessionOptions; ctx?: MockContextOptions<C> | PluginContext<C> } = {},
+): Promise<{ session: MockSession; code: number | undefined; ctx: PluginContext<C> }> {
   const rule = normalizePlugin(plugin).buttons.find((b) => b.id === buttonId)
   if (!rule) throw new Error(`插件 ${plugin.name} 没有按键 ${buttonId}`)
   const session = createMockSession({
@@ -542,10 +638,10 @@ export async function runButton<C>(
     interaction: { buttonId, buttonData },
     ...options.session,
   })
-  const ctx = createMockContext(plugin, options.ctx)
+  const ctx = isPluginContext(options.ctx) ? options.ctx : createMockContext(plugin, options.ctx)
   const input: ButtonInput<C> = { session, ctx, interaction: session.interaction!, buttonId, buttonData }
   const result = await rule.handler(input)
-  if (typeof result === 'number') return { session, code: result }
+  if (typeof result === 'number') return { session, code: result, ctx }
   await deliverReply(session, result)
-  return { session, code: undefined }
+  return { session, code: undefined, ctx }
 }

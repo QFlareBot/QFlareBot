@@ -687,3 +687,78 @@ describe('服务方法适配', () => {
     expect(execute).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('工具目录缓存与序列化契约', () => {
+  it('显式传了 undefined 可选字段的工具与 JSON 往返后的清单一致，不误报 tool_changed', async () => {
+    const provider = definePlugin({
+      name: 'weather',
+      version: '1.0.0',
+      tools: {
+        query: tool({
+          outputSchema: undefined,
+          timeoutMs: undefined,
+          version: undefined,
+          scenes: undefined,
+        }),
+      },
+    })
+    const env = createEnv()
+    const registry = new PluginRegistry([
+      consumer('a'),
+      {
+        manifest: JSON.parse(JSON.stringify(extractManifest(provider))),
+        load: async () => ({ default: provider }),
+      },
+    ])
+    const factory = new ContextFactory({
+      env,
+      registry,
+      snapshot: { revision: 1, plugins: {} },
+      api: unavailableApi(),
+      botId: env.BOT_APPID!,
+      execCtx: createExecutionContext(),
+    })
+    factory.bindSession(createMockSession({ userId: 'user', targetId: 'g' }))
+    const api = factory.for(registry.get('a')!).service<PluginToolRegistry>('core.tools')
+    expect(await call(api, await api.capture())).toMatchObject({ status: 'success' })
+  })
+
+  it('同一 PluginRegistry 跨请求复用已解析的工具目录，不再重复计算 SHA-256', async () => {
+    const digestSpy = vi.spyOn(crypto.subtle, 'digest')
+    const { service, fresh } = setup()
+
+    const first = await service('a').list()
+    expect(first).toHaveLength(2)
+    expect(digestSpy).toHaveBeenCalledTimes(2)
+
+    digestSpy.mockClear()
+    // 新的请求作用域共享同一个 PluginRegistry：直接命中已解析的目录缓存
+    const second = await service('a', fresh()).list()
+    expect(second).toEqual(first)
+    expect(digestSpy).not.toHaveBeenCalled()
+    // list() 仍返回克隆副本，修改不会污染缓存
+    second[0]!.description = 'mutated'
+    expect((await service('a', fresh()).list())[0]!.description).toBe('查询城市')
+  })
+
+  it('重放同一 callId 彼此隔离（修改首次返回不影响重放），超过 2.5 MB 的返回值直接拒绝', async () => {
+    const { service } = setup([
+      consumer('a'),
+      weather('weather'),
+      weather('huge', {
+        handler: async () => ({ status: 'success', output: 'x'.repeat(2_600_000) }),
+      }),
+    ])
+    const api = service()
+    const invocation = await api.capture()
+
+    const first = await call(api, invocation, 'weather.query')
+    expect(first.status).toBe('success')
+    ;(first.output as Record<string, unknown>).provider = 'mutated'
+    const replay = await call(api, invocation, 'weather.query')
+    expect(replay).toMatchObject({ status: 'success', output: { provider: 'weather' } })
+
+    const huge = await call(api, invocation, 'huge.query', { callId: 'huge:1' })
+    expect(huge).toMatchObject({ status: 'failed', error: { code: 'invalid_result' } })
+  })
+})

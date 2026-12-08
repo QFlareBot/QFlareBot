@@ -4,7 +4,13 @@
  * 这些跑在 Node 里的包打包——平台模块不能跟着被拖进去。
  */
 import { DurableObject } from 'cloudflare:workers'
-import { PLUGIN_DURABLE_BASE, PLUGIN_SCOPE, type DurableContext, type ScopedDurableObjectClass } from './durable.js'
+import {
+  isScopedDurableContext,
+  PLUGIN_DURABLE_BASE,
+  PLUGIN_SCOPE,
+  type DurableContext,
+  type ScopedDurableObjectClass,
+} from './durable.js'
 
 /**
  * 插件 DO 类的基类。
@@ -24,15 +30,23 @@ import { PLUGIN_DURABLE_BASE, PLUGIN_SCOPE, type DurableContext, type ScopedDura
 export abstract class PluginDurableObject extends DurableObject<DurableContext> {
   static readonly [PLUGIN_DURABLE_BASE] = true
 
+  constructor(state: DurableObjectState, env: DurableContext)
+  constructor(state: DurableObjectState, env: unknown)
   constructor(state: DurableObjectState, env: unknown) {
-    const scope = (new.target as unknown as ScopedDurableObjectClass)[PLUGIN_SCOPE]
-    if (!scope) {
-      throw new Error(
-        `Durable Object ${new.target.name} 没有作用域工厂：它必须经由投影生成的入口导出（P_<插件名>_<类名>），` +
-          '直接在 wrangler.jsonc 里手动导出是不行的——那样拿到的会是未加前缀的裸 env。',
-      )
+    let scoped: DurableContext
+    if (isScopedDurableContext(env)) {
+      scoped = env
+    } else {
+      const scope = (new.target as unknown as ScopedDurableObjectClass)[PLUGIN_SCOPE]
+      if (!scope) {
+        throw new Error(
+          `Durable Object ${new.target.name} 没有作用域工厂：它必须经由投影生成的入口导出（P_<插件名>_<类名>），` +
+            '直接在 wrangler.jsonc 里手动导出是不行的——那样拿到的会是未加前缀的裸 env。',
+        )
+      }
+      scoped = scope(env)
     }
-    super(state, scope(env))
+    super(state, scoped)
   }
 
   /** 本插件的作用域上下文；与 `this.env` 同一个对象，这个名字更好读 */
