@@ -17,13 +17,30 @@ export const CLOUDFLARED_ASSETS = {
   arm64: { file: 'cloudflared-linux-arm64', sha256: 'aaeb2d7d0da3614634c7e03ab13487a1522c2e79165ed2929cfe23d5e95b326d' },
 }
 
+const CLOUDFLARED_DOWNLOAD_TIMEOUT_MS = 60_000
+
 /** 下载这个架构的 cloudflared 并核对校验和，返回文件内容；对不上就抛错，不落盘 */
-export async function downloadCloudflared({ arch = process.arch, version = CLOUDFLARED_VERSION, assets = CLOUDFLARED_ASSETS } = {}) {
+export async function downloadCloudflared({
+  arch = process.arch,
+  version = CLOUDFLARED_VERSION,
+  assets = CLOUDFLARED_ASSETS,
+  timeoutMs = CLOUDFLARED_DOWNLOAD_TIMEOUT_MS,
+} = {}) {
   const asset = assets[arch]
   if (!asset) throw new BootstrapError(`不支持的 runner 架构 ${arch}：cloudflared 只准备了 ${Object.keys(assets).join(' / ')}`)
-  const res = await fetch(`https://github.com/cloudflare/cloudflared/releases/download/${version}/${asset.file}`, { redirect: 'follow' })
-  if (!res.ok) throw new BootstrapError(`下载 cloudflared 失败：HTTP ${res.status}`)
-  const buf = Buffer.from(await res.arrayBuffer())
+  let buf
+  try {
+    const res = await fetch(`https://github.com/cloudflare/cloudflared/releases/download/${version}/${asset.file}`, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    if (!res.ok) throw new BootstrapError(`下载 cloudflared 失败：HTTP ${res.status}`)
+    buf = Buffer.from(await res.arrayBuffer())
+  } catch (err) {
+    if (err instanceof BootstrapError) throw err
+    const detail = err?.name === 'TimeoutError' ? `下载超时（${Math.round(timeoutMs / 1000)}秒）` : err.message
+    throw new BootstrapError(`下载 cloudflared 失败：${detail}`)
+  }
   const digest = createHash('sha256').update(buf).digest('hex')
   if (digest !== asset.sha256) {
     throw new BootstrapError(`cloudflared ${version} 校验和不符（期望 ${asset.sha256}，实际 ${digest}），拒绝运行`)

@@ -47,16 +47,32 @@ const env = process.env
 const state = createState(env)
 
 let exitTimer = null
+let claimTimer = null
+let tunnel = null
+let tunnelOrigin = null
+let shuttingDown = false
+
+async function shutdown(code) {
+  if (shuttingDown) return
+  shuttingDown = true
+  clearTimeout(exitTimer)
+  clearTimeout(claimTimer)
+  server.close()
+  await tunnel?.stop().catch(() => {})
+  process.exit(code)
+}
+
 /** 统一的退出：后来的覆盖先前的（完成后的 10 分钟窗口里点「立即关闭」） */
 function scheduleExit(delayMs, reason) {
   log(reason)
   clearTimeout(exitTimer)
-  exitTimer = setTimeout(() => process.exit(0), delayMs)
+  exitTimer = setTimeout(() => {
+    void shutdown(0)
+  }, delayMs)
 }
 
 const writeSummary = (lines) => (env.GITHUB_STEP_SUMMARY ? writeFile(env.GITHUB_STEP_SUMMARY, lines.join('\n')).catch(() => {}) : Promise.resolve())
 
-let claimTimer = null
 const session = {
   id: randomBytes(16).toString('hex'),
   cookie: null,
@@ -73,6 +89,7 @@ const server = createWizardServer({
   routes: createRoutes({ env, state, repoRoot, builds: createBuilds({ state, repoRoot }), scheduleExit }),
   getUi: () => ui,
   port: PORT,
+  getTunnelOrigin: () => tunnelOrigin,
 })
 
 async function prepareUi() {
@@ -86,14 +103,21 @@ async function prepareUi() {
 server.listen(PORT, '127.0.0.1', async () => {
   mask(state.accountId) // 来自 workflow 输入或 secret；输入本来就公开了，secret 的得打码
   log(`向导服务已启动：http://127.0.0.1:${PORT}`)
-  let tunnelUrl
   try {
-    ;[, tunnelUrl] = await Promise.all([prepareUi(), startTunnel(PORT)])
+    const tunnelPromise = startTunnel(PORT).then((t) => {
+      tunnel = t
+      tunnelOrigin = new URL(t.url).origin
+      if (shuttingDown) void t.stop().catch(() => {})
+      return t
+    })
+    tunnelPromise.catch(() => {})
+    await Promise.all([prepareUi(), tunnelPromise])
   } catch (err) {
     log(`向导启动失败：${err.message}——改用无 UI 模式重跑（配置 CLOUDFLARE_API_TOKEN secret）`)
-    process.exit(1)
+    await shutdown(1)
+    return
   }
-  const fullUrl = `${tunnelUrl}/?sid=${session.id}`
+  const fullUrl = `${tunnel.url}/?sid=${session.id}`
   console.log(`::notice::🚀 引导向导已就绪：${fullUrl} （尽快打开：第一个打开的浏览器会独占向导。Summary 要等这一步结束才显示，别在那里等）`)
   await writeSummary([
     '## 🚀 网页引导已就绪',
@@ -111,16 +135,20 @@ server.listen(PORT, '127.0.0.1', async () => {
     if (session.cookie) return
     log('15 分钟内未被任何浏览器客户端认领，自动超时退出以节约 Actions 配额')
     await writeSummary(['## ⏱️ 向导已超时关闭', '', '在 15 分钟内未检测到用户打开向导网页，工作流已自动结束并释放 runner 资源。', ''])
-    process.exit(1)
+    await shutdown(1)
   }, CLAIM_TIMEOUT_MS)
 })
 
 setInterval(() => {
   if (Date.now() - state.lastActivity > IDLE_TIMEOUT_MS) {
     log('空闲超时，退出')
-    process.exit(1)
+    void shutdown(1)
   }
 }, 60 * 1000).unref()
 
-process.on('SIGTERM', () => process.exit(0))
-process.on('SIGINT', () => process.exit(0))
+process.on('SIGTERM', () => {
+  void shutdown(0)
+})
+process.on('SIGINT', () => {
+  void shutdown(0)
+})

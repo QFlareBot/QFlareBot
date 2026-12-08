@@ -45,5 +45,8 @@ export function redactIds(text) {
  * 只对日志生效，Step Summary 不打码——Summary 靠 renderSummary 的 publicView 不写这些值。
  */
 export function maskInLog(value) {
-  if (value && process.env.GITHUB_ACTIONS === 'true') console.log(`::add-mask::${value}`)
+  if (value == null || process.env.GITHUB_ACTIONS !== 'true') return
+  for (const line of String(value).split(/\r?\n/)) {
+    if (line) console.log(`::add-mask::${line}`)
+  }
 }

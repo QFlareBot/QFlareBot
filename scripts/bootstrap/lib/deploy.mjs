@@ -64,17 +64,39 @@ export function deployEnv({ token, accountId, workerName, bindings = {}, manifes
   }
 }
 
+/** 生成交给 MANIFEST_FILE 的清单内容；无 D1 且无退役 DO 类时返回 null（不写文件，沿用内置清单） */
+export function manifestFilePayload({ installedPlugins, retiredDoClasses } = {}) {
+  const retired = Array.isArray(retiredDoClasses) ? retiredDoClasses : []
+  if (installedPlugins === undefined && !retired.length) return null
+  return {
+    plugins: installedPlugins ?? [],
+    ...(retired.length ? { retiredDoClasses: retired } : {}),
+  }
+}
+
 /**
  * installedPlugins：D1 里已安装的插件集，写成文件经 MANIFEST_FILE 交给 prepare，与内置清单合并构建。
+ * retiredDoClasses：D1 里退役的插件 DO 类，随 MANIFEST_FILE 下发以生成删除墓碑（防 Cloudflare 10064）。
  * undefined = 这次没有 D1，只用内置清单。
  * redeploy：Worker 已经存在（重跑引导），见 deployEnv。
  * onOutput：可选，构建与部署输出（已打码）逐行回调。
  */
-export async function buildAndDeploy({ repoRoot, token, accountId, workerName, bindings = {}, installedPlugins, redeploy = false, onOutput }) {
-  const manifestFile = installedPlugins
+export async function buildAndDeploy({
+  repoRoot,
+  token,
+  accountId,
+  workerName,
+  bindings = {},
+  installedPlugins,
+  retiredDoClasses,
+  redeploy = false,
+  onOutput,
+}) {
+  const payload = manifestFilePayload({ installedPlugins, retiredDoClasses })
+  const manifestFile = payload
     ? path.join(os.tmpdir(), `qqbot-installed-plugins-${randomBytes(6).toString('hex')}.json`)
     : undefined
-  if (manifestFile) await writeFile(manifestFile, JSON.stringify({ plugins: installedPlugins }))
+  if (manifestFile) await writeFile(manifestFile, JSON.stringify(payload))
   const env = deployEnv({ token, accountId, workerName, bindings, manifestFile, redeploy })
   try {
     await runAsync('pnpm', ['install', '--frozen-lockfile'], { cwd: repoRoot })

@@ -1,9 +1,22 @@
 /** Worker 的运行时密钥：管理密钥的规则、BUILD_TOKEN 沿用还是新生成、wrangler secret bulk 写入 */
 
-import { spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import path from 'node:path'
+import { createInterface } from 'node:readline'
 import { BootstrapError, cfFetch } from './cf.mjs'
+import { redactIds } from './redact.mjs'
+
+/** Worker 名称约束：小写字母/数字开头，仅含小写字母、数字和连字符，最长 63 字符（同时阻止 --flag 参数注入） */
+export const WORKER_NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/
+
+/** 校验 Worker 名称；合格为 null，不合格返回说明 */
+export function workerNameProblem(name) {
+  if (typeof name !== 'string' || !WORKER_NAME_RE.test(name)) {
+    return 'Worker 名称不合法：只能包含小写字母、数字和连字符，须以小写字母或数字开头，长度 1–63'
+  }
+  return null
+}
 
 /** 面板登录密钥的最短长度：面板挂在公网上，太短的密码经不起猜 */
 export const ADMIN_TOKEN_MIN_LENGTH = 12
@@ -62,22 +75,43 @@ export function resolveBuildToken({ explicit, existingSecretNames }) {
 }
 
 /** 部署后写 Worker secrets（wrangler secret bulk，stdin 传 JSON）；token 仅用于 wrangler 鉴权 */
-export function writeSecrets({ repoRoot, secrets, token, accountId, workerName }) {
+export async function writeSecrets({ repoRoot, secrets, token, accountId, workerName, onOutput }) {
   const entries = Object.entries(secrets).filter(([, v]) => typeof v === 'string' && v.length > 0)
   if (!entries.length) return
+  if (workerName !== undefined && workerName !== '') {
+    const problem = workerNameProblem(workerName)
+    if (problem) throw new BootstrapError(problem)
+  }
   const payload = JSON.stringify(Object.fromEntries(entries))
   const seedDir = path.join(repoRoot, 'apps', 'seed')
   const args = ['exec', 'wrangler', 'secret', 'bulk']
   if (workerName) args.push('--name', workerName)
-  const r = spawnSync('pnpm', args, {
-    cwd: seedDir,
-    input: payload,
-    stdio: ['pipe', 'inherit', 'inherit'],
-    env: {
-      ...process.env,
-      CLOUDFLARE_API_TOKEN: token,
-      ...(accountId ? { CLOUDFLARE_ACCOUNT_ID: accountId } : {}),
-    },
+
+  await new Promise((resolve, reject) => {
+    const child = spawn('pnpm', args, {
+      cwd: seedDir,
+      stdio: ['pipe', 'pipe', 'pipe'],
+      env: {
+        ...process.env,
+        CLOUDFLARE_API_TOKEN: token,
+        ...(accountId ? { CLOUDFLARE_ACCOUNT_ID: accountId } : {}),
+      },
+    })
+    const pipe = (input, output) => {
+      createInterface({ input, crlfDelay: Infinity }).on('line', (line) => {
+        const clean = redactIds(line)
+        output.write(`${clean}\n`)
+        onOutput?.(clean)
+      })
+    }
+    pipe(child.stdout, process.stdout)
+    pipe(child.stderr, process.stderr)
+    child.stdin.on('error', () => {})
+    child.stdin.end(payload)
+    child.on('error', (err) => reject(new BootstrapError(`wrangler secret bulk 启动失败：${err.message}`)))
+    child.on('close', (code) => {
+      if (code !== 0) reject(new BootstrapError(`wrangler secret bulk 失败（退出码 ${code}）`))
+      else resolve()
+    })
   })
-  if (r.status !== 0) throw new BootstrapError('wrangler secret bulk 失败')
 }

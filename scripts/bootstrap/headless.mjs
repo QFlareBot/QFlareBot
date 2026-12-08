@@ -19,7 +19,7 @@
 
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { adminTokenProblem, appendStepSummary, BootstrapError, redactIds, renderSummary, runBootstrap, SETUP_TOKEN_URL } from './lib.mjs'
+import { adminTokenProblem, appendStepSummary, BootstrapError, maskInLog, redactIds, renderSummary, runBootstrap, SETUP_TOKEN_URL } from './lib.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..')
 
@@ -31,6 +31,7 @@ if (!env.CLOUDFLARE_API_TOKEN) {
 
 const opt = (name) => (env[name] && env[name].trim()) || undefined
 
+maskInLog(env.CLOUDFLARE_API_TOKEN)
 const adminToken = opt('ADMIN_TOKEN')
 // 没配就沿用 Worker 上已有的；首次部署没有可沿用的，runBootstrap 会在建资源之前报错
 const keepAdminToken = !adminToken
@@ -41,10 +42,10 @@ if (adminToken) {
     console.error('请在仓库 Settings → Secrets and variables → Actions 里修改 Secret `ADMIN_TOKEN` 后重试。')
     process.exit(1)
   }
-  console.log(`::add-mask::${adminToken}`)
+  maskInLog(adminToken)
 }
-if (env.CLOUDFLARE_BUILDS_TOKEN) console.log(`::add-mask::${env.CLOUDFLARE_BUILDS_TOKEN}`)
-if (env.BUILD_TOKEN) console.log(`::add-mask::${env.BUILD_TOKEN}`)
+maskInLog(env.CLOUDFLARE_BUILDS_TOKEN)
+maskInLog(env.BUILD_TOKEN)
 
 try {
   const result = await runBootstrap({

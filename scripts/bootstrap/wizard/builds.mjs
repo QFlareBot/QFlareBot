@@ -57,7 +57,7 @@ export function createBuilds({ state, repoRoot }) {
         buildToken: plan.manifestToken === 'write' ? result.buildToken : (rotated ?? undefined),
       })
       if (rotated) {
-        writeSecrets({ repoRoot, token: state.token, accountId: state.accountId, workerName: state.workerName, secrets: { BUILD_TOKEN: rotated } })
+        await writeSecrets({ repoRoot, token: state.token, accountId: state.accountId, workerName: state.workerName, secrets: { BUILD_TOKEN: rotated } })
         Object.assign(result, { buildToken: rotated, buildTokenReused: false })
       }
     } catch (err) {

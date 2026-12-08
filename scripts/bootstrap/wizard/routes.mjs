@@ -25,6 +25,7 @@ import {
   runBootstrap,
   SETUP_TOKEN_URL,
   verifyToken,
+  workerNameProblem,
   writeSecrets,
 } from '../lib.mjs'
 import { describeExisting } from './existing.mjs'
@@ -42,6 +43,7 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
   // workflow 输入里的 KV / D1 名（none = 不启用）；表单不单独问这两项
   const kvName = env.BOOT_KV_NAME?.trim() || ''
   const d1Name = env.BOOT_D1_NAME?.trim() || ''
+  let completing = false
 
   return {
     'GET /api/init': (req, res) =>
@@ -107,10 +109,13 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
       const adminToken = keepAdminToken ? undefined : text(body.adminToken)
       const adminProblem = keepAdminToken ? null : adminTokenProblem(adminToken)
       if (adminProblem) return json(res, 400, { error: adminProblem })
+      const workerName = text(body.workerName) || state.workerName
+      const nameProblem = workerNameProblem(workerName)
+      if (nameProblem) return json(res, 400, { error: nameProblem })
       mask(adminToken)
       const p = createProvision()
       state.provision = p
-      state.workerName = text(body.workerName) || state.workerName
+      state.workerName = workerName
       runBootstrap({
         token: state.token,
         accountId: state.accountId,
@@ -156,26 +161,38 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
     'POST /api/complete': async (req, res) => {
       if (!state.provision?.ok) return json(res, 400, { error: '部署尚未成功' })
       if (state.completion) return json(res, 200, { ...state.completion, now: Date.now() })
-      const buildsToken = text((await readBody(req)).buildsToken)
-      let buildsTokenWritten = false
-      if (buildsToken) {
-        if (!state.builds) return json(res, 400, { error: '先完成连接仓库' })
-        mask(buildsToken)
-        await builds.verifyBuildsToken(buildsToken)
-        // 主 token 没把配置写进去时，用构建 token 再试一次——它有同样的权限
-        if (!state.builds.configured) await builds.setupTrigger(buildsToken)
-        writeSecrets({ repoRoot, token: state.token, accountId: state.accountId, workerName: state.workerName, secrets: { CF_BUILDS_TOKEN: buildsToken } })
-        buildsTokenWritten = true
+      if (completing) return json(res, 409, { error: '正在完成引导，请勿重复提交' })
+      completing = true
+      try {
+        const buildsToken = text((await readBody(req)).buildsToken)
+        let buildsTokenWritten = false
+        if (buildsToken) {
+          if (!state.builds) return json(res, 400, { error: '先完成连接仓库' })
+          mask(buildsToken)
+          await builds.verifyBuildsToken(buildsToken)
+          // 主 token 没把配置写进去时，用构建 token 再试一次——它有同样的权限
+          if (!state.builds.configured) await builds.setupTrigger(buildsToken)
+          await writeSecrets({
+            repoRoot,
+            token: state.token,
+            accountId: state.accountId,
+            workerName: state.workerName,
+            secrets: { CF_BUILDS_TOKEN: buildsToken },
+          })
+          buildsTokenWritten = true
+        }
+        const triggerConfigured = !!state.builds?.configured
+        // 这次没给、Worker 上本来就有：沿用，不是「没配置」
+        const buildsTokenKept = !buildsTokenWritten && !!state.provision.result.buildsTokenExisting
+        // run 页的 Summary 是公开的：写不带地址与标识的那一版；完整信息只在向导页面上
+        await writeSummary(renderSummary({ ...state.provision.result, buildsTokenWritten, triggerConfigured }, { publicView: true }) + '\n')
+        state.closesAt = Date.now() + CLOSE_AFTER_COMPLETE_MS
+        state.completion = { triggerConfigured, triggerError: state.builds?.error ?? null, buildsTokenWritten, buildsTokenKept, closesAt: state.closesAt }
+        scheduleExit(CLOSE_AFTER_COMPLETE_MS, '向导完成后超时退出')
+        json(res, 200, { ...state.completion, now: Date.now() })
+      } finally {
+        completing = false
       }
-      const triggerConfigured = !!state.builds?.configured
-      // 这次没给、Worker 上本来就有：沿用，不是「没配置」
-      const buildsTokenKept = !buildsTokenWritten && !!state.provision.result.buildsTokenExisting
-      // run 页的 Summary 是公开的：写不带地址与标识的那一版；完整信息只在向导页面上
-      await writeSummary(renderSummary({ ...state.provision.result, buildsTokenWritten, triggerConfigured }, { publicView: true }) + '\n')
-      state.closesAt = Date.now() + CLOSE_AFTER_COMPLETE_MS
-      state.completion = { triggerConfigured, triggerError: state.builds?.error ?? null, buildsTokenWritten, buildsTokenKept, closesAt: state.closesAt }
-      scheduleExit(CLOSE_AFTER_COMPLETE_MS, '向导完成后超时退出')
-      json(res, 200, { ...state.completion, now: Date.now() })
     },
 
     'POST /api/exit': (req, res) => {

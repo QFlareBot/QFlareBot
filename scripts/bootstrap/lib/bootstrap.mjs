@@ -4,8 +4,8 @@ import { BootstrapError, getWorkersSubdomain, listAccounts, probePermissions, ve
 import { buildAndDeploy } from './deploy.mjs'
 import { buildsConnectUrl, buildsTokenUrl } from './links.mjs'
 import { maskInLog } from './redact.mjs'
-import { ensureD1, ensureKv, ensureR2, readInstalledPlugins } from './resources.mjs'
-import { adminTokenProblem, inspectWorker, resolveBuildToken, writeSecrets } from './secrets.mjs'
+import { ensureD1, ensureKv, ensureR2, readInstalledPlugins, readRetiredDoClasses } from './resources.mjs'
+import { adminTokenProblem, inspectWorker, resolveBuildToken, workerNameProblem, writeSecrets } from './secrets.mjs'
 
 /**
  * 完整引导流程。opts：
@@ -52,7 +52,9 @@ export async function runBootstrap(opts) {
     }
   }
 
-  // 先于一切远端操作：密钥不合格就别建资源、别部署（沿用已有的那个要等查过 Worker 才知道有没有）
+  // 先于一切远端操作：参数或密钥不合格就别建资源、别部署（沿用已有的那个要等查过 Worker 才知道有没有）
+  const nameProblem = workerNameProblem(workerName)
+  if (nameProblem) throw new BootstrapError(nameProblem)
   if (!keepAdminToken) {
     const adminProblem = adminTokenProblem(adminToken)
     if (adminProblem) throw new BootstrapError(adminProblem)
@@ -131,13 +133,30 @@ export async function runBootstrap(opts) {
   }
   maskInLog(subdomain)
 
-  // 已安装插件跟着一起构建，否则重跑引导会把面板里装的插件从线上抹掉（见 readInstalledPlugins）
-  const installedPlugins = d1
-    ? await step('读取已安装插件（D1）', () => readInstalledPlugins(token, accountId, d1.id))
+  // 已安装插件与退役 DO 类跟着一起构建，否则重跑引导会把面板里装的插件从线上抹掉、
+  // 或因缺少已卸载 DO 类的删除墓碑被 Cloudflare 以 10064 拒绝部署（见 readInstalledPlugins / readRetiredDoClasses）
+  const d1Manifest = d1
+    ? await step('读取已安装插件（D1）', async () => {
+        const [installedPlugins, retiredDoClasses] = await Promise.all([
+          readInstalledPlugins(token, accountId, d1.id),
+          readRetiredDoClasses(token, accountId, d1.id),
+        ])
+        return { installedPlugins, retiredDoClasses }
+      })
     : undefined
 
   await step('构建并部署 Worker', () =>
-    buildAndDeploy({ repoRoot, token, accountId, workerName, bindings, installedPlugins, redeploy: existing.exists, onOutput }),
+    buildAndDeploy({
+      repoRoot,
+      token,
+      accountId,
+      workerName,
+      bindings,
+      installedPlugins: d1Manifest?.installedPlugins,
+      retiredDoClasses: d1Manifest?.retiredDoClasses,
+      redeploy: existing.exists,
+      onOutput,
+    }),
   )
   // 面板、构建机拉清单走默认域名：直连 Cloudflare 边缘，零外部 DNS 依赖。
   // 回调例外——QQ 开放平台访问不到 workers.dev，必须由用户另绑自定义域名（Summary 里说明）
@@ -147,12 +166,14 @@ export async function runBootstrap(opts) {
   // 构建机拉清单的专用令牌不留给用户决定：以前它是可选项，不配就退回「把 ADMIN_TOKEN 当
   // MANIFEST_TOKEN 用」——等于默认把面板登录凭证发给构建环境。首次自动生成，重跑沿用（见 resolveBuildToken）
   const buildTokenPlan = resolveBuildToken({ explicit: buildToken, existingSecretNames: existing.secretNames })
-  await step('写入 Worker 密钥与资源配置', () => {
+  maskInLog(buildTokenPlan.value)
+  await step('写入 Worker 密钥与资源配置', () =>
     writeSecrets({
       repoRoot,
       token,
       accountId,
       workerName,
+      onOutput,
       secrets: {
         ...(keepAdminToken ? {} : { ADMIN_TOKEN: adminToken }),
         CF_ACCOUNT_ID: accountId,
@@ -165,8 +186,8 @@ export async function runBootstrap(opts) {
         ...(buildTokenPlan.value ? { BUILD_TOKEN: buildTokenPlan.value } : {}),
         ...(buildsToken ? { CF_BUILDS_TOKEN: buildsToken } : {}),
       },
-    })
-  })
+    }),
+  )
 
   return {
     accountId,

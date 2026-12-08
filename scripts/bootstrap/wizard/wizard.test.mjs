@@ -1,10 +1,18 @@
+import { EventEmitter } from 'node:events'
+import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
+import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { PassThrough } from 'node:stream'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { parseCookies, readBody } from './http.mjs'
+import { mask } from './log.mjs'
 import { createProvision, progressView, recordOutput, recordStep, resultView } from './provision.mjs'
+import { createRoutes } from './routes.mjs'
 import { createWizardServer } from './server.mjs'
 import { createState, resumeStep, resumeView } from './state.mjs'
+import { waitForTunnel } from './tunnel.mjs'
 import { loadUi } from './ui.mjs'
 
 describe('刷新后接着走', () => {
@@ -88,17 +96,33 @@ describe('页面文件与认领', () => {
     if (dir) await rm(dir, { recursive: true, force: true })
   })
 
-  async function start() {
+  async function start(opts = {}) {
     dir = await mkdtemp(path.join(os.tmpdir(), 'wizard-ui-'))
     await mkdir(path.join(dir, 'assets'))
     await writeFile(path.join(dir, 'index.html'), '<!doctype html><title>wizard</title>')
     await writeFile(path.join(dir, 'assets', 'index-abc.js'), 'console.log(1)')
     const ui = await loadUi(dir)
     const session = { id: 'sid123', cookie: null, onClaim() {} }
-    const routes = { 'GET /api/init': (req, res) => res.end('{"ok":true}') }
-    server = createWizardServer({ session, state: createState({}), routes, getUi: () => ui, port: 0 })
+    const state = opts.state ?? createState({})
+    const routes = opts.routes ?? {
+      'GET /api/init': (req, res) => res.end('{"ok":true}'),
+      'POST /api/action': async (req, res) => {
+        const body = await readBody(req)
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true, body }))
+      },
+    }
+    server = createWizardServer({
+      session,
+      state,
+      routes,
+      getUi: () => ui,
+      port: 0,
+      getTunnelOrigin: opts.getTunnelOrigin,
+    })
     await new Promise((r) => server.listen(0, '127.0.0.1', r))
-    return { base: `http://127.0.0.1:${server.address().port}`, session }
+    const { port } = server.address()
+    return { base: `http://127.0.0.1:${port}`, port, session, state }
   }
 
   it('只按构建产物的清单回文件：带哈希的资源长缓存，其余路径 404', async () => {
@@ -120,7 +144,10 @@ describe('页面文件与认领', () => {
     const claim = await fetch(`${base}/?sid=sid123`)
     expect(claim.status).toBe(200)
     expect(claim.headers.get('referrer-policy')).toBe('no-referrer')
-    const cookie = claim.headers.get('set-cookie').split(';')[0]
+    const setCookie = claim.headers.get('set-cookie')
+    expect(setCookie).toContain('SameSite=Strict')
+    expect(setCookie).not.toContain('Secure')
+    const cookie = setCookie.split(';')[0]
     expect(cookie).toBe(`wizard_session=${session.cookie}`)
 
     expect((await fetch(`${base}/api/init`, { headers: { cookie } })).status).toBe(200)
@@ -128,5 +155,253 @@ describe('页面文件与认领', () => {
     expect((await fetch(`${base}/?sid=sid123`)).status).toBe(403)
     expect(await (await fetch(`${base}/api/init`)).json()).toMatchObject({ gate: 'locked' })
     expect(await (await fetch(`${base}/api/init`, { headers: { cookie: 'wizard_session=forged' } })).json()).toMatchObject({ gate: 'locked' })
+  })
+
+  it('HEAD 和预取（Sec-Purpose / Purpose）不会提前消耗 sid，真实 GET 仍能认领', async () => {
+    const { base, session } = await start()
+    expect((await fetch(`${base}/?sid=sid123`, { method: 'HEAD' })).status).toBe(403)
+    expect(session.cookie).toBeNull()
+
+    expect((await fetch(`${base}/?sid=sid123`, { headers: { 'sec-purpose': 'prefetch;prerender' } })).status).toBe(403)
+    expect(session.cookie).toBeNull()
+
+    expect((await fetch(`${base}/?sid=sid123`, { headers: { purpose: 'prefetch' } })).status).toBe(403)
+    expect(session.cookie).toBeNull()
+
+    const claim = await fetch(`${base}/?sid=sid123`)
+    expect(claim.status).toBe(200)
+    expect(session.cookie).toBeTruthy()
+  })
+
+  it('HTTPS 反代（x-forwarded-proto）或 HTTPS 隧道下 Cookie 自动加 Secure', async () => {
+    const s1 = await start()
+    const c1 = await fetch(`${s1.base}/?sid=sid123`, { headers: { 'x-forwarded-proto': 'https' } })
+    expect(c1.headers.get('set-cookie')).toContain('SameSite=Strict; Secure')
+    server.close()
+
+    const s2 = await start({ getTunnelOrigin: () => 'https://demo.trycloudflare.com' })
+    const c2 = await fetch(`${s2.base}/?sid=sid123`)
+    expect(c2.headers.get('set-cookie')).toContain('SameSite=Strict; Secure')
+  })
+
+  it('POST /api/* 校验 Origin 与 application/json，拦截跨端口本地表单 CSRF', async () => {
+    const { base } = await start({ getTunnelOrigin: () => 'https://demo.trycloudflare.com' })
+    const claim = await fetch(`${base}/?sid=sid123`)
+    const cookie = claim.headers.get('set-cookie').split(';')[0]
+
+    // 隧道 origin + JSON 放行
+    const okTunnel = await fetch(`${base}/api/action`, {
+      method: 'POST',
+      headers: { cookie, origin: 'https://demo.trycloudflare.com', 'content-type': 'application/json; charset=utf-8' },
+      body: JSON.stringify({ hello: '世界' }),
+    })
+    expect(okTunnel.status).toBe(200)
+    expect(await okTunnel.json()).toEqual({ ok: true, body: { hello: '世界' } })
+
+    // 跨端口 localhost、跨站、Origin: null 全拒绝
+    for (const badOrigin of ['http://127.0.0.1:9999', 'https://evil.example', 'null']) {
+      const res = await fetch(`${base}/api/action`, {
+        method: 'POST',
+        headers: { cookie, origin: badOrigin, 'content-type': 'application/json' },
+        body: '{}',
+      })
+      expect(res.status).toBe(403)
+    }
+
+    // 非 application/json（HTML form / text/plain）回 415
+    for (const badType of ['application/x-www-form-urlencoded', 'text/plain', '']) {
+      const headers = { cookie, origin: 'https://demo.trycloudflare.com' }
+      if (badType) headers['content-type'] = badType
+      const res = await fetch(`${base}/api/action`, { method: 'POST', headers, body: 'a=1' })
+      expect(res.status).toBe(415)
+    }
+  })
+
+  it('畸形 URL 返回 400 且服务不崩溃；未认证的 403/404 扫描不刷新 lastActivity', async () => {
+    const { base, port, state } = await start()
+    state.lastActivity = 1000
+
+    // 原始 socket 发送畸形 request-target（new URL 会抛 ERR_INVALID_URL）
+    const rawResp = await new Promise((resolve, reject) => {
+      const sock = net.connect(port, '127.0.0.1', () => {
+        sock.write('GET //[::1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
+      })
+      let out = ''
+      sock.on('data', (c) => (out += c.toString('utf8')))
+      sock.on('end', () => resolve(out))
+      sock.on('error', reject)
+    })
+    expect(rawResp).toMatch(/^HTTP\/1\.1 400 /)
+    expect(state.lastActivity).toBe(1000)
+
+    // 未认证 403 / 404 不刷新 lastActivity
+    expect((await fetch(`${base}/nope.js`)).status).toBe(404)
+    expect((await fetch(`${base}/api/init`)).status).toBe(403)
+    expect((await fetch(`${base}/`, { headers: { cookie: 'bad=%E0%A4%A' } })).status).toBe(403)
+    expect(state.lastActivity).toBe(1000)
+
+    // 有效认领和已认证请求才刷新 lastActivity
+    const claim = await fetch(`${base}/?sid=sid123`)
+    expect(claim.status).toBe(200)
+    expect(state.lastActivity).toBeGreaterThan(1000)
+    const cookie = claim.headers.get('set-cookie').split(';')[0]
+    state.lastActivity = 2000
+    expect((await fetch(`${base}/api/init`, { headers: { cookie } })).status).toBe(200)
+    expect(state.lastActivity).toBeGreaterThan(2000)
+  })
+
+  it('POST /api/complete 并发防重入：在途时第二次返回 409，失败后解锁允许重试', async () => {
+    let releaseVerify
+    let verifyCalls = 0
+    const builds = {
+      verifyBuildsToken: vi.fn(
+        () =>
+          new Promise((resolve, reject) => {
+            verifyCalls++
+            releaseVerify = { resolve, reject }
+          }),
+      ),
+      setupTrigger: vi.fn(async () => {}),
+    }
+    const state = createState({})
+    state.token = 'tok'
+    state.accountId = 'acc'
+    state.provision = {
+      ok: true,
+      done: true,
+      result: {
+        accountId: 'acc',
+        workerName: 'qqbot',
+        panelUrl: 'https://qqbot.x.workers.dev/',
+        manifestUrl: 'https://qqbot.x.workers.dev/admin/build-manifest',
+        buildToken: null,
+        buildTokenReused: true,
+        resources: {},
+        warnings: [],
+      },
+    }
+    state.builds = { configured: true }
+    const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds, scheduleExit: vi.fn() })
+    const { base } = await start({ state, routes })
+    const claim = await fetch(`${base}/?sid=sid123`)
+    const cookie = claim.headers.get('set-cookie').split(';')[0]
+    const postComplete = (body) =>
+      fetch(`${base}/api/complete`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+
+    const first = postComplete({ buildsToken: 'bt-1' })
+    // 等到第一个请求进入 verifyBuildsToken
+    await vi.waitFor(() => expect(verifyCalls).toBe(1))
+    const second = await postComplete({ buildsToken: 'bt-1' })
+    expect(second.status).toBe(409)
+    expect(verifyCalls).toBe(1)
+
+    // 第一个失败后释放锁，允许重新提交（本次不带 buildsToken 直接走收尾）
+    releaseVerify.reject(new Error('token invalid'))
+    expect((await first).status).toBe(500)
+    const retry = await postComplete({})
+    expect(retry.status).toBe(200)
+  })
+})
+
+describe('HTTP 工具（parseCookies / readBody）与本地打码', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+  })
+
+  it('parseCookies 遇到坏 % 编码不抛异常，仍能解析旁边的合法 Cookie', () => {
+    const cookies = parseCookies({ headers: { cookie: 'bad=%E0%A4%A; wizard_session=ok123' } })
+    expect(cookies.bad).toBe('%E0%A4%A')
+    expect(cookies.wizard_session).toBe('ok123')
+  })
+
+  it('readBody 拼接 Buffer 不破坏跨 chunk 的多字节 UTF-8 字符', async () => {
+    const req = new EventEmitter()
+    req.destroy = vi.fn()
+    const promise = readBody(req)
+    const raw = Buffer.from(JSON.stringify({ msg: '中文🚀测试' }), 'utf8')
+    // 故意在多字节字符内部切开
+    const splitAt = raw.indexOf(0xe4) + 1
+    req.emit('data', raw.subarray(0, splitAt))
+    req.emit('data', raw.subarray(splitAt))
+    req.emit('end')
+    await expect(promise).resolves.toEqual({ msg: '中文🚀测试' })
+  })
+
+  it('readBody 超限时立刻调用 req.destroy() 并以 413 拒绝', async () => {
+    const req = new EventEmitter()
+    req.destroy = vi.fn()
+    const promise = readBody(req, 16)
+    req.emit('data', Buffer.alloc(10, 'a'))
+    req.emit('data', Buffer.alloc(10, 'b'))
+    await expect(promise).rejects.toMatchObject({ message: '请求体过大', httpStatus: 413 })
+    expect(req.destroy).toHaveBeenCalledTimes(1)
+  })
+
+  it('wizard mask 在非 GitHub Actions 环境下静默，Actions 环境下按行打码', () => {
+    const spy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    vi.stubEnv('GITHUB_ACTIONS', '')
+    mask('secret-local')
+    expect(spy).not.toHaveBeenCalled()
+
+    vi.stubEnv('GITHUB_ACTIONS', 'true')
+    mask('s1\ns2')
+    expect(spy.mock.calls).toEqual([['::add-mask::s1'], ['::add-mask::s2']])
+  })
+})
+
+describe('Quick Tunnel 进程管理（waitForTunnel）', () => {
+  function fakeChild() {
+    const child = new EventEmitter()
+    child.stdout = new PassThrough()
+    child.stderr = new PassThrough()
+    child.exitCode = null
+    child.signalCode = null
+    child.pid = 12345
+    child.kill = vi.fn((sig) => {
+      child.signalCode = sig
+      child.emit('exit', null, sig)
+      return true
+    })
+    return child
+  }
+
+  it('跨 chunk 拆断的 trycloudflare.com 地址仍能完整匹配，stop() 杀子进程并清理临时目录', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-test-'))
+    const child = fakeChild()
+    const p = waitForTunnel(child, { tmpDir, timeoutMs: 5000, killGraceMs: 50 })
+    child.stderr.write('2026 INF |  https://alpha-bravo-')
+    child.stdout.write('unrelated stdout noise\n')
+    child.stderr.write('charlie.trycloudflare.com  |\n')
+    const tunnel = await p
+    expect(tunnel.url).toBe('https://alpha-bravo-charlie.trycloudflare.com')
+    expect(existsSync(tmpDir)).toBe(true)
+
+    await tunnel.stop()
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM')
+    expect(existsSync(tmpDir)).toBe(false)
+  })
+
+  it('child error 事件被安全捕获并清理临时目录', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-err-'))
+    const child = fakeChild()
+    child.pid = undefined
+    const p = waitForTunnel(child, { tmpDir, timeoutMs: 5000, killGraceMs: 50 })
+    child.emit('error', new Error('spawn ENOENT'))
+    await expect(p).rejects.toThrow(/启动 cloudflared 失败：spawn ENOENT/)
+    expect(existsSync(tmpDir)).toBe(false)
+  })
+
+  it('超时会杀掉子进程并清理临时目录', async () => {
+    const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-timeout-'))
+    const child = fakeChild()
+    const p = waitForTunnel(child, { tmpDir, timeoutMs: 40, killGraceMs: 50 })
+    await expect(p).rejects.toThrow(/等待 trycloudflare 地址超时/)
+    expect(child.kill).toHaveBeenCalledWith('SIGTERM')
+    expect(existsSync(tmpDir)).toBe(false)
   })
 })

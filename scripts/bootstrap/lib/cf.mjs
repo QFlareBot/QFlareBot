@@ -3,6 +3,7 @@
 import { redactApiPath, redactIds } from './redact.mjs'
 
 const CF_API = 'https://api.cloudflare.com/client/v4'
+const CF_FETCH_TIMEOUT_MS = 30_000
 
 export class BootstrapError extends Error {
   constructor(message, { hint, status, errors } = {}) {
@@ -15,7 +16,7 @@ export class BootstrapError extends Error {
 }
 
 /** Cloudflare REST 请求：统一信封解析，失败抛带 API 错误详情的 BootstrapError */
-export async function cfFetch(token, apiPath, { method = 'GET', body } = {}) {
+export async function cfFetch(token, apiPath, { method = 'GET', body, timeoutMs = CF_FETCH_TIMEOUT_MS } = {}) {
   let res
   try {
     res = await fetch(`${CF_API}${apiPath}`, {
@@ -25,14 +26,21 @@ export async function cfFetch(token, apiPath, { method = 'GET', body } = {}) {
         ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
       },
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+      signal: AbortSignal.timeout(timeoutMs),
     })
   } catch (err) {
-    throw new BootstrapError(`Cloudflare API 网络错误：${err.message}`, { hint: '检查 runner 网络或稍后重试' })
+    const detail = err?.name === 'TimeoutError' ? `请求超时（${Math.round(timeoutMs / 1000)}秒）` : err.message
+    throw new BootstrapError(`Cloudflare API 网络错误：${detail}`, { hint: '检查 runner 网络或稍后重试' })
   }
   let envelope
   try {
     envelope = await res.json()
-  } catch {
+  } catch (err) {
+    if (err?.name === 'TimeoutError' || err?.name === 'AbortError') {
+      throw new BootstrapError(`Cloudflare API 网络错误：读取响应超时（${Math.round(timeoutMs / 1000)}秒）`, {
+        hint: '检查 runner 网络或稍后重试',
+      })
+    }
     throw new BootstrapError(`Cloudflare API 返回非 JSON（HTTP ${res.status}）`)
   }
   if (!res.ok || envelope.success === false) {

@@ -7,6 +7,7 @@ import {
   inspectWorker,
   latestBuildOutcome,
   listTriggerEnv,
+  manifestFilePayload,
   planTriggerSetup,
   renderSummary,
   runBootstrap,
@@ -53,6 +54,25 @@ describe('重跑引导：先看 Worker 部署过没有', () => {
 
   it('没有 D1 / R2（none、R2 降级）明确传 none：缺省会被部署护栏当成「没解析出来」拒绝', () => {
     expect(deployEnv({ token: 't', accountId: 'a', bindings: { kvId: 'kv' }, redeploy: true })).toMatchObject({ CF_D1_ID: 'none', CF_R2_NAME: 'none' })
+  })
+
+  it('重跑写入 MANIFEST_FILE 时保留 retiredDoClasses（防卸载带 DO 的插件后被 Cloudflare 10064 拒绝）', () => {
+    const retired = [{ className: 'P_agent_Agent', plugin: 'agent', retiredAt: 1700000000000 }]
+    // 无 D1 且无退役类：不写 MANIFEST_FILE
+    expect(manifestFilePayload({})).toBeNull()
+    // 有 D1、无退役类：只写 plugins
+    expect(manifestFilePayload({ installedPlugins: [], retiredDoClasses: [] })).toEqual({ plugins: [] })
+    // 卸载最后一个带 DO 的插件后重跑：plugins 为空但仍必须带上 retiredDoClasses
+    expect(manifestFilePayload({ installedPlugins: [], retiredDoClasses: retired })).toEqual({
+      plugins: [],
+      retiredDoClasses: retired,
+    })
+    // 已安装插件与退役 DO 类共存
+    const plugins = [{ name: 'weather', version: '1.0.0', source: 'git:a/weather@abc1234' }]
+    expect(manifestFilePayload({ installedPlugins: plugins, retiredDoClasses: retired })).toEqual({
+      plugins,
+      retiredDoClasses: retired,
+    })
   })
 
   it('沿用原密码时不在远端操作之前拦——得先查 Worker 上有没有；没沿用照旧当场拒绝', async () => {

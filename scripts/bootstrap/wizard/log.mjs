@@ -1,4 +1,4 @@
-import { redactIds } from '../lib.mjs'
+import { maskInLog, redactIds } from '../lib.mjs'
 
 /**
  * 向导自己的日志行。一律过一遍 redactIds：写配置失败、触发构建失败、查构建状态失败时带的报错
@@ -8,7 +8,7 @@ export function log(line) {
   console.log(`[wizard] ${redactIds(line)}`)
 }
 
-/** 让 Actions 在之后的日志里把这个值打成 `***` */
+/** 让 Actions 在之后的日志里把这个值打成 `***`（仅在 GitHub Actions 环境输出） */
 export function mask(value) {
-  if (value) console.log(`::add-mask::${value}`)
+  maskInLog(value)
 }

@@ -12,22 +12,28 @@ import {
   CLOUDFLARED_VERSION,
   configureTrigger,
   downloadCloudflared,
+  ensureR2,
   getBuild,
   listTriggers,
   listWorkerSecretNames,
   MANIFEST_PLUGINS_TABLE,
+  maskInLog,
   pickProductionTrigger,
   readInstalledPlugins,
+  readRetiredDoClasses,
   redactAccountPath,
   redactApiPath,
   redactIds,
   renderSummary,
   resolveBuildToken,
+  RETIRED_DO_TABLE,
   runBootstrap,
   SETUP_TOKEN_URL,
   startBuild,
   verifyToken,
   workerDashLink,
+  workerNameProblem,
+  writeSecrets,
 } from './lib.mjs'
 
 const ok = (result) => new Response(JSON.stringify({ success: true, errors: [], result }))
@@ -134,6 +140,89 @@ describe('readInstalledPlugins', () => {
     const source = await readFile(new URL('../../packages/runtime/src/manifestStore.ts', import.meta.url), 'utf8')
     expect(source).toContain(`const TABLE_PLUGINS = '${MANIFEST_PLUGINS_TABLE}'`)
     expect(source).toContain('SELECT name, version, source FROM ${TABLE_PLUGINS}')
+  })
+})
+
+describe('readRetiredDoClasses', () => {
+  it('表还不存在（新库/老版本）→ 空集，不再发第二条查询', async () => {
+    const calls = stubFetch(d1([]))
+    await expect(readRetiredDoClasses('tok', 'acc', 'db-1')).resolves.toEqual([])
+    expect(calls).toHaveLength(1)
+    expect(calls[0].body.params).toEqual([RETIRED_DO_TABLE])
+  })
+
+  it('读出退役 DO 类并过滤空类名，格式与运行时 listRetiredDoClasses 一致', async () => {
+    const calls = stubFetch(
+      d1([{ name: RETIRED_DO_TABLE }]),
+      d1([
+        { class_name: 'P_old_Room', plugin: 'old', retired_at: 100 },
+        { class_name: '', plugin: 'bad', retired_at: 150 },
+        { class_name: 'P_agent_Bot', plugin: 'agent', retired_at: 200 },
+      ]),
+    )
+    await expect(readRetiredDoClasses('tok', 'acc', 'db-1')).resolves.toEqual([
+      { className: 'P_old_Room', plugin: 'old', retiredAt: 100 },
+      { className: 'P_agent_Bot', plugin: 'agent', retiredAt: 200 },
+    ])
+    expect(calls[1].body.sql).toBe(`SELECT class_name, plugin, retired_at FROM ${RETIRED_DO_TABLE} ORDER BY retired_at`)
+  })
+
+  it('D1 查询失败照常抛出——当成空集会在部署时触发 Cloudflare 10064 拒绝部署', async () => {
+    stubFetch(new Response(JSON.stringify({ success: false, errors: [{ code: 7500, message: 'boom' }], result: null }), { status: 500 }))
+    await expect(readRetiredDoClasses('tok', 'acc', 'db-1')).rejects.toBeInstanceOf(BootstrapError)
+  })
+
+  it('表名与列和运行时的定义一致', async () => {
+    const source = await readFile(new URL('../../packages/runtime/src/manifestStore.ts', import.meta.url), 'utf8')
+    expect(source).toContain(`const TABLE_RETIRED_DO = '${RETIRED_DO_TABLE}'`)
+    expect(source).toContain('SELECT class_name, plugin, retired_at FROM ${TABLE_RETIRED_DO}')
+  })
+})
+
+describe('ensureR2', () => {
+  const fail = (status, code, message) =>
+    new Response(JSON.stringify({ success: false, errors: code ? [{ code, message }] : [], result: null }), { status })
+
+  it('按名直查命中即复用，不走列表分页、不发 POST', async () => {
+    const calls = stubFetch(ok({ name: 'qqbot-artifacts' }))
+    await expect(ensureR2('tok', 'acc', 'qqbot-artifacts')).resolves.toEqual({ name: 'qqbot-artifacts', created: false })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]).toMatchObject({
+      method: 'GET',
+      url: 'https://api.cloudflare.com/client/v4/accounts/acc/r2/buckets/qqbot-artifacts',
+    })
+  })
+
+  it('直查 404 / 10006（桶不存在）→ 创建并返回 created: true', async () => {
+    const calls = stubFetch(fail(404, 10006, 'The specified bucket does not exist.'), ok({ name: 'my-r2' }))
+    await expect(ensureR2('tok', 'acc', 'my-r2')).resolves.toEqual({ name: 'my-r2', created: true })
+    expect(calls).toHaveLength(2)
+    expect(calls[0].method).toBe('GET')
+    expect(calls[1]).toMatchObject({
+      method: 'POST',
+      url: 'https://api.cloudflare.com/client/v4/accounts/acc/r2/buckets',
+      body: { name: 'my-r2' },
+    })
+  })
+
+  it('直查裸 404（无 errors）也触发创建；桶名做 URL 编码', async () => {
+    const calls = stubFetch(fail(404, 0, ''), ok({ name: 'a/b' }))
+    await expect(ensureR2('tok', 'acc', 'a/b')).resolves.toEqual({ name: 'a/b', created: true })
+    expect(calls[0].url).toBe('https://api.cloudflare.com/client/v4/accounts/acc/r2/buckets/a%2Fb')
+  })
+
+  it('R2 未激活（10042）或鉴权失败（403）照常抛出以便调用方降级，不盲目 POST', async () => {
+    const calls1 = stubFetch(fail(403, 10042, 'Please enable R2 through the Cloudflare Dashboard.'))
+    await expect(ensureR2('tok', 'acc', 'my-r2')).rejects.toBeInstanceOf(BootstrapError)
+    expect(calls1).toHaveLength(1)
+
+    const calls2 = stubFetch(fail(404, 10042, 'Please enable R2 through the Cloudflare Dashboard.'))
+    await expect(ensureR2('tok', 'acc', 'my-r2')).rejects.toBeInstanceOf(BootstrapError)
+    expect(calls2).toHaveLength(1)
+
+    const calls3 = stubFetch(fail(403, 10000, 'Authentication error'))
+    await expect(ensureR2('tok', 'acc', 'my-r2')).rejects.toBeInstanceOf(BootstrapError)
+    expect(calls3).toHaveLength(1)
   })
 })
 
@@ -426,5 +515,87 @@ describe('Workers Builds 调用', () => {
       MANIFEST_TOKEN: { value: 'bt', is_secret: true },
     })
     expect(calls[2].body).toEqual({ branch: 'main' })
+  })
+})
+
+describe('maskInLog', () => {
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllEnvs()
+  })
+
+  it('非 GitHub Actions 环境绝不打印明文密钥到 stdout', () => {
+    vi.stubEnv('GITHUB_ACTIONS', '')
+    const spy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    maskInLog('super-secret-token')
+    expect(spy).not.toHaveBeenCalled()
+  })
+
+  it('GitHub Actions 环境下逐行拆分多行值并跳过空行', () => {
+    vi.stubEnv('GITHUB_ACTIONS', 'true')
+    const spy = vi.spyOn(console, 'log').mockImplementation(() => {})
+    maskInLog('line1\nline2\r\n\nline3')
+    expect(spy.mock.calls).toEqual([['::add-mask::line1'], ['::add-mask::line2'], ['::add-mask::line3']])
+    spy.mockClear()
+    maskInLog(null)
+    maskInLog('')
+    expect(spy).not.toHaveBeenCalled()
+  })
+})
+
+describe('workerName 校验与异步 writeSecrets', () => {
+  it('只允许小写字母、数字和连字符（字母/数字开头，1–63 字符），拒绝参数注入', () => {
+    expect(workerNameProblem('qqbot')).toBeNull()
+    expect(workerNameProblem('a')).toBeNull()
+    expect(workerNameProblem('my-bot-1')).toBeNull()
+    expect(workerNameProblem('a'.repeat(63))).toBeNull()
+
+    for (const bad of ['', '-bad', '--config', 'MyBot', 'my bot', 'a'.repeat(64), 'bot;rm']) {
+      expect(workerNameProblem(bad)).toMatch(/Worker 名称不合法/)
+    }
+  })
+
+  it('writeSecrets 与 runBootstrap 都在调用外部命令/网络之前拒绝非法 workerName', async () => {
+    const fetchSpy = vi.fn(() => {
+      throw new Error('不应发出任何请求')
+    })
+    vi.stubGlobal('fetch', fetchSpy)
+    await expect(
+      writeSecrets({ repoRoot: '/nonexistent', secrets: { ADMIN_TOKEN: '123456789012' }, token: 'tok', workerName: '--config' }),
+    ).rejects.toThrow(/Worker 名称不合法/)
+    await expect(
+      runBootstrap({ token: 'tok', adminToken: 'long-enough-pass', workerName: '--config', repoRoot: '/nonexistent' }),
+    ).rejects.toThrow(/Worker 名称不合法/)
+    expect(fetchSpy).not.toHaveBeenCalled()
+  })
+
+  it('writeSecrets 无非空 secret 时直接异步 resolve', async () => {
+    await expect(writeSecrets({ repoRoot: '/nonexistent', secrets: { A: '' }, token: 'tok', workerName: 'qqbot' })).resolves.toBeUndefined()
+  })
+})
+
+describe('网络超时（AbortSignal.timeout）', () => {
+  it('cfFetch 和 downloadCloudflared 都携带 AbortSignal 并在超时时抛 BootstrapError', async () => {
+    const signals = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url, init = {}) => {
+        signals.push(init.signal)
+        const err = new Error('The operation was aborted due to timeout')
+        err.name = 'TimeoutError'
+        throw err
+      }),
+    )
+    await expect(cfFetch('tok', '/user/tokens/verify', { timeoutMs: 5000 })).rejects.toThrow(/请求超时（5秒）/)
+    await expect(
+      downloadCloudflared({
+        arch: 'x64',
+        assets: { x64: { file: 'cloudflared-linux-amd64', sha256: '0'.repeat(64) } },
+        timeoutMs: 8000,
+      }),
+    ).rejects.toThrow(/下载超时（8秒）/)
+    expect(signals).toHaveLength(2)
+    expect(signals[0]).toBeInstanceOf(AbortSignal)
+    expect(signals[1]).toBeInstanceOf(AbortSignal)
   })
 })
