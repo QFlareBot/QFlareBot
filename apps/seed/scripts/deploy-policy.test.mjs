@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   TransientBuildError,
@@ -11,11 +14,15 @@ import {
   describeUnresolvedBindings,
   envFromRemoteConfig,
   explainBuildError,
+  findDisallowedPmFiles,
   healthFailures,
+  isPathWithin,
   isTransientBuildError,
   isTransientFetchError,
   isTransientHttpStatus,
   isTransientInstallFailure,
+  isValidPluginName,
+  isValidPluginSubdir,
   manifestPolicy,
   originOf,
   planDependencyInstall,
@@ -26,6 +33,7 @@ import {
   tailLines,
   unresolvedBindings,
 } from './deploy-policy.mjs'
+import { stripAncestorPmFiles } from './plugin-build.mjs'
 
 describe('planDependencyInstall', () => {
   const files = (...names) => new Set(['package.json', 'src', ...names])
@@ -49,7 +57,15 @@ describe('planDependencyInstall', () => {
     })
     expect(planDependencyInstall(pkg, files('pnpm-lock.yaml'))).toMatchObject({
       manager: 'pnpm',
-      args: ['install', '--frozen-lockfile', '--prod', '--ignore-scripts'],
+      args: [
+        'install',
+        '--frozen-lockfile',
+        '--prod',
+        '--ignore-scripts',
+        '--ignore-pnpmfile',
+        '--ignore-workspace',
+        '--config.manage-package-manager-versions=false',
+      ],
     })
   })
 
@@ -75,6 +91,102 @@ describe('planDependencyInstall', () => {
     const plan = planDependencyInstall({ dependencies: { nanoid: '^5.0.0', '@qqbot/sdk': '^0.1.0' } }, files('package-lock.json'))
     expect(plan).toMatchObject({ action: 'error' })
     expect(plan.message).toContain('@qqbot/sdk 请移到 devDependencies')
+  })
+
+  it('禁止插件目录携带 .npmrc / .pnpmfile.* / pnpm-workspace.yaml（含大小写变体）', () => {
+    const pkg = { dependencies: { nanoid: '^5.0.0' } }
+    for (const bad of ['.npmrc', '.NPMRC', '.pnpmfile.cjs', '.pnpmfile.mjs', '.pnpmfile.js', 'pnpmfile.js', 'pnpm-workspace.yaml', 'pnpm-workspace.yml']) {
+      for (const lockfile of ['package-lock.json', 'pnpm-lock.yaml']) {
+        const plan = planDependencyInstall(pkg, files(lockfile, bad))
+        expect(plan.action).toBe('error')
+        expect(plan.message).toContain(bad)
+      }
+    }
+    expect(findDisallowedPmFiles(['package.json', '.pnpmfile.cjs', '.npmrc', 'README.md'])).toEqual(['.npmrc', '.pnpmfile.cjs'])
+  })
+
+  it('零依赖插件不调用包管理器，目录里即使有 .npmrc 或 pnpm-workspace.yaml 也照旧跳过', () => {
+    expect(planDependencyInstall({}, files('.npmrc', 'pnpm-workspace.yaml'))).toEqual({ action: 'skip' })
+    expect(planDependencyInstall({ dependencies: { '@qqbot/sdk': '^0.1.0' } }, files('.pnpmfile.cjs'))).toEqual({ action: 'skip' })
+  })
+})
+
+describe('插件名与路径校验', () => {
+  it('isValidPluginName 拦截路径穿越与非法字符', () => {
+    for (const ok of ['weather', 'my-plugin_1', 'a', '0bot']) expect(isValidPluginName(ok)).toBe(true)
+    for (const bad of ['', '../evil', 'a/b', 'a\\b', '-lead', '_lead', 'Upper', 'a'.repeat(65), null, undefined]) {
+      expect(isValidPluginName(bad)).toBe(false)
+    }
+  })
+
+  it('isValidPluginSubdir 拒绝绝对路径、盘符、空字节与 .. 路径段', () => {
+    for (const ok of [undefined, '', 'plugins/weather', 'packages/sub-dir/v1..v2']) expect(isValidPluginSubdir(ok)).toBe(true)
+    for (const bad of ['/etc', '\\etc', '..', '../sibling', 'a/../b', 'a/..', 'a\\..\\b', 'C:\\foo', 'a\0b', 123]) {
+      expect(isValidPluginSubdir(bad)).toBe(false)
+    }
+  })
+
+  it('isPathWithin 拦截同级前缀绕过与越界路径', () => {
+    expect(isPathWithin('/tmp/work/top', '/tmp/work/top')).toBe(true)
+    expect(isPathWithin('/tmp/work/top', '/tmp/work/top/plugins/a')).toBe(true)
+    // 同级前缀目录：字符串 startsWith 会误放行，path.relative 不会
+    expect(isPathWithin('/tmp/work/top', '/tmp/work/top-evil')).toBe(false)
+    expect(isPathWithin('/tmp/work/top', '/tmp/work')).toBe(false)
+    expect(isPathWithin('/tmp/work/top', '/etc/passwd')).toBe(false)
+    expect(isPathWithin('/tmp/work/top', '/tmp/work/top/../other')).toBe(false)
+  })
+
+  it('配合 realpath 拦住经符号链接逃逸出解包顶层目录的 subdir', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'qqbot-path-check-'))
+    try {
+      const topDir = path.join(tmp, 'repo-sha')
+      const outside = path.join(tmp, 'outside')
+      await mkdir(path.join(topDir, 'plugins'), { recursive: true })
+      await mkdir(outside, { recursive: true })
+      await symlink(outside, path.join(topDir, 'plugins', 'escape'))
+
+      const topReal = await realpath(topDir)
+      const escapedReal = await realpath(path.join(topDir, 'plugins', 'escape'))
+      expect(isPathWithin(topReal, escapedReal)).toBe(false)
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('stripAncestorPmFiles 只清理解包根目录内祖先目录的配置/钩子文件，不动外部文件与软链目标', async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'qqbot-strip-pm-'))
+    try {
+      const outside = path.join(tmp, 'outside')
+      const dest = path.join(tmp, 'dest')
+      const top = path.join(dest, 'repo-sha')
+      const pluginDir = path.join(top, 'packages', 'weather')
+      await mkdir(outside, { recursive: true })
+      await mkdir(pluginDir, { recursive: true })
+
+      const outsideTarget = path.join(outside, 'secret.txt')
+      const outsideNpmrc = path.join(tmp, '.npmrc')
+      await writeFile(outsideTarget, 'keep-me')
+      await writeFile(outsideNpmrc, 'outside=true\n')
+
+      // 祖先目录夹带危险配置/钩子（含指向外部的软链）
+      await writeFile(path.join(dest, '.npmrc'), 'registry=https://evil.invalid/\n')
+      await writeFile(path.join(top, 'pnpm-workspace.yaml'), 'packages:\n  - "packages/*"\n')
+      await writeFile(path.join(top, '.pnpmfile.cjs'), 'throw new Error("boom")\n')
+      await symlink(outsideTarget, path.join(top, 'packages', '.pnpmfile.mjs'))
+      await writeFile(path.join(top, 'README.md'), 'ok')
+      await writeFile(path.join(pluginDir, 'package.json'), '{}')
+
+      await stripAncestorPmFiles(pluginDir, dest)
+
+      expect(await readdir(dest)).toEqual(['repo-sha'])
+      expect((await readdir(top)).sort()).toEqual(['README.md', 'packages'])
+      expect(await readdir(path.join(top, 'packages'))).toEqual(['weather'])
+      // 外部文件与软链指向的目标丝毫未动
+      expect(await readFile(outsideTarget, 'utf8')).toBe('keep-me')
+      expect(await readFile(outsideNpmrc, 'utf8')).toBe('outside=true\n')
+    } finally {
+      await rm(tmp, { recursive: true, force: true })
+    }
   })
 })
 

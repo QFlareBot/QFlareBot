@@ -7,13 +7,15 @@
  */
 import { execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
   TransientBuildError,
   explainBuildError,
+  findDisallowedPmFiles,
+  isPathWithin,
   isTransientInstallFailure,
   planDependencyInstall,
   pluginCodeEnv,
@@ -37,13 +39,53 @@ export const PLUGIN_WORK_DIR = path.join(os.tmpdir(), 'qqbot-build-plugins')
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
 /**
+ * 清理插件目录所有祖先目录（止于解包根目录）里的包管理器配置与钩子文件。
+ *
+ * 场景：插件位于 monorepo 子目录（`git:owner/repo@sha#plugins/foo`）时，仓库根目录往往有
+ * `pnpm-workspace.yaml` 或 `.npmrc`，也可能夹带 `.pnpmfile.cjs`；插件目录本身不允许出现这些文件
+ * （由 planDependencyInstall 拒绝），而祖先目录里的在临时解包目录内直接删掉，既不伤及合法 monorepo
+ * 子目录插件，又防止 npm / pnpm 向上读取到不可信配置或钩子。
+ */
+export async function stripAncestorPmFiles(pluginDir, extractRoot) {
+  if (!extractRoot) return
+  const rootReal = await realpath(extractRoot)
+  const pluginReal = await realpath(pluginDir)
+  if (!isPathWithin(rootReal, pluginReal)) return
+
+  let dir = path.dirname(pluginReal)
+  while (isPathWithin(rootReal, dir)) {
+    const entries = await readdir(dir)
+    for (const name of findDisallowedPmFiles(entries)) {
+      await rm(path.join(dir, name), { recursive: true, force: true })
+    }
+    if (dir === rootReal) break
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+}
+
+async function resolveExtractRoot(pluginDir, extractRoot) {
+  if (extractRoot) return extractRoot
+  try {
+    const workReal = await realpath(PLUGIN_WORK_DIR)
+    const pluginReal = await realpath(pluginDir)
+    if (!isPathWithin(workReal, pluginReal) || pluginReal === workReal) return null
+    const [firstSegment] = path.relative(workReal, pluginReal).split(path.sep)
+    return firstSegment ? path.join(workReal, firstSegment) : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * 按插件自己的 lockfile 装依赖，返回装了哪些包（没有第三方依赖就不装，返回空数组）。
  * 只装 dependencies、不跑安装脚本；环境变量去掉凭证。失败时把包管理器输出的最后几行放进错误。
  *
  * 网络类失败（连不上源、源站 5xx、超时）重试几次，仍然不行就抛 TransientBuildError：那是构建环境的问题，
  * 不该记到插件头上（见 deploy-policy.mjs 的 TransientBuildError）。
  */
-export async function installPluginDependencies(pluginDir) {
+export async function installPluginDependencies(pluginDir, options = {}) {
   let pkg = null
   try {
     pkg = JSON.parse(await readFile(path.join(pluginDir, 'package.json'), 'utf8'))
@@ -54,6 +96,10 @@ export async function installPluginDependencies(pluginDir) {
   const plan = planDependencyInstall(pkg, new Set(await readdir(pluginDir)))
   if (plan.action === 'skip') return []
   if (plan.action === 'error') throw new Error(plan.message)
+
+  // 插件位于子目录时，清掉解包目录内祖先目录里的 .npmrc / .pnpmfile.* / pnpm-workspace.yaml
+  const extractRoot = await resolveExtractRoot(pluginDir, options.extractRoot)
+  await stripAncestorPmFiles(pluginDir, extractRoot)
 
   process.stdout.write(`\n  安装依赖（${plan.command} ${plan.args.join(' ')}）：${plan.packages.join('、')}…`)
   for (let attempt = 1; ; attempt++) {

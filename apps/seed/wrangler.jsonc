@@ -32,7 +32,8 @@
   // 自部署自发现用：本 Worker 的脚本名（引导工作流按 name 同步更新；手工改名时记得一起改）
   "vars": { "WORKER_NAME": "qqbot" },
 
-  "observability": { "enabled": true },
+  // 脱敏查询串：防止插件页签发链接或旧版构建端点的 ?token= 明文落入 Observability 日志与追踪
+  "observability": { "enabled": true, "redact_query_string": true },
 
   // workers.dev 保持开启：引导把 MANIFEST_URL 指向默认域名（直连 Cloudflare 边缘，零外部 DNS
   // 依赖），构建机拉 /admin/build-manifest 走的就是它。绑了自定义域名之后可以关——设构建

@@ -5,6 +5,38 @@
  * Worker、把未解析的绑定当新资源预配）。而 build-deploy.mjs 本体要跑真实的网络与
  * 子进程，测不动——所以判断留在这里，副作用留在那边。
  */
+import path from 'node:path'
+
+/** 插件名格式：与 packages/projector/src/glue.ts 保持一致，避免拼进解包目录或临时文件时发生路径穿越 */
+export const PLUGIN_NAME = /^[a-z0-9][a-z0-9-_]{0,63}$/
+
+/** 校验插件名是否合法（仅允许小写字母、数字、连字符、下划线，首字符为字母或数字，最长 64） */
+export function isValidPluginName(name) {
+  return typeof name === 'string' && PLUGIN_NAME.test(name)
+}
+
+/**
+ * 校验 git 源码的子目录（`#subdir`）：拒绝绝对路径（`/`、`\`、Windows 盘符）、空字节与 `..` 路径段。
+ * 与 packages/runtime/src/manifestStore.ts 的规则对齐，在下载与解包前即拦下非法路径。
+ */
+export function isValidPluginSubdir(subdir) {
+  if (subdir === undefined || subdir === '') return true
+  if (typeof subdir !== 'string') return false
+  if (subdir.startsWith('/') || subdir.startsWith('\\') || subdir.includes('\0') || /^[A-Za-z]:/.test(subdir)) return false
+  return !subdir.split(/[\\/]/).includes('..')
+}
+
+/**
+ * 判断 `targetDir` 是否位于 `rootDir` 内部（或与 `rootDir` 相同）。
+ *
+ * 必须用 `path.relative` 而非字符串 `startsWith`：后者会被同级前缀目录（如 `/tmp/a` 与 `/tmp/a-evil`）绕过；
+ * 调用方应先对两边做 `realpath`，一并拦住经符号链接逃逸出解包目录的情况。
+ */
+export function isPathWithin(rootDir, targetDir) {
+  const rel = path.relative(rootDir, targetDir)
+  if (!rel) return true
+  return rel !== '..' && !rel.startsWith(`..${path.sep}`) && !rel.startsWith('../') && !rel.startsWith('..\\') && !path.isAbsolute(rel)
+}
 
 /**
  * 未解析的绑定：`unresolved` 才算，`skipped`（CF_*=none 显式跳过）不算。
@@ -138,13 +170,35 @@ function isFrameworkPackage(name) {
 }
 
 /**
+ * 第三方插件构建时禁止生效的包管理器配置与钩子文件（不分大小写比对）：
+ * - `.npmrc`：可篡改 registry、关闭 TLS 校验、覆盖 pnpmfile 或缓存路径；
+ * - `.pnpmfile.*` / `pnpmfile.js`：pnpm 钩子会在装依赖阶段执行任意 JS；
+ * - `pnpm-workspace.yaml` / `.yml`：pnpm 10+ 会从中读取工作区及 configDependencies / pnpmfile 等配置。
+ */
+const DISALLOWED_PM_FILES = new Set([
+  '.npmrc',
+  '.pnpmfile.cjs',
+  '.pnpmfile.mjs',
+  '.pnpmfile.js',
+  'pnpmfile.js',
+  'pnpm-workspace.yaml',
+  'pnpm-workspace.yml',
+])
+
+/** 找出文件列表里不允许出现的包管理器配置或钩子文件（保留原文件名并排序） */
+export function findDisallowedPmFiles(files) {
+  return [...files].filter((name) => DISALLOWED_PM_FILES.has(String(name).toLowerCase())).sort()
+}
+
+/**
  * 插件的依赖怎么装。
  *
  * - 没有第三方依赖（只写了 @qqbot/sdk 也算）：跳过，和以前完全一样；
+ * - 禁止插件目录自带 `.npmrc`、`.pnpmfile.*`、`pnpm-workspace.yaml` 等包管理器配置与钩子文件；
  * - 有依赖就必须提交 lockfile：没有 lockfile，同一个 commit 在不同时间会装出不同的代码，
  *   而每装一个别的插件都会重建全部插件，这个插件的代码就可能被悄悄换掉，「钉在 commit 上」形同虚设；
  * - 只装 dependencies（不装 devDependencies：插件把 SDK、CLI 写成 file:../ 本地路径很常见，构建机上不存在），
- *   不跑安装脚本（构建机上有凭证）。
+ *   不跑安装脚本（构建机上有凭证）；pnpm 额外禁掉 pnpmfile、workspace 与自动切换包管理器版本。
  *
  * @param {{ dependencies?: Record<string, string>, packageManager?: string } | null} pkg 插件的 package.json
  * @param {Set<string>} files 插件目录里的文件名
@@ -155,6 +209,16 @@ export function planDependencyInstall(pkg, files) {
   const names = Object.keys(pkg?.dependencies ?? {})
   const packages = names.filter((n) => !isFrameworkPackage(n))
   if (packages.length === 0) return { action: 'skip' }
+
+  const disallowed = findDisallowedPmFiles(files)
+  if (disallowed.length > 0) {
+    return {
+      action: 'error',
+      message:
+        `插件目录包含不允许的包管理器配置或钩子文件（${disallowed.join('、')}）：` +
+        '构建机禁止第三方插件通过这些文件修改依赖源、工作区配置或执行安装钩子，请移除后重试',
+    }
+  }
 
   const framework = names.filter(isFrameworkPackage)
   if (framework.length > 0) {
@@ -169,7 +233,21 @@ export function planDependencyInstall(pkg, files) {
   // 两种 lockfile 都在时听 packageManager 的；都没写就用 npm（随 Node 自带，最不容易出岔子）
   const prefersPnpm = typeof pkg?.packageManager === 'string' && pkg.packageManager.startsWith('pnpm')
   const npm = { action: 'install', manager: 'npm', command: 'npm', args: ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], packages }
-  const pnpm = { action: 'install', manager: 'pnpm', command: 'pnpm', args: ['install', '--frozen-lockfile', '--prod', '--ignore-scripts'], packages }
+  const pnpm = {
+    action: 'install',
+    manager: 'pnpm',
+    command: 'pnpm',
+    args: [
+      'install',
+      '--frozen-lockfile',
+      '--prod',
+      '--ignore-scripts',
+      '--ignore-pnpmfile',
+      '--ignore-workspace',
+      '--config.manage-package-manager-versions=false',
+    ],
+    packages,
+  }
   if (hasPnpmLock && (prefersPnpm || !hasNpmLock)) return pnpm
   if (hasNpmLock) return npm
 
