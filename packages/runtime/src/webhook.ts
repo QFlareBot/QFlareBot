@@ -125,8 +125,9 @@ export async function handleWebhook(
       logger.warn('事件时间戳超出允许范围，已拒绝', { id: payload.id })
       return error('时间戳过期', 401)
     }
-    const dataId = (payload.d as { id?: string | number } | undefined)?.id ?? ''
-    let id = payload.id || (dataId === '' ? undefined : `${payload.t}:${dataId}`)
+    const rawDataId = (payload.d as { id?: unknown } | undefined)?.id
+    const dataId = typeof rawDataId === 'string' || typeof rawDataId === 'number' ? rawDataId : ''
+    let id = typeof payload.id === 'string' && payload.id ? payload.id : dataId === '' ? undefined : `${payload.t}:${dataId}`
 
     // 摘要与存储去重都放进后台，QQ 可以立即拿到 ACK。
     const dedupeAndDispatch = async () => {

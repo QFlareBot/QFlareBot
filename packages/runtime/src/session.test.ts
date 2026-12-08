@@ -134,3 +134,18 @@ describe('session.typing 的 msg_seq', () => {
     expect(calls).toEqual([{ kind: 'reply', options: { messageId: 'm4', msgSeq: 1 } }])
   })
 })
+
+describe('session 事件与消息 ID 归一化', () => {
+  it('外层 ID 为空串时回退到数据 ID 或时间戳，空消息 ID 不作为被动凭据', () => {
+    const withDataId = setup({ op: 0, id: '', t: 'GROUP_ADD_ROBOT', d: { id: 'data-1', group_openid: 'G1' } }).session
+    expect(withDataId.id).toBe('GROUP_ADD_ROBOT:data-1')
+
+    const withZeroId = setup({ op: 0, id: '', t: 'GROUP_ADD_ROBOT', d: { id: 0, group_openid: 'G1' } }).session
+    expect(withZeroId.id).toBe('GROUP_ADD_ROBOT:0')
+
+    const emptyAll = setup({ op: 0, id: '', t: 'C2C_MESSAGE_CREATE', d: { id: '', author: { user_openid: 'U1' } } }).session
+    expect(emptyAll.id).toMatch(/^C2C_MESSAGE_CREATE:\d+$/)
+    expect(emptyAll.messageId).toBeUndefined()
+    expect(emptyAll.canReply).toBe(false)
+  })
+})

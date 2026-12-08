@@ -167,8 +167,11 @@ export function buildSession(payload: WebhookPayload, options: SessionOptions): 
     }
   })
   const event = toEventName(rawType)
-  const eventId = payload.id ?? `${rawType}:${d.id ?? Date.now()}`
-  const messageId = typeof d.id === 'string' && rawType.includes('MESSAGE') ? d.id : undefined
+  const rawDataId = (d as { id?: unknown }).id
+  const dataId = typeof rawDataId === 'string' || typeof rawDataId === 'number' ? rawDataId : ''
+  const outerId = typeof payload.id === 'string' && payload.id ? payload.id : undefined
+  const eventId = outerId ?? `${rawType}:${dataId === '' ? Date.now() : dataId}`
+  const messageId = typeof d.id === 'string' && d.id && rawType.includes('MESSAGE') ? d.id : undefined
   const eventReplyId = !messageId && EVENT_ID_REPLYABLE.has(rawType) ? eventId : undefined
   const timestamp =
     typeof d.timestamp === 'number' ? d.timestamp * 1000 : d.timestamp ? Date.parse(d.timestamp) || Date.now() : Date.now()

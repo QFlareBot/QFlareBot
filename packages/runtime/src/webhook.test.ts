@@ -140,6 +140,32 @@ describe('Webhook 事件去重键', () => {
     expect([...env.DB.ring.values()].sort()).toEqual(existingIds)
   })
 
+  it('非字符串/数字的异常 ID 也按原始正文去重，不把不同事件拼成同一个键', async () => {
+    const groups: string[] = []
+    const watcher = definePlugin({
+      name: 'watcher',
+      version: '1.0.0',
+      events: [{
+        event: 'qq.group.robot_added',
+        handler({ session }) {
+          groups.push(session.targetId)
+        },
+      }],
+    })
+    const runtime = createRuntime({ plugins: [watcher] })
+    const env = createEnv()
+    const first = { op: 0, t: 'GROUP_ADD_ROBOT', id: 0 as unknown as string, d: { id: { nested: 1 }, group_openid: '群甲' } }
+    const second = { op: 0, t: 'GROUP_ADD_ROBOT', id: 0 as unknown as string, d: { id: { nested: 2 }, group_openid: '群乙' } }
+
+    for (const payload of [first, second, first]) {
+      const ctx = createExecutionContext()
+      await runtime.fetch!(await signedRequest(`${BASE}/webhook`, payload), env, ctx)
+      await ctx.flush()
+    }
+    expect(groups).toEqual(['群甲', '群乙'])
+    expect([...env.DB.ring.values()].every((key) => key.startsWith('body-sha256:'))).toBe(true)
+  })
+
   it('缺少 ID 时先回 ACK，摘要算好后才登记', async () => {
     let release!: (digest: ArrayBuffer) => void
     const digest = new Promise<ArrayBuffer>((resolve) => { release = resolve })
