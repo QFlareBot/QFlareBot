@@ -36,7 +36,7 @@ export default definePlugin<Config>({
       usage: '/count [N]',
       aliases: ['数数'],
       async *handler({ args }) {
-        const n = Math.min(5, Number(args[0]) || 3)
+        const n = Math.max(1, Math.min(5, Math.trunc(Number(args[0]) || 3)))
         for (let i = 1; i <= n; i++) yield `${i}`
       },
     },
@@ -49,7 +49,9 @@ export default definePlugin<Config>({
 
     // 需要更多控制时直接用 session / ctx，不返回即可
     remember: async ({ session, ctx, argText }) => {
-      await ctx.kv.put(`note:${session.userId}`, argText)
+      const content = argText.trim()
+      if (!content) return '用法：/remember <内容>'
+      await ctx.kv.put(`note:${session.userId}`, content)
       await session.reply('记住了')
     },
   },

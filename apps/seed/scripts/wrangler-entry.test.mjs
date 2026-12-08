@@ -1,4 +1,4 @@
-import { execFileSync, spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
@@ -6,8 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import { expect, it } from 'vitest'
 
+const execFileAsync = promisify(execFile)
 const script = fileURLToPath(new URL('./wrangler-entry.mjs', import.meta.url))
 
 function wranglerEnv() {
@@ -74,7 +76,7 @@ it.each([
     writeFileSync(join(cwd, 'deploy.env'), 'CLOUDFLARE_ENV=test\n')
 
     const outfile = join(cwd, 'worker.upload')
-    execFileSync(process.execPath, [script, 'deploy', ...flags, '--dry-run', '--outfile', outfile], { cwd, env: wranglerEnv() })
+    await execFileAsync(process.execPath, [script, 'deploy', ...flags, '--dry-run', '--outfile', outfile], { cwd, env: wranglerEnv() })
 
     const bindings = await readUploadBindings(outfile)
     expect(bindings).toEqual(expect.arrayContaining([
@@ -86,7 +88,7 @@ it.each([
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
-})
+}, 15_000)
 
 it.each(['deploy', 'dev'])('%s 指定入口脚本时从脚本目录查找 Wrangler 配置', async (command) => {
   const cwd = mkdtempSync(join(tmpdir(), 'qflarebot-wrangler-entry-'))
@@ -114,7 +116,7 @@ it.each(['deploy', 'dev'])('%s 指定入口脚本时从脚本目录查找 Wrangl
       expect(await readLocalWorker(cwd, entry)).toEqual({ source: 'nested', period: '10' })
     } else {
       const outfile = join(cwd, 'worker.upload')
-      execFileSync(process.execPath, [script, 'deploy', '--outfile', outfile, entry, '--dry-run'], { cwd, env: wranglerEnv() })
+      await execFileAsync(process.execPath, [script, 'deploy', '--outfile', outfile, entry, '--dry-run'], { cwd, env: wranglerEnv() })
       expect(await readUploadBindings(outfile)).toEqual(expect.arrayContaining([
         { name: 'CONFIG_SOURCE', type: 'plain_text', text: 'nested' },
         { name: 'ADMIN_LOGIN_RATE_LIMIT_PERIOD', type: 'plain_text', text: '10' },

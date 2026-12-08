@@ -25,11 +25,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: plugin
+          persist-credentials: false
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: QFlareBot/QFlareBot
           path: QFlareBot
+          persist-credentials: false
 
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
         with:
@@ -70,20 +72,49 @@ jobs:
       - name: 构建并校验声明清单与源码一致
         run: |
           npm run build
-          node -e "
-            const fs = require('node:fs');
-            const built = JSON.parse(fs.readFileSync('dist/manifest.json', 'utf8'));
-            const declared = JSON.parse(fs.readFileSync('manifest.json', 'utf8'));
-            const stable = (v) => {
-              if (v === null || typeof v !== 'object') return JSON.stringify(v);
-              if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']';
-              return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}';
-            };
-            if (stable(built) !== stable(declared)) {
-              console.error('manifest.json（声明清单）与 dist/manifest.json 不一致：');
-              console.error('请运行 npm run sync 后提交新的 manifest.json');
-              process.exit(1);
+          node --input-type=module <<'EOF'
+          import fs from 'node:fs'
+
+          const built = JSON.parse(fs.readFileSync('dist/manifest.json', 'utf8'))
+          const declared = JSON.parse(fs.readFileSync('manifest.json', 'utf8'))
+
+          const stable = (v) => {
+            if (v === undefined) return 'undefined'
+            if (v === null || typeof v !== 'object') return JSON.stringify(v)
+            if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']'
+            return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}'
+          }
+
+          // 与框架自部署 compareDeclaredManifest 一致：顶层容忍框架新增的空默认值，apiVersion 向下兼容
+          const isEmptyDefault = (v) => {
+            if (v === undefined || v === false) return true
+            if (Array.isArray(v)) return v.length === 0
+            if (v !== null && typeof v === 'object') return Object.keys(v).length === 0
+            return false
+          }
+
+          const fields = []
+          const keys = [...new Set([...Object.keys(declared ?? {}), ...Object.keys(built ?? {})])].sort()
+          for (const key of keys) {
+            const a = declared?.[key]
+            const b = built?.[key]
+            if (stable(a) === stable(b)) continue
+            if (key === 'apiVersion') {
+              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) {
+                console.warn(`::warning::声明清单的 apiVersion 是 ${a ?? '（没写）'}，当前构建结果是 ${b ?? '（没写）'}`)
+              }
+              continue
             }
-          "
+            if (a === undefined && isEmptyDefault(b)) continue
+            if (b === undefined && isEmptyDefault(a)) continue
+            fields.push(key)
+          }
+
+          if (fields.length > 0) {
+            console.error(`manifest.json（声明清单）与 dist/manifest.json 以下字段不一致：${fields.join('、')}`)
+            console.error('请运行 npm run sync 后提交新的 manifest.json')
+            process.exit(1)
+          }
+          EOF
 
       - run: npm test

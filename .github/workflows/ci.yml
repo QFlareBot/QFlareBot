@@ -18,6 +18,11 @@ jobs:
     steps:
       # 第三方 action 一律钉到 commit sha（tag 可以被改指向），行尾注释是对应的版本
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 核对版本号一致
+        run: node scripts/version.mjs check
 
       - uses: pnpm/action-setup@0977fd99725f1db4007ccb2928dbb4e90d06cc86 # v6.0.10
 
@@ -32,6 +37,10 @@ jobs:
       # 必须先构建：包之间靠 dist/ 里的 .d.ts 互相引用（runtime 引 projector），
       # 干净 clone 上直接 typecheck 会报 TS2307 找不到模块
       - run: pnpm build
+
+      # 首次部署向导页只在引导工作流按需构建，不在根 build 路径内；CI 里补建以防破坏
+      - name: 构建首次部署向导页
+        run: pnpm --filter @qqbot/bootstrap-ui build
 
       - run: pnpm -r typecheck
       - run: pnpm test
