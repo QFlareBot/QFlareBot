@@ -10,6 +10,7 @@
 export const CHANNEL = 'qqbot-bridge/1'
 
 export type Theme = 'light' | 'dark'
+export type ToastLevel = 'info' | 'success' | 'warning' | 'error'
 
 /** host → guest */
 export type HostMessage =
@@ -21,11 +22,21 @@ export type HostMessage =
 export type GuestMessage =
   | { channel: typeof CHANNEL; type: 'ready' }
   | { channel: typeof CHANNEL; type: 'resize'; nonce: string; height: number }
-  | { channel: typeof CHANNEL; type: 'toast'; nonce: string; level: 'info' | 'success' | 'warning' | 'error'; message: string }
+  | { channel: typeof CHANNEL; type: 'toast'; nonce: string; level: ToastLevel; message: string }
   | { channel: typeof CHANNEL; type: 'navigate'; nonce: string; to: string }
   | { channel: typeof CHANNEL; type: 'title'; nonce: string; title: string }
   | { channel: typeof CHANNEL; type: 'dirty'; nonce: string; dirty: boolean }
 
-export function isBridgeMessage(data: unknown): data is HostMessage | GuestMessage {
+export type RawBridgeMessage = Record<string, unknown> & { channel: typeof CHANNEL }
+
+export function isBridgeMessage(data: unknown): data is RawBridgeMessage {
   return typeof data === 'object' && data !== null && (data as { channel?: unknown }).channel === CHANNEL
+}
+
+export function isTheme(value: unknown): value is Theme {
+  return value === 'light' || value === 'dark'
+}
+
+export function isToastLevel(value: unknown): value is ToastLevel {
+  return value === 'info' || value === 'success' || value === 'warning' || value === 'error'
 }

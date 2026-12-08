@@ -176,12 +176,14 @@
 
 /* 模糊掉帧的设备和要求减少透明度的用户：半透明面板换成实色 */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  :root {
+  :root:not([data-theme]),
+  :root[data-theme] {
     --qb-glass: var(--qb-surface);
   }
 }
 @media (prefers-reduced-transparency: reduce) {
-  :root {
+  :root:not([data-theme]),
+  :root[data-theme] {
     --qb-glass: var(--qb-surface);
     --qb-glass-blur: 0px;
   }

@@ -5,7 +5,7 @@
  * 「插件页链接过去的外站」，只能按 iframe 的 load 事件把时间切成一段一段来收紧（见 attachBridgeHost）。
  * 残余风险写在 docs/ui.md：插件页的外链要开新窗口。
  */
-import { CHANNEL, isBridgeMessage, type GuestMessage, type HostMessage, type Theme } from './protocol.js'
+import { CHANNEL, isBridgeMessage, isToastLevel, type HostMessage, type Theme, type ToastLevel } from './protocol.js'
 
 export interface HostOptions {
   iframe: HTMLIFrameElement
@@ -16,7 +16,7 @@ export interface HostOptions {
   /** 首次与每次刷新时取桥接 token */
   getToken: () => Promise<string>
   onResize?: (height: number) => void
-  onToast?: (level: 'info' | 'success' | 'warning' | 'error', message: string) => void
+  onToast?: (level: ToastLevel, message: string) => void
   onNavigate?: (to: string) => void
   onTitle?: (title: string) => void
   onDirtyChange?: (dirty: boolean) => void
@@ -31,6 +31,8 @@ export interface BridgeHost {
 
 /** 应答过 ready 的那个文档 */
 interface Handshake {
+  /** 每次握手独立签发，避免换文档或重新握手后复用旧 nonce */
+  nonce: string
   /**
    * 它自己的 load 还没到。页面脚本（模块脚本）通常在文档 load 之前就发 ready，
    * 所以握手之后到来的第一个 load 多半是它自己的，不能当成「换了文档」。
@@ -50,7 +52,7 @@ interface Handshake {
  * 握手之后的第一个 load 算它自己的（ownLoadPending），见 Handshake。
  */
 export function attachBridgeHost(options: HostOptions): BridgeHost {
-  const nonce = crypto.randomUUID()
+  const win = window
   let theme = options.theme
   let destroyed = false
   let handshake: Handshake | null = null
@@ -60,6 +62,9 @@ export function attachBridgeHost(options: HostOptions): BridgeHost {
   let unclaimedLoad = false
   /** 正在为某次 ready 取令牌 */
   let initInFlight = false
+
+  const activeHandshake = (): Handshake | null =>
+    !destroyed && handshake && !handshake.stale && !initInFlight ? handshake : null
 
   const send = (msg: HostMessage) => {
     options.iframe.contentWindow?.postMessage(msg, '*')
@@ -82,7 +87,7 @@ export function attachBridgeHost(options: HostOptions): BridgeHost {
     answeredThisLoad = true
     options.onDirtyChange?.(false)
     initInFlight = true
-    const hs: Handshake = { ownLoadPending: !unclaimedLoad, stale: false }
+    const hs: Handshake = { nonce: crypto.randomUUID(), ownLoadPending: !unclaimedLoad, stale: false }
     unclaimedLoad = false
     handshake = hs
     let token: string
@@ -102,53 +107,65 @@ export function attachBridgeHost(options: HostOptions): BridgeHost {
     }
     // 取令牌期间 iframe 换了文档：发 ready 的那个已经不在了，令牌不交给接替它的文档
     if (destroyed || handshake !== hs || hs.stale) return
-    send({ channel: CHANNEL, type: 'init', nonce, token, theme, plugin: options.plugin, base: options.base })
+    send({ channel: CHANNEL, type: 'init', nonce: hs.nonce, token, theme, plugin: options.plugin, base: options.base })
   }
 
   const onMessage = (ev: MessageEvent) => {
     if (destroyed || ev.source !== options.iframe.contentWindow) return
     const data: unknown = ev.data
     if (!isBridgeMessage(data)) return
-    const msg = data as GuestMessage
-    if (msg.type === 'ready') {
+    if (data.type === 'ready') {
       void answerReady()
       return
     }
-    if (msg.nonce !== nonce) return
-    if (msg.type === 'dirty' && handshake && !handshake.stale && !initInFlight && typeof msg.dirty === 'boolean') {
-      options.onDirtyChange?.(msg.dirty)
+    const hs = activeHandshake()
+    if (!hs || data.nonce !== hs.nonce) return
+    if (data.type === 'dirty') {
+      if (typeof data.dirty === 'boolean') options.onDirtyChange?.(data.dirty)
+    } else if (data.type === 'resize') {
+      if (typeof data.height === 'number' && Number.isFinite(data.height) && data.height >= 0) {
+        options.onResize?.(data.height)
+      }
+    } else if (data.type === 'toast') {
+      if (typeof data.message !== 'string') return
+      const level = data.level === undefined ? 'info' : isToastLevel(data.level) ? data.level : null
+      if (level) options.onToast?.(level, data.message)
+    } else if (data.type === 'navigate') {
+      if (typeof data.to === 'string' && data.to.startsWith('/') && !data.to.startsWith('//') && !data.to.startsWith('/\\')) {
+        options.onNavigate?.(data.to)
+      }
+    } else if (data.type === 'title') {
+      if (typeof data.title === 'string') options.onTitle?.(data.title)
     }
-    if (msg.type === 'resize') options.onResize?.(msg.height)
-    if (msg.type === 'toast') options.onToast?.(msg.level, msg.message)
-    if (msg.type === 'navigate') options.onNavigate?.(msg.to)
-    if (msg.type === 'title') options.onTitle?.(msg.title)
   }
-  window.addEventListener('message', onMessage)
+  win.addEventListener('message', onMessage)
   options.iframe.addEventListener('load', onLoad)
 
   const timer = setInterval(async () => {
-    const hs = handshake
-    if (destroyed || !hs || hs.stale) return
+    const hs = activeHandshake()
+    if (!hs) return
     let token: string
     try {
       token = await options.getToken()
     } catch {
       return // 这次没取到，下一轮再试；旧令牌还有 15 分钟
     }
-    if (destroyed || handshake !== hs || hs.stale) return
-    send({ channel: CHANNEL, type: 'token', nonce, token })
+    if (destroyed || handshake !== hs || hs.stale || initInFlight) return
+    send({ channel: CHANNEL, type: 'token', nonce: hs.nonce, token })
   }, options.refreshMs ?? 45 * 60 * 1000)
 
   return {
     setTheme(t) {
       theme = t
-      send({ channel: CHANNEL, type: 'theme', nonce, theme: t })
+      const hs = activeHandshake()
+      if (hs) send({ channel: CHANNEL, type: 'theme', nonce: hs.nonce, theme: t })
     },
     destroy() {
+      if (destroyed) return
       destroyed = true
       options.onDirtyChange?.(false)
       clearInterval(timer)
-      window.removeEventListener('message', onMessage)
+      win.removeEventListener('message', onMessage)
       options.iframe.removeEventListener('load', onLoad)
     },
   }
