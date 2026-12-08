@@ -36,6 +36,8 @@ export interface T2IRenderResult {
 export interface T2IRenderBase64Result {
   /** 可直接放进 `{ image: { base64 } }` 回复消息 */
   base64: string
+  /** 响应的 content-type（如 image/jpeg、image/png） */
+  contentType: string
   byteSize: number
 }
 
@@ -73,7 +75,111 @@ export function arrayBufferToBase64(buffer: ArrayBuffer): string {
 /** 默认 T2I 服务基地址：configSchema 默认值 / defaultConfig / 构造器兜底共用一处 */
 export const DEFAULT_T2I_URL = 'https://clown145-astrbot-t2i-service.hf.space'
 
-const DEFAULT_TIMEOUT_MS = 25000
+export const DEFAULT_TIMEOUT_MS = 25000
+
+/** 单张图片响应最大字节数（10 MiB），避免 Worker 128 MB 内存 OOM */
+export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+function isValidTimeoutMs(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+}
+
+/** 从响应读取有界文本片段用于错误提示，避免误读超大 HTML/错误页 */
+async function readTextSnippet(response: Response, maxChars = 300): Promise<string> {
+  const body = response.body
+  if (!body || typeof body.getReader !== 'function') {
+    if (typeof response.text === 'function') {
+      return (await response.text().catch(() => '')).slice(0, maxChars)
+    }
+    return ''
+  }
+
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  const maxBytes = maxChars * 4
+  let totalBytes = 0
+  let text = ''
+  try {
+    while (text.length < maxChars && totalBytes < maxBytes) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value)
+      if (bytes.byteLength === 0) continue
+      const remaining = maxBytes - totalBytes
+      const slice = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes
+      totalBytes += slice.byteLength
+      text += decoder.decode(slice, { stream: true })
+      if (bytes.byteLength > remaining) break
+    }
+    text += decoder.decode()
+  } catch {
+    // 读取诊断片段失败时忽略，保留已读取前缀
+  } finally {
+    await reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+  return text.slice(0, maxChars)
+}
+
+/** 按字节上限读取二进制响应；超限时立即取消流，避免无界缓冲导致 OOM */
+async function readBoundedArrayBuffer(response: Response, maxBytes: number): Promise<ArrayBuffer> {
+  const rawLength = response.headers?.get('content-length')
+  if (rawLength !== null && rawLength !== undefined && rawLength.trim() !== '') {
+    const declaredLength = Number(rawLength)
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => {})
+      throw new Error(`T2I 响应图片过大 (${declaredLength} 字节，上限 ${maxBytes} 字节)`)
+    }
+  }
+
+  const body = response.body
+  if (!body || typeof body.getReader !== 'function') {
+    const data = await response.arrayBuffer()
+    if (data.byteLength > maxBytes) {
+      throw new Error(`T2I 响应图片过大 (${data.byteLength} 字节，上限 ${maxBytes} 字节)`)
+    }
+    return data
+  }
+
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value)
+      if (bytes.byteLength === 0) continue
+      totalBytes += bytes.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {})
+        throw new Error(`T2I 响应图片过大 (超过上限 ${maxBytes} 字节)`)
+      }
+      chunks.push(bytes)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+
+  if (totalBytes === 0) return new ArrayBuffer(0)
+  if (
+    chunks.length === 1 &&
+    chunks[0]!.byteOffset === 0 &&
+    chunks[0]!.byteLength === chunks[0]!.buffer.byteLength &&
+    chunks[0]!.buffer instanceof ArrayBuffer
+  ) {
+    return chunks[0]!.buffer
+  }
+  const merged = new Uint8Array(totalBytes)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return merged.buffer
+}
 
 export class T2I {
   private readonly baseUrl: string
@@ -81,7 +187,7 @@ export class T2I {
 
   constructor(config: T2IConfig) {
     this.baseUrl = (config.url || DEFAULT_T2I_URL).replace(/\/+$/, '')
-    this.defaultTimeoutMs = config.timeoutMs && config.timeoutMs > 0 ? config.timeoutMs : DEFAULT_TIMEOUT_MS
+    this.defaultTimeoutMs = isValidTimeoutMs(config.timeoutMs) ? config.timeoutMs : DEFAULT_TIMEOUT_MS
   }
 
   /** 渲染端点（POST /text2img/generate） */
@@ -100,12 +206,18 @@ export class T2I {
     json: boolean,
     read: (response: Response) => Promise<T>,
   ): Promise<T> {
-    const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs
+    if (options.signal?.aborted) {
+      throw new Error('T2I 渲染已取消')
+    }
+    const timeoutMs = isValidTimeoutMs(options.timeoutMs) ? options.timeoutMs : this.defaultTimeoutMs
     const controller = new AbortController()
+    let timedOut = false
     const abort = () => controller.abort(options.signal?.reason)
-    if (options.signal?.aborted) abort()
-    else options.signal?.addEventListener('abort', abort, { once: true })
-    const timer = setTimeout(() => controller.abort(), timeoutMs)
+    options.signal?.addEventListener('abort', abort, { once: true })
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
 
     try {
       const response = await fetch(this.endpoint, {
@@ -128,13 +240,13 @@ export class T2I {
       })
 
       if (!response.ok) {
-        const errorText = await response.text().catch(() => '')
-        throw new Error(`T2I 服务响应错误 (HTTP ${response.status}): ${errorText.slice(0, 300)}`)
+        const errorText = await readTextSnippet(response, 300)
+        throw new Error(`T2I 服务响应错误 (HTTP ${response.status}): ${errorText}`)
       }
       return await read(response)
     } catch (err: unknown) {
       if (options.signal?.aborted) throw new Error('T2I 渲染已取消')
-      if (err instanceof Error && err.name === 'AbortError') {
+      if (timedOut || (err instanceof Error && err.name === 'AbortError')) {
         throw new Error(`T2I 渲染超时 (${timeoutMs}ms)，请检查 T2I 节点健康状态`)
       }
       throw err
@@ -147,13 +259,21 @@ export class T2I {
   /** HTML → 图片二进制 */
   async render(html: string, options: T2IRenderOptions = {}): Promise<T2IRenderResult> {
     return this.generate(html, options, false, async (response) => {
-      const data = await response.arrayBuffer()
+      const rawContentType = response.headers?.get('content-type') ?? ''
+      const contentType = rawContentType.split(';')[0]!.trim().toLowerCase()
+      if (!contentType.startsWith('image/') || contentType.length <= 'image/'.length) {
+        const snippet = await readTextSnippet(response, 300)
+        const typeLabel = contentType || 'unknown'
+        throw new Error(`T2I 服务返回了非图片响应 (${typeLabel})${snippet ? `: ${snippet}` : ''}`)
+      }
+
+      const data = await readBoundedArrayBuffer(response, MAX_IMAGE_BYTES)
       if (!data || data.byteLength === 0) {
         throw new Error('T2I 服务返回了空数据')
       }
       return {
         data,
-        contentType: response.headers.get('content-type') ?? 'image/jpeg',
+        contentType,
         byteSize: data.byteLength,
       }
     })
@@ -176,8 +296,8 @@ export class T2I {
 
   /** HTML → Base64，可直接用于回复消息的 `image.base64` */
   async renderBase64(html: string, options: T2IRenderOptions = {}): Promise<T2IRenderBase64Result> {
-    const { data, byteSize } = await this.render(html, options)
-    return { base64: arrayBufferToBase64(data), byteSize }
+    const { data, contentType, byteSize } = await this.render(html, options)
+    return { base64: arrayBufferToBase64(data), contentType, byteSize }
   }
 
   /** 连通性测试：渲染一张 64x64 极小图并测耗时 */
@@ -189,7 +309,9 @@ export class T2I {
         height: 64,
         fullPage: false,
         type: 'png',
-        timeoutMs: options.timeoutMs ?? Math.min(this.defaultTimeoutMs, 20000),
+        timeoutMs: isValidTimeoutMs(options.timeoutMs)
+          ? options.timeoutMs
+          : Math.min(this.defaultTimeoutMs, 20000),
       })
       return { ok: true, latencyMs: Date.now() - startedAt }
     } catch (err: unknown) {

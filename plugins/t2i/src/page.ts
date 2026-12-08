@@ -61,45 +61,77 @@ export const PAGE_HTML = `<!doctype html>
     let bridge
 
     async function loadConfig() {
-      const res = await bridge.fetch('/api/config')
-      if (!res.ok) { $('endpoint').textContent = '读取失败 ' + res.status; return }
-      const cfg = await res.json()
-      $('endpoint').textContent = cfg.endpoint
-      $('timeout').textContent = (cfg.timeoutMs / 1000) + ' 秒'
+      try {
+        const res = await bridge.fetch('/api/config')
+        if (!res.ok) { $('endpoint').textContent = '读取失败 ' + res.status; return }
+        const cfg = await res.json()
+        $('endpoint').textContent = cfg.endpoint
+        $('timeout').textContent = (cfg.timeoutMs / 1000) + ' 秒'
+      } catch (err) {
+        $('endpoint').textContent = '读取失败：' + (err instanceof Error ? err.message : String(err))
+      }
     }
 
     async function test() {
+      $('test').disabled = true
       $('status').className = 'status'
       $('status').textContent = '渲染测试图…（冷启动可能较慢）'
-      const res = await bridge.fetch('/api/test', { method: 'POST' })
-      const r = await res.json()
-      if (r.ok) {
-        $('status').className = 'status ok'
-        $('status').textContent = '正常 · ' + r.latencyMs + ' ms'
-      } else {
+      try {
+        const res = await bridge.fetch('/api/test', { method: 'POST' })
+        if (!res.ok) {
+          const r = await res.json().catch(() => null)
+          $('status').className = 'status bad'
+          $('status').textContent = '失败：' + ((r && r.error) || ('HTTP ' + res.status))
+          return
+        }
+        const r = await res.json()
+        if (r && r.ok) {
+          $('status').className = 'status ok'
+          $('status').textContent = '正常 · ' + r.latencyMs + ' ms'
+        } else {
+          $('status').className = 'status bad'
+          $('status').textContent = '失败：' + ((r && r.error) || '未知错误')
+        }
+      } catch (err) {
         $('status').className = 'status bad'
-        $('status').textContent = '失败：' + (r.error || '未知错误')
+        $('status').textContent = '失败：' + (err instanceof Error ? err.message : String(err))
+      } finally {
+        $('test').disabled = false
       }
     }
 
     async function render() {
       $('render').disabled = true
       $('renderMeta').textContent = '渲染中…（冷启动可能较慢）'
-      const res = await bridge.fetch('/api/render', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ html: $('html').value }),
-      })
-      const r = await res.json()
-      $('render').disabled = false
-      if (!r.ok) { $('renderMeta').textContent = '失败：' + (r.error || '未知错误'); return }
-      $('renderMeta').textContent = r.latencyMs + ' ms · ' + (r.byteSize / 1024).toFixed(1) + ' KB'
-      // 不拼 innerHTML：base64 来自外部渲染服务的响应，拼进属性里等于让它往页面里写标签
-      const img = document.createElement('img')
-      img.alt = '渲染结果'
-      img.src = 'data:image/jpeg;base64,' + r.base64
-      $('preview').replaceChildren(img)
-      bridge.resize()
+      try {
+        const res = await bridge.fetch('/api/render', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ html: $('html').value }),
+        })
+        if (!res.ok) {
+          const r = await res.json().catch(() => null)
+          $('renderMeta').textContent = '失败：' + ((r && r.error) || ('HTTP ' + res.status))
+          return
+        }
+        const r = await res.json()
+        if (!r || !r.ok) {
+          $('renderMeta').textContent = '失败：' + ((r && r.error) || '未知错误')
+          return
+        }
+        $('renderMeta').textContent = r.latencyMs + ' ms · ' + (r.byteSize / 1024).toFixed(1) + ' KB'
+        // 不拼 innerHTML：base64 来自外部渲染服务的响应，拼进属性里等于让它往页面里写标签
+        const img = document.createElement('img')
+        img.alt = '渲染结果'
+        const mime = typeof r.contentType === 'string' && r.contentType.startsWith('image/') ? r.contentType : 'image/jpeg'
+        img.src = 'data:' + mime + ';base64,' + r.base64
+        $('preview').replaceChildren(img)
+        bridge.resize()
+      } catch (err) {
+        $('renderMeta').textContent = '失败：' + (err instanceof Error ? err.message : String(err))
+      } finally {
+        $('render').disabled = false
+      }
     }
 
     createBridge().then(async (b) => {

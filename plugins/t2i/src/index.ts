@@ -1,11 +1,10 @@
 import { definePlugin } from '@qqbot/sdk'
-import { T2I } from './t2i.js'
-import type { T2IRenderBase64Result, T2IConfig } from './t2i.js'
-import { DEFAULT_T2I_URL } from './t2i.js'
+import { DEFAULT_TIMEOUT_MS, DEFAULT_T2I_URL, T2I } from './t2i.js'
+import type { T2IRenderBase64Result } from './t2i.js'
 import { PAGE_HTML } from './page.js'
 
 // 供其他插件 `import type { T2I, ... } from 'qflarebot-plugin-t2i'` 使用
-export { DEFAULT_T2I_URL, T2I } from './t2i.js'
+export { DEFAULT_T2I_URL, MAX_IMAGE_BYTES, T2I } from './t2i.js'
 export type {
   T2IConfig,
   T2IOptions,
@@ -24,9 +23,18 @@ export interface PluginConfig {
   t2i_timeout: number
 }
 
+const MAX_HTML_LENGTH = 50_000
+const MIN_DIMENSION = 100
+const MAX_WIDTH = 2560
+const MAX_HEIGHT = 4096
+
+function sanitizeTimeoutMs(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_TIMEOUT_MS
+}
+
 /** 从面板配置构造 T2I 客户端（服务与页面路由共用） */
 function t2iFromConfig(config: PluginConfig): T2I {
-  return new T2I({ url: config.t2i_url, timeoutMs: config.t2i_timeout })
+  return new T2I({ url: config.t2i_url, timeoutMs: sanitizeTimeoutMs(config.t2i_timeout) })
 }
 
 export default definePlugin<PluginConfig>({
@@ -88,19 +96,19 @@ export default definePlugin<PluginConfig>({
             type: 'string',
             description: '要渲染的完整 HTML，可包含内联 CSS。',
             minLength: 1,
-            maxLength: 50_000,
+            maxLength: MAX_HTML_LENGTH,
           },
           width: {
             type: 'integer',
             description: '图片宽度，单位像素，默认 480。',
-            minimum: 100,
-            maximum: 2560,
+            minimum: MIN_DIMENSION,
+            maximum: MAX_WIDTH,
           },
           height: {
             type: 'integer',
             description: '图片高度，单位像素，默认 640。',
-            minimum: 100,
-            maximum: 4096,
+            minimum: MIN_DIMENSION,
+            maximum: MAX_HEIGHT,
           },
         },
       },
@@ -122,13 +130,16 @@ export default definePlugin<PluginConfig>({
           width = 480,
           height = 640,
         } = input as { html: string; width?: number; height?: number }
+        const configTimeout = sanitizeTimeoutMs(ctx.config?.t2i_timeout)
+        const remaining = Number.isFinite(deadline) ? deadline - Date.now() : configTimeout
         return [
           html,
           {
+            type: 'png' as const,
             width,
             height,
             signal,
-            timeoutMs: Math.max(1, Math.min(ctx.config.t2i_timeout, deadline - Date.now())),
+            timeoutMs: Math.max(1, Math.min(configTimeout, remaining)),
           },
         ]
       },
@@ -155,7 +166,7 @@ export default definePlugin<PluginConfig>({
       handler: async ({ ctx }) =>
         Response.json({
           endpoint: t2iFromConfig(ctx.config).endpoint,
-          timeoutMs: ctx.config.t2i_timeout,
+          timeoutMs: sanitizeTimeoutMs(ctx.config.t2i_timeout),
         }),
     },
     {
@@ -169,20 +180,54 @@ export default definePlugin<PluginConfig>({
       path: '/api/render',
       auth: 'admin',
       handler: async ({ ctx, request }) => {
-        const { html, width, height } = (await request.json().catch(() => ({}))) as {
-          html?: string
-          width?: number
-          height?: number
+        let rawBody: unknown
+        try {
+          rawBody = await request.json()
+        } catch {
+          return Response.json({ ok: false, error: '请求体必须是合法 JSON' }, { status: 400 })
         }
-        if (!html || !html.trim())
+        if (typeof rawBody !== 'object' || rawBody === null || Array.isArray(rawBody)) {
+          return Response.json({ ok: false, error: '请求体必须是 JSON 对象' }, { status: 400 })
+        }
+        const { html, width, height } = rawBody as Record<string, unknown>
+        if (typeof html !== 'string') {
+          return Response.json({ ok: false, error: 'html 必须是字符串' }, { status: 400 })
+        }
+        if (!html.trim()) {
           return Response.json({ ok: false, error: 'html 不能为空' }, { status: 400 })
+        }
+        if (html.length > MAX_HTML_LENGTH) {
+          return Response.json(
+            { ok: false, error: `html 长度不能超过 ${MAX_HTML_LENGTH} 字符` },
+            { status: 400 },
+          )
+        }
+        if (
+          width !== undefined &&
+          (typeof width !== 'number' || !Number.isInteger(width) || width < MIN_DIMENSION || width > MAX_WIDTH)
+        ) {
+          return Response.json(
+            { ok: false, error: `width 必须为 ${MIN_DIMENSION}-${MAX_WIDTH} 的整数` },
+            { status: 400 },
+          )
+        }
+        if (
+          height !== undefined &&
+          (typeof height !== 'number' || !Number.isInteger(height) || height < MIN_DIMENSION || height > MAX_HEIGHT)
+        ) {
+          return Response.json(
+            { ok: false, error: `height 必须为 ${MIN_DIMENSION}-${MAX_HEIGHT} 的整数` },
+            { status: 400 },
+          )
+        }
+
         const startedAt = Date.now()
         try {
-          const { base64, byteSize } = await t2iFromConfig(ctx.config).renderBase64(html, {
+          const { base64, contentType, byteSize } = await t2iFromConfig(ctx.config).renderBase64(html, {
             width: width ?? 480,
             height: height ?? 640,
           })
-          return Response.json({ ok: true, base64, byteSize, latencyMs: Date.now() - startedAt })
+          return Response.json({ ok: true, base64, contentType, byteSize, latencyMs: Date.now() - startedAt })
         } catch (err: unknown) {
           return Response.json(
             { ok: false, error: err instanceof Error ? err.message : String(err) },
