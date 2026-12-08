@@ -52,10 +52,28 @@ export const DO_MIGRATION_REQUIRED = 'durable_objects_migration_required'
 /** depends 的服务没人提供；批量安装时提供者可能就在同一批里（老版本 Worker 不带这个 code） */
 export const DEPENDENCIES_MISSING = 'dependencies_missing'
 
+let memoryToken: string | null = null
+
 export const session = {
-  get: () => localStorage.getItem(SESSION_KEY),
-  set: (token: string) => localStorage.setItem(SESSION_KEY, token),
-  clear: () => localStorage.removeItem(SESSION_KEY),
+  get: (): string | null => {
+    try {
+      return localStorage.getItem(SESSION_KEY)
+    } catch {
+      return memoryToken
+    }
+  },
+  set: (token: string): void => {
+    memoryToken = token
+    try {
+      localStorage.setItem(SESSION_KEY, token)
+    } catch {}
+  },
+  clear: (): void => {
+    memoryToken = null
+    try {
+      localStorage.removeItem(SESSION_KEY)
+    } catch {}
+  },
 }
 
 let onUnauthorized: (() => void) | null = null

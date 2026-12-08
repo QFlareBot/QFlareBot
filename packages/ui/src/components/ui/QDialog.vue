@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 模态对话框：遮罩、Esc 与点遮罩关闭、焦点困在里面、关掉后焦点回到打开它的元素 */
-import { nextTick, ref, toRef, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, toRef, watch } from 'vue'
 import { useScrollLock } from '../../composables/useScrollLock.js'
 import { focusFirst, trapTab } from '../../lib/focusTrap.js'
 
@@ -12,8 +12,15 @@ const emit = defineEmits<{ close: [] }>()
 
 const panel = ref<HTMLElement | null>(null)
 let opener: HTMLElement | null = null
+let disposed = false
 
 useScrollLock(toRef(props, 'open'))
+
+function restoreFocus() {
+  const target = opener
+  opener = null
+  if (target?.isConnected) target.focus({ preventScroll: true })
+}
 
 watch(
   () => props.open,
@@ -21,13 +28,18 @@ watch(
     if (open) {
       opener = document.activeElement as HTMLElement | null
       await nextTick()
-      if (panel.value) focusFirst(panel.value)
-    } else if (opener?.isConnected) {
-      opener.focus({ preventScroll: true })
-      opener = null
+      if (!disposed && props.open && panel.value) focusFirst(panel.value)
+    } else {
+      restoreFocus()
     }
   },
+  { immediate: true },
 )
+
+onBeforeUnmount(() => {
+  disposed = true
+  restoreFocus()
+})
 
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {

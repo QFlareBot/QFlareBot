@@ -8,10 +8,12 @@ import { useRouter } from 'vue-router'
 import { api, describeBuild } from '../../api/client.js'
 import type { PluginInfo } from '../../api/types.js'
 import { useConfirm } from '../../composables/useConfirm.js'
+import { useStatus } from '../../composables/useStatus.js'
 import { useToast } from '../../composables/useToast.js'
 import QButton from '../ui/QButton.vue'
 
 const props = defineProps<{ plugin: PluginInfo }>()
+const { refresh } = useStatus()
 const { push } = useToast()
 const confirm = useConfirm()
 const router = useRouter()
@@ -34,6 +36,7 @@ async function uninstall() {
   removing.value = true
   try {
     const res = await api.uninstallPlugin(p.name, answer.checked)
+    void refresh()
     if (res.data.hook === 'failed') push(`已卸载，但插件的 onUninstall 报错：${res.data.hookError ?? '未知原因'}`, 'warning')
     const { text, level } = describeBuild(`${p.name} 已卸载`, res.build)
     push('buildUuid' in res.build ? `${text}，完成后从列表消失` : text, level)

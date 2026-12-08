@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 插件市场：读插件目录的 index.json，搜索、按标签筛；勾选几个一起装，只构建一次 */
 import { PackageSearch, X } from 'lucide-vue-next'
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../../api/client.js'
 import type { ManagedPluginsResult } from '../../api/types.js'
@@ -17,7 +17,7 @@ import QSkeleton from '../ui/QSkeleton.vue'
 import CatalogItem from './CatalogItem.vue'
 import CatalogPreviewDialog from './CatalogPreviewDialog.vue'
 
-const { plugins } = useStatus()
+const { plugins, status, refresh } = useStatus()
 const { push } = useToast()
 const route = useRoute()
 const router = useRouter()
@@ -93,16 +93,28 @@ function installOne(p: CatalogPlugin) {
   void install.startPreview([p])
 }
 
+let disposed = false
+onBeforeUnmount(() => {
+  disposed = true
+})
+
 // —— 加载；文档站「在我的机器人上安装」跳过来时带 ?install=a,b ——
 onMounted(async () => {
-  void api
+  const managedReady = api
     .managedPlugins()
-    .then((m) => (managed.value = m))
-    .catch(() => (managed.value = null))
+    .then((m) => {
+      if (!disposed) managed.value = m
+    })
+    .catch(() => {
+      if (!disposed) managed.value = null
+    })
+  const statusReady = status.value ? Promise.resolve() : refresh()
   try {
     catalog.value = await fetchCatalog()
+    if (disposed) return
     loadState.value = 'ready'
   } catch (e) {
+    if (disposed) return
     loadError.value = (e as Error).message
     loadState.value = 'error'
     return
@@ -112,6 +124,9 @@ onMounted(async () => {
     .map((s) => s.trim())
     .filter(Boolean)
   if (!wanted.length) return
+  // 等线上 status 与 D1 清单都落稳再过滤，避免深链接冷启动把已装插件再次拉去预检
+  await Promise.all([managedReady, statusReady])
+  if (disposed) return
   // 清掉参数：刷新页面不再自动预检一遍
   void router.replace({ query: { ...route.query, install: undefined } })
   const known = wanted.filter((n) => catalog.value.some((p) => p.name === n) && !installed.value.has(n))

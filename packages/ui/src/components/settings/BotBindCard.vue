@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 扫码创建机器人（协议同 AstrBot）：手机 QQ 扫码即新建机器人，凭证由 Worker 解密验证后直接保存 */
 import { QrCode } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { renderSVG } from 'uqr'
 import { api } from '../../api/client.js'
 import { useStatus } from '../../composables/useStatus.js'
@@ -22,43 +22,95 @@ const origin = location.origin
 /** QQ 开放平台访问不到 *.workers.dev，从默认域名打开时不能把它当回调地址给出去 */
 const onWorkersDev = location.hostname.endsWith('.workers.dev')
 const fromSecret = computed(() => status.value?.bot?.source === 'secret')
-let timer: ReturnType<typeof setTimeout> | undefined
 
-function stop() {
+let timer: ReturnType<typeof setTimeout> | undefined
+let disposed = false
+/** 每次重新获取或卸载递增；所有 await 之后都核对，防止在途请求重新武装定时器 */
+let gen = 0
+let activePoll: (() => Promise<void>) | null = null
+
+const visible = () => document.visibilityState === 'visible'
+
+function clearTimer() {
   clearTimeout(timer)
   timer = undefined
 }
-onBeforeUnmount(stop)
+
+function stop() {
+  gen += 1
+  activePoll = null
+  clearTimer()
+}
+
+function schedule(myGen: number, poll: () => Promise<void>) {
+  clearTimer()
+  if (disposed || myGen !== gen || !visible()) return
+  timer = setTimeout(() => {
+    timer = undefined
+    void poll()
+  }, 2000)
+}
+
+function onVisibility() {
+  if (disposed || !activePoll) return
+  if (!visible()) {
+    clearTimer()
+  } else if (timer === undefined) {
+    // 回到前台立刻查一次，扫码刚完成能马上反映出来
+    void activePoll()
+  }
+}
+
+onMounted(() => document.addEventListener('visibilitychange', onVisibility))
+onBeforeUnmount(() => {
+  disposed = true
+  stop()
+  document.removeEventListener('visibilitychange', onVisibility)
+})
 
 async function start() {
   stop()
+  const myGen = gen
   state.value = 'starting'
   error.value = ''
   qr.value = ''
   try {
     const task = await api.startBotBind()
+    if (disposed || myGen !== gen) return
     qr.value = renderSVG(task.qrUrl, { border: 1 })
     state.value = 'pending'
+    let inFlight = false
     const poll = async () => {
+      if (disposed || myGen !== gen || inFlight || !visible()) return
+      inFlight = true
       try {
         const res = await api.pollBotBind(task.taskId, task.key)
+        if (disposed || myGen !== gen) return
         if (res.status === 'pending') {
-          timer = setTimeout(poll, 2000)
+          schedule(myGen, poll)
           return
         }
+        activePoll = null
         state.value = res.status
         if (res.status === 'created') {
           await refresh()
+          if (disposed || myGen !== gen) return
           emit('created')
           push('机器人已创建，凭证已保存并验证通过', 'success')
         }
       } catch (e) {
+        if (disposed || myGen !== gen) return
+        activePoll = null
         state.value = 'error'
         error.value = (e as Error).message
+      } finally {
+        inFlight = false
       }
     }
-    timer = setTimeout(poll, 2000)
+    activePoll = poll
+    schedule(myGen, poll)
   } catch (e) {
+    if (disposed || myGen !== gen) return
     state.value = 'error'
     error.value = (e as Error).message
   }

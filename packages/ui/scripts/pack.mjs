@@ -42,6 +42,10 @@ for (const file of (await walk(root)).sort()) {
   else throw new Error(`未知资源类型：${rel}`)
 }
 const version = hash.digest('hex').slice(0, 16)
+if (!files['bridge.js']) throw new Error('缺少 dist/app/bridge.js')
+if (/\bimport\s*(?:[\w*{}\s,]+\s+from\s*)?['"]/.test(files['bridge.js'].body)) {
+  throw new Error('bridge.js 必须自包含，不能包含外部 import')
+}
 
 await writeFile(
   'dist/ui.js',

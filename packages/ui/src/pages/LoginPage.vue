@@ -13,6 +13,10 @@ const busy = ref(false)
 const { login } = useAuth()
 const router = useRouter()
 
+function safeRedirect(q: unknown): string {
+  return typeof q === 'string' && q.startsWith('/') && !q.startsWith('//') && !q.startsWith('/login') ? q : '/'
+}
+
 async function submit() {
   error.value = ''
   if (!token.value.trim()) {
@@ -22,7 +26,7 @@ async function submit() {
   busy.value = true
   try {
     await login(token.value.trim())
-    await router.replace((router.currentRoute.value.query.redirect as string) || '/')
+    await router.replace(safeRedirect(router.currentRoute.value.query.redirect))
   } catch (e) {
     error.value = (e as Error).message
   } finally {

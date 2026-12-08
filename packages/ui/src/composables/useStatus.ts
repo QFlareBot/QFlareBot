@@ -2,30 +2,50 @@ import { computed, onScopeDispose, ref } from 'vue'
 import { api } from '../api/client.js'
 import type { PluginInfo, Status } from '../api/types.js'
 
+const VISIBILITY_COOLDOWN_MS = 5000
+
 const status = ref<Status | null>(null)
 const error = ref<string | null>(null)
 const loading = ref(false)
 const updatedAt = ref(0)
 let inflight: Promise<void> | null = null
+let generation = 0
+
+/** 登出或 401 时清掉全局快照，防止重新登录前短时间内闪现旧会话数据或在途请求回写 */
+export function resetStatus(): void {
+  generation += 1
+  status.value = null
+  error.value = null
+  loading.value = false
+  updatedAt.value = 0
+  inflight = null
+}
 
 async function refresh(): Promise<void> {
   if (inflight) return inflight
+  const myGen = generation
   loading.value = true
-  inflight = api
+  let req: Promise<void>
+  req = api
     .status()
     .then((s) => {
+      if (myGen !== generation) return
       status.value = s
       error.value = null
       updatedAt.value = Date.now()
     })
     .catch((e: Error) => {
+      if (myGen !== generation) return
       error.value = e.message
     })
     .finally(() => {
-      loading.value = false
-      inflight = null
+      if (inflight === req) {
+        loading.value = false
+        inflight = null
+      }
     })
-  return inflight
+  inflight = req
+  return req
 }
 
 /**
@@ -39,7 +59,7 @@ export function useStatus(options: { pollMs?: number } = {}) {
       if (visible()) void refresh()
     }, options.pollMs)
     const onVisibility = () => {
-      if (visible()) void refresh()
+      if (visible() && Date.now() - updatedAt.value > VISIBILITY_COOLDOWN_MS) void refresh()
     }
     document.addEventListener('visibilitychange', onVisibility)
     onScopeDispose(() => {

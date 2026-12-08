@@ -46,22 +46,106 @@ const visible = () => document.visibilityState === 'visible'
 
 const logsLoading = ref(false)
 const readLogs = createOverviewLogReader(api.logs)
+let disposed = false
+let logTimer: ReturnType<typeof setTimeout> | undefined
+let liveTimer: ReturnType<typeof setTimeout> | undefined
+let liveRenewTimer: ReturnType<typeof setTimeout> | undefined
+let liveFetching = false
+let lastLogsError = ''
+let lastLiveError = ''
+
+/** 缺 Token / 缺日志权限时自动轮询不会自己好，跳过自动 ticks；手动「刷新」仍可重试 */
+function logsUnavailablePermanently(): boolean {
+  return logs.value?.available === false && logs.value.reason !== 'error'
+}
+
+function clearLogTimer() {
+  clearTimeout(logTimer)
+  logTimer = undefined
+}
+
+function clearLiveTimers() {
+  clearTimeout(liveTimer)
+  liveTimer = undefined
+  clearTimeout(liveRenewTimer)
+  liveRenewTimer = undefined
+}
+
+function scheduleLogPoll() {
+  clearLogTimer()
+  if (disposed || live.value || !visible() || logsUnavailablePermanently()) return
+  logTimer = setTimeout(async () => {
+    logTimer = undefined
+    if (disposed || live.value || !visible() || logsUnavailablePermanently()) return
+    await loadLogs(true)
+    scheduleLogPoll()
+  }, LOG_POLL_MS)
+}
+
+function scheduleLivePoll() {
+  clearTimeout(liveTimer)
+  liveTimer = undefined
+  if (disposed || !live.value || !visible()) return
+  liveTimer = setTimeout(async () => {
+    liveTimer = undefined
+    if (disposed || !live.value || !visible()) return
+    await loadLive(true)
+    scheduleLivePoll()
+  }, LIVE_POLL_MS)
+}
+
+function scheduleLiveRenew() {
+  clearTimeout(liveRenewTimer)
+  liveRenewTimer = undefined
+  if (disposed || !live.value || !visible()) return
+  liveRenewTimer = setTimeout(async () => {
+    liveRenewTimer = undefined
+    if (disposed || !live.value || !visible()) return
+    await api.live(true).catch(() => {})
+    scheduleLiveRenew()
+  }, LIVE_RENEW_MS)
+}
+
 async function loadLogs(automatic = false) {
-  if (logsLoading.value) return
+  if (disposed || logsLoading.value) return
+  if (automatic && logsUnavailablePermanently()) return
   logsLoading.value = true
   try {
-    logs.value = await readLogs(automatic)
+    const res = await readLogs(automatic)
+    if (disposed) return
+    logs.value = res
+    lastLogsError = ''
   } catch (e) {
-    push(`读取事件失败：${(e as Error).message}`, 'error')
+    if (disposed) return
+    const msg = (e as Error).message
+    if (!automatic || msg !== lastLogsError) {
+      lastLogsError = msg
+      push(`读取事件失败：${msg}`, 'error')
+    }
   } finally {
-    logsLoading.value = false
+    if (!disposed) {
+      logsLoading.value = false
+      if (!automatic && !live.value) scheduleLogPoll()
+    }
   }
 }
-async function loadLive() {
+async function loadLive(automatic = false) {
+  if (disposed || liveFetching) return
+  liveFetching = true
   try {
-    liveEvents.value = (await api.events(50)).events
+    const res = await api.events(50)
+    if (disposed) return
+    liveEvents.value = res.events
+    lastLiveError = ''
   } catch (e) {
-    push(`读取实时调试记录失败：${(e as Error).message}`, 'error')
+    if (disposed) return
+    const msg = (e as Error).message
+    if (!automatic || msg !== lastLiveError) {
+      lastLiveError = msg
+      push(`读取实时调试记录失败：${msg}`, 'error')
+    }
+  } finally {
+    liveFetching = false
   }
 }
 function loadEvents() {
@@ -72,48 +156,96 @@ async function startLive() {
   liveBusy.value = true
   try {
     await api.live(true)
+    if (disposed) {
+      void api.live(false, true).catch(() => {})
+      return
+    }
     live.value = true
+    clearLogTimer()
+    lastLiveError = ''
     await loadLive()
+    scheduleLivePoll()
+    scheduleLiveRenew()
   } catch (e) {
-    push(`开启实时调试失败：${(e as Error).message}`, 'error')
+    if (!disposed) push(`开启实时调试失败：${(e as Error).message}`, 'error')
   } finally {
-    liveBusy.value = false
+    if (!disposed) liveBusy.value = false
   }
 }
 async function stopLive() {
   live.value = false
   livePaused = false
+  clearLiveTimers()
   await api.live(false).catch(() => {})
+  if (disposed) return
   await loadLogs()
+  scheduleLogPoll()
+}
+
+const now = ref(Date.now())
+let nowTimer: ReturnType<typeof setInterval> | undefined
+function clearNowTimer() {
+  clearInterval(nowTimer)
+  nowTimer = undefined
+}
+function startNowTimer() {
+  clearNowTimer()
+  if (disposed || !visible()) return
+  nowTimer = setInterval(() => {
+    if (!disposed && visible()) now.value = Date.now()
+  }, 1000)
 }
 
 function onVisibility() {
-  if (!live.value) return
+  if (disposed) return
   if (!visible()) {
-    livePaused = true
-    void api.live(false, true).catch(() => {})
-  } else if (livePaused) {
-    livePaused = false
-    void api.live(true).then(loadLive, () => {})
+    clearNowTimer()
+    clearLogTimer()
+    clearLiveTimers()
+    if (live.value) {
+      livePaused = true
+      void api.live(false, true).catch(() => {})
+    }
+  } else {
+    now.value = Date.now()
+    startNowTimer()
+    if (live.value && livePaused) {
+      livePaused = false
+      void api.live(true).then(
+        async () => {
+          if (disposed || !live.value) return
+          await loadLive(true)
+          scheduleLivePoll()
+          scheduleLiveRenew()
+        },
+        () => {
+          if (!disposed && live.value) {
+            scheduleLivePoll()
+            scheduleLiveRenew()
+          }
+        },
+      )
+    } else if (!live.value) {
+      scheduleLogPoll()
+    }
   }
 }
 function onPageHide() {
   if (live.value) void api.live(false, true).catch(() => {})
 }
 
-const timers: ReturnType<typeof setInterval>[] = []
 onMounted(() => {
+  startNowTimer()
   void loadLogs()
-  timers.push(
-    setInterval(() => visible() && !live.value && void loadLogs(true), LOG_POLL_MS),
-    setInterval(() => visible() && live.value && void loadLive(), LIVE_POLL_MS),
-    setInterval(() => visible() && live.value && void api.live(true).catch(() => {}), LIVE_RENEW_MS),
-  )
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('pagehide', onPageHide)
 })
 onUnmounted(() => {
-  for (const t of timers) clearInterval(t)
+  disposed = true
+  clearLogTimer()
+  clearLiveTimers()
+  clearNowTimer()
+  clearTimeout(copiedTimer)
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('pagehide', onPageHide)
   if (live.value) void api.live(false).catch(() => {})
@@ -127,16 +259,18 @@ async function clear() {
     confirmText: '清空',
     danger: true,
   })
-  if (!ok) return
+  if (!ok || disposed) return
   clearing.value = true
   try {
     await api.clearEvents()
+    if (disposed) return
     await loadLive()
+    if (disposed) return
     push('实时调试记录已清空', 'success')
   } catch (e) {
-    push(`清空失败：${(e as Error).message}`, 'error')
+    if (!disposed) push(`清空失败：${(e as Error).message}`, 'error')
   } finally {
-    clearing.value = false
+    if (!disposed) clearing.value = false
   }
 }
 
@@ -173,7 +307,11 @@ const brokenCount = computed(() => plugins.value.filter((p) => p.error).length)
 const webhookUrl = computed(() => `${location.origin}${status.value?.webhookPath ?? '/webhook'}`)
 /** QQ 开放平台访问不到 *.workers.dev：从默认域名打开面板时，这里显示的地址填了也不通 */
 const onWorkersDev = location.hostname.endsWith('.workers.dev')
-const ago = computed(() => (updatedAt.value ? `${Math.max(0, Math.round((Date.now() - updatedAt.value) / 1000))} 秒前` : ''))
+const ago = computed(() => {
+  if (!updatedAt.value) return ''
+  const sec = Math.max(0, Math.round((now.value - updatedAt.value) / 1000))
+  return sec < 60 ? `${sec} 秒前` : `${Math.floor(sec / 60)} 分钟前`
+})
 
 /** 复制后按钮就地变成「已复制」，1.6 秒后复原 */
 const copied = ref(false)
@@ -181,11 +319,16 @@ let copiedTimer: ReturnType<typeof setTimeout> | undefined
 function copyWebhook() {
   navigator.clipboard.writeText(webhookUrl.value).then(
     () => {
+      if (disposed) return
       copied.value = true
       clearTimeout(copiedTimer)
-      copiedTimer = setTimeout(() => (copied.value = false), 1600)
+      copiedTimer = setTimeout(() => {
+        if (!disposed) copied.value = false
+      }, 1600)
     },
-    () => push('浏览器不让写剪贴板，请手动选中复制', 'warning'),
+    () => {
+      if (!disposed) push('浏览器不让写剪贴板，请手动选中复制', 'warning')
+    },
   )
 }
 </script>

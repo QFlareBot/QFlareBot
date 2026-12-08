@@ -5,8 +5,12 @@ const KEY = 'qqbot.theme'
 const systemDark = matchMedia('(prefers-color-scheme: dark)')
 
 function stored(): Theme | null {
-  const t = localStorage.getItem(KEY)
-  return t === 'light' || t === 'dark' ? t : null
+  try {
+    const t = localStorage.getItem(KEY)
+    return t === 'light' || t === 'dark' ? t : null
+  } catch {
+    return null
+  }
 }
 
 const theme = ref<Theme>(stored() ?? (systemDark.matches ? 'dark' : 'light'))
@@ -28,7 +32,9 @@ export function useTheme() {
     toggle() {
       theme.value = theme.value === 'dark' ? 'light' : 'dark'
       followsSystem.value = false
-      localStorage.setItem(KEY, theme.value)
+      try {
+        localStorage.setItem(KEY, theme.value)
+      } catch {}
       apply()
     },
   }

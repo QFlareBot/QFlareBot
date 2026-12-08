@@ -15,6 +15,7 @@ const BUILD_POLL_MS = 5000
 export function useBuildState() {
   const { refresh } = useStatus()
   const { push } = useToast()
+  let disposed = false
 
   const managed = ref<ManagedPluginsResult | null>(null)
   const managedByName = computed(() => new Map((managed.value?.plugins ?? []).map((p) => [p.name, p])))
@@ -23,8 +24,11 @@ export function useBuildState() {
   /** 拉不到（未绑定 D1、老版本 Worker）就当没有：面板其余部分照常能用 */
   async function refreshManaged(): Promise<void> {
     try {
-      managed.value = await api.managedPlugins()
+      const res = await api.managedPlugins()
+      if (disposed) return
+      managed.value = res
     } catch {
+      if (disposed) return
       managed.value = null
     }
   }
@@ -43,13 +47,15 @@ export function useBuildState() {
     if (!silent) buildsLoading.value = true
     try {
       const res = await api.builds()
+      if (disposed) return
       builds.value = res.builds
       buildsSyncError.value = res.syncError ?? ''
       buildsFetchError.value = ''
     } catch {
+      if (disposed) return
       if (!silent) buildsFetchError.value = '拉取构建记录失败（网络或服务端错误）'
     } finally {
-      if (!silent) buildsLoading.value = false
+      if (!disposed && !silent) buildsLoading.value = false
     }
   }
 
@@ -62,27 +68,63 @@ export function useBuildState() {
     await Promise.all([refresh(), refreshManaged(), buildsOpen.value ? refreshBuilds(true) : Promise.resolve()])
   }
 
-  // —— 有构建在跑就轮询到结束，结束时刷新插件列表（线上换了版本） ——
+  // —— 有构建在跑就串行轮询到结束，结束时刷新插件列表（线上换了版本）；同步凭证异常时停掉自动轮询 ——
   const building = computed(() => !!managed.value?.building || builds.value.some((b) => b.status === 'building'))
-  let timer: ReturnType<typeof setInterval> | null = null
+  const shouldPoll = computed(() => building.value && !buildsSyncError.value)
+  const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
+  let timer: ReturnType<typeof setTimeout> | null = null
+  let polling = false
 
-  /** 拉构建记录会顺带向 Cloudflare 同步状态，所以先拉它、再看对照表 */
+  function clearTimer() {
+    if (timer !== null) {
+      clearTimeout(timer)
+      timer = null
+    }
+  }
+
+  function schedulePoll() {
+    clearTimer()
+    if (disposed || !shouldPoll.value || !visible() || polling) return
+    timer = setTimeout(() => {
+      timer = null
+      void pollTick()
+    }, BUILD_POLL_MS)
+  }
+
+  /** 拉构建记录会顺带向 Cloudflare 同步状态，所以先拉它、再看对照表；完成后才排下一次，防止请求重叠 */
   async function pollTick() {
-    await refreshBuilds(true)
-    await refreshManaged()
+    if (disposed || polling || !shouldPoll.value || !visible()) return
+    polling = true
+    clearTimer()
+    try {
+      await refreshBuilds(true)
+      if (disposed) return
+      await refreshManaged()
+    } finally {
+      polling = false
+      schedulePoll()
+    }
+  }
+
+  function onVisibility() {
+    if (disposed) return
+    if (!visible()) clearTimer()
+    else if (shouldPoll.value) void pollTick()
   }
 
   watch(building, (on, was) => {
-    if (on) timer ??= setInterval(() => void pollTick(), BUILD_POLL_MS)
-    else if (timer) {
-      clearInterval(timer)
-      timer = null
-    }
-    if (was && !on) void refresh()
+    if (was && !on && !disposed) void refresh()
   })
+  watch(shouldPoll, (on) => {
+    if (on) schedulePoll()
+    else clearTimer()
+  })
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
   onMounted(() => void refreshManaged())
   onScopeDispose(() => {
-    if (timer) clearInterval(timer)
+    disposed = true
+    clearTimer()
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
   })
 
   // —— 重新构建：重试失败的构建 ——
@@ -91,13 +133,17 @@ export function useBuildState() {
     rebuilding.value = true
     try {
       await api.triggerBuild()
+      if (disposed) return
       push('已触发重新构建，完成后插件自动上线', 'success')
     } catch (e) {
+      if (disposed) return
       push(`触发构建失败：${(e as Error).message}`, 'error')
     } finally {
-      rebuilding.value = false
+      if (!disposed) rebuilding.value = false
     }
+    if (disposed) return
     await refreshBuilds(!buildsOpen.value)
+    if (disposed) return
     void refreshManaged()
   }
 

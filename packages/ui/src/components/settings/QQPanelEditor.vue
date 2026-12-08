@@ -56,13 +56,18 @@ function rebuild() {
   touched.value = false
 }
 
+let savedSeq = 0
 async function loadSaved() {
+  const seq = ++savedSeq
+  const currentScope = scope.value
   saved.value = undefined
   try {
-    const res = await api.savedQQPanel(scope.value)
+    const res = await api.savedQQPanel(currentScope)
+    if (seq !== savedSeq) return
     saved.value = res.saved
     persist.value = res.persist
   } catch {
+    if (seq !== savedSeq) return
     // 读不到就当没发送过，照样能用
     saved.value = null
   }
@@ -109,6 +114,8 @@ const result = ref<{ ok: boolean; text: string } | null>(null)
 
 /** fromList：按列表发送的才存回去；直接编辑请求体发的不知道对应哪些命令，不存 */
 async function send(body: unknown, fromList = true) {
+  const currentScope = scope.value
+  const snapshot = fromList ? toSaved(items.value) : null
   busy.value = true
   result.value = null
   try {
@@ -118,16 +125,17 @@ async function send(body: unknown, fromList = true) {
       ? { ok: true, text: `已创建${id ? `（面板 ${String(id)}）` : ''}。手机 QQ 里重新进一次会话就能看到` }
       : { ok: false, text: explainPlatformError(res.status, res.data) }
     push(res.ok ? '指令面板已创建' : '创建失败', res.ok ? 'success' : 'error')
-    if (res.ok && fromList) {
-      const snapshot = toSaved(items.value)
-      const stored = await api.saveQQPanel(scope.value, snapshot).catch(() => null)
-      persist.value = stored?.persist ?? persist.value
-      if (stored?.sentAt) saved.value = { items: snapshot, sentAt: stored.sentAt }
-      for (const i of items.value) i.isNew = false
-      added.value = []
-      removed.value = []
+    if (res.ok && snapshot) {
+      const stored = await api.saveQQPanel(currentScope, snapshot).catch(() => null)
+      if (scope.value === currentScope) {
+        persist.value = stored?.persist ?? persist.value
+        if (stored?.sentAt) saved.value = { items: snapshot, sentAt: stored.sentAt }
+        for (const i of items.value) i.isNew = false
+        added.value = []
+        removed.value = []
+      }
     }
-    if (res.ok) void loadPanels()
+    if (res.ok && scope.value === currentScope) void loadPanels()
   } catch (e) {
     result.value = { ok: false, text: (e as Error).message }
   } finally {
@@ -138,20 +146,27 @@ async function send(body: unknown, fromList = true) {
 const panels = ref<PanelSummary[] | null>(null)
 const panelsError = ref('')
 const panelsBusy = ref(false)
+let panelsSeq = 0
 async function loadPanels() {
+  const seq = ++panelsSeq
+  const currentScope = scope.value
   panelsBusy.value = true
   panelsError.value = ''
   try {
-    const res = await api.qqPanels(scope.value)
+    const res = await api.qqPanels(currentScope)
+    if (seq !== panelsSeq) return
     if (res.ok) panels.value = summarizePanels(res.data)
     else panelsError.value = explainPlatformError(res.status, res.data)
   } catch (e) {
+    if (seq !== panelsSeq) return
     panelsError.value = (e as Error).message
   } finally {
-    panelsBusy.value = false
+    if (seq === panelsSeq) panelsBusy.value = false
   }
 }
 watch(scope, () => {
+  panelsSeq += 1
+  panelsBusy.value = false
   panels.value = null
   panelsError.value = ''
 })

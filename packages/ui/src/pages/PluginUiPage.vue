@@ -98,7 +98,11 @@ function mount() {
       return (await api.bridgeToken(name)).token
     },
     onToast: (level, message) => push(message, level),
-    onNavigate: (to) => void router.push(to),
+    onNavigate: (to) => {
+      if (typeof to === 'string' && to.startsWith('/') && !to.startsWith('//')) {
+        void router.push(to).catch(() => {})
+      }
+    },
     onTitle: (t) => (title.value = t),
     onDirtyChange: (value) => (dirty.value = value),
   })
@@ -130,6 +134,7 @@ onBeforeUnmount(() => {
         :src="src"
         :title="plugin.ui?.title ?? plugin.displayName"
         sandbox="allow-scripts allow-forms allow-popups allow-downloads"
+        referrerpolicy="no-referrer"
         class="block min-h-0 w-full flex-1 rounded-lg border border-border bg-surface"
       />
     </template>

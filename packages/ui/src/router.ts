@@ -1,5 +1,13 @@
 import { createRouter, createWebHashHistory } from 'vue-router'
+import AppShell from './components/AppShell.vue'
 import { useAuth } from './composables/useAuth.js'
+import AddPluginPage from './pages/AddPluginPage.vue'
+import DebugPage from './pages/DebugPage.vue'
+import LoginPage from './pages/LoginPage.vue'
+import OverviewPage from './pages/OverviewPage.vue'
+import PluginsPage from './pages/PluginsPage.vue'
+import PluginUiPage from './pages/PluginUiPage.vue'
+import StoragePage from './pages/StoragePage.vue'
 
 /** hash 路由：与 Worker 的保留路径（/webhook、/admin、/p）互不干扰，且不需要 SPA 回退 */
 export const router = createRouter({
@@ -9,20 +17,22 @@ export const router = createRouter({
   scrollBehavior: (to, from, saved) =>
     to.path === from.path && !saved ? false : new Promise((resolve) => setTimeout(() => resolve(saved ?? { top: 0 }), 160)),
   routes: [
-    { path: '/login', component: () => import('./pages/LoginPage.vue'), meta: { public: true } },
+    { path: '/login', component: LoginPage, meta: { public: true } },
     {
       path: '/',
-      component: () => import('./components/AppShell.vue'),
+      component: AppShell,
       children: [
-        { path: '', component: () => import('./pages/OverviewPage.vue') },
-        { path: 'plugins', component: () => import('./pages/PluginsPage.vue') },
+        { path: '', component: OverviewPage },
+        { path: 'plugins', component: PluginsPage },
+        // 含完整 SchemaForm，体积较大，按需加载
         { path: 'plugins/:name', component: () => import('./pages/PluginDetailPage.vue') },
         // 「添加插件」（插件市场 + 仓库链接）。不放在 plugins/ 下面：会和同名插件的详情页撞路由；
         // 路径保持 /market，文档站的「安装」按钮跳的是 /#/market?install=a,b
-        { path: 'market', component: () => import('./pages/AddPluginPage.vue') },
-        { path: 'plugin-ui/:name', component: () => import('./pages/PluginUiPage.vue'), meta: { embeddedPage: true } },
-        { path: 'storage', component: () => import('./pages/StoragePage.vue') },
-        { path: 'debug', component: () => import('./pages/DebugPage.vue') },
+        { path: 'market', component: AddPluginPage },
+        { path: 'plugin-ui/:name', component: PluginUiPage, meta: { embeddedPage: true } },
+        { path: 'storage', component: StoragePage },
+        { path: 'debug', component: DebugPage },
+        // 含 uqr 与 QQ 面板/菜单编辑器，体积较大，按需加载
         { path: 'settings', component: () => import('./pages/SettingsPage.vue') },
       ],
     },

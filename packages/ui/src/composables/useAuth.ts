@@ -1,5 +1,6 @@
 import { computed, ref } from 'vue'
 import { api, session, setUnauthorizedHandler } from '../api/client.js'
+import { resetStatus } from './useStatus.js'
 
 const token = ref(session.get())
 
@@ -14,6 +15,7 @@ export function useAuth() {
     logout() {
       session.clear()
       token.value = null
+      resetStatus()
     },
   }
 }
@@ -22,6 +24,7 @@ export function useAuth() {
 export function installAuthHandler(onLogout: () => void): void {
   setUnauthorizedHandler(() => {
     token.value = null
+    resetStatus()
     onLogout()
   })
 }

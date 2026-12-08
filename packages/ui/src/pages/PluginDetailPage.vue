@@ -27,11 +27,13 @@ const { push } = useToast()
 const plugin = computed(() => pluginByName(String(route.params.name)))
 
 async function toggle(enabled: boolean) {
-  if (!plugin.value) return
-  patchLocal(plugin.value.name, { enabled })
+  const name = plugin.value?.name
+  if (!name) return
+  patchLocal(name, { enabled })
   try {
-    await api.patchPlugin(plugin.value.name, { enabled })
+    await api.patchPlugin(name, { enabled })
   } catch (e) {
+    patchLocal(name, { enabled: !enabled })
     push(`操作失败：${(e as Error).message}`, 'error')
   } finally {
     void refresh()

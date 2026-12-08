@@ -77,30 +77,108 @@ export async function resolveSource(raw: string): Promise<{ source: string; noti
   return { source, notice: `链接指定了分支 ${branch}：这次装的是它的最新提交，但以后检查更新、一键更新都会跟${follows}走，不会跟 ${branch}` }
 }
 
-/** 仓库默认分支；查不到返回 null——不挡安装，只影响提醒措辞 */
-async function defaultBranchOf(owner: string, repo: string): Promise<string | null> {
-  try {
-    const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, { headers: { accept: 'application/vnd.github+json' } })
-    if (!res.ok) return null
-    const data = (await res.json()) as { default_branch?: unknown }
-    return typeof data.default_branch === 'string' ? data.default_branch : null
-  } catch {
-    return null
-  }
+const CACHE_TTL_MS = 60_000
+const FETCH_TIMEOUT_MS = 10_000
+
+interface CacheEntry<T> {
+  value: T
+  expiresAt: number
 }
 
-/** 分支、tag、短 sha → 40 位 commit sha（GitHub 的 commits/{ref} 三种都认） */
-async function resolveSha(owner: string, repo: string, ref: string): Promise<string> {
-  const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/commits/${encodeURIComponent(ref)}`, {
-    headers: { accept: 'application/vnd.github+json' },
-  })
-  if (!res.ok) {
-    const what = ref === 'HEAD' ? '默认分支' : HEX_REF.test(ref) ? `提交或分支 ${ref} ` : `分支 ${ref} `
-    throw new Error(`解析${what}的最新 commit 失败（HTTP ${res.status}）：仓库或分支不存在，或是私有仓库（只支持公开的 GitHub 仓库）`)
+const defaultBranchCache = new Map<string, CacheEntry<string>>()
+const defaultBranchInflight = new Map<string, Promise<string | null>>()
+const shaCache = new Map<string, CacheEntry<string>>()
+const shaInflight = new Map<string, Promise<string>>()
+let cacheEpoch = 0
+
+/** 清空内存缓存（主要用于测试隔离） */
+export function clearGitSourceCache(): void {
+  cacheEpoch += 1
+  defaultBranchCache.clear()
+  defaultBranchInflight.clear()
+  shaCache.clear()
+  shaInflight.clear()
+}
+
+function readCache<T>(cache: Map<string, CacheEntry<T>>, key: string): T | undefined {
+  const entry = cache.get(key)
+  if (!entry) return undefined
+  if (entry.expiresAt <= Date.now()) {
+    cache.delete(key)
+    return undefined
   }
-  const data = (await res.json()) as { sha?: unknown }
-  if (typeof data.sha !== 'string' || !FULL_SHA.test(data.sha)) throw new Error('GitHub 响应缺少 sha')
-  return data.sha.toLowerCase()
+  return entry.value
+}
+
+/** 仓库默认分支；查不到返回 null——不挡安装，只影响提醒措辞。同仓库 60 秒内与并发请求复用一次 */
+async function defaultBranchOf(owner: string, repo: string): Promise<string | null> {
+  const key = `${owner.toLowerCase()}/${repo.toLowerCase()}`
+  const hit = readCache(defaultBranchCache, key)
+  if (hit !== undefined) return hit
+  const existing = defaultBranchInflight.get(key)
+  if (existing) return existing
+  const epoch = cacheEpoch
+  const task = (async () => {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${owner}/${repo}`, {
+        headers: { accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      })
+      if (!res.ok) return null
+      const data = (await res.json()) as { default_branch?: unknown }
+      if (typeof data.default_branch !== 'string') return null
+      if (epoch === cacheEpoch) {
+        defaultBranchCache.set(key, { value: data.default_branch, expiresAt: Date.now() + CACHE_TTL_MS })
+      }
+      return data.default_branch
+    } catch {
+      return null
+    } finally {
+      if (epoch === cacheEpoch) defaultBranchInflight.delete(key)
+    }
+  })()
+  defaultBranchInflight.set(key, task)
+  return task
+}
+
+/** 分支、tag、短 sha → 40 位 commit sha（GitHub 的 commits/{ref} 三种都认）；同 ref 60 秒内与并发复用一次 */
+async function resolveSha(owner: string, repo: string, ref: string): Promise<string> {
+  const key = `${owner.toLowerCase()}/${repo.toLowerCase()}@${ref}`
+  const hit = readCache(shaCache, key)
+  if (hit !== undefined) return hit
+  const existing = shaInflight.get(key)
+  if (existing) return existing
+  const epoch = cacheEpoch
+  const task = (async () => {
+    try {
+      const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/commits/${encodeURIComponent(ref)}`, {
+        headers: { accept: 'application/vnd.github+json' },
+        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      })
+      if (!res.ok) {
+        if (res.status === 403 || res.status === 429) {
+          const body = (await res.json().catch(() => ({}))) as { message?: unknown }
+          const msg = typeof body.message === 'string' ? body.message : ''
+          if (res.status === 429 || res.headers.get('x-ratelimit-remaining') === '0' || /rate limit/i.test(msg)) {
+            throw new Error(`GitHub API 请求频率超限（HTTP ${res.status}）：当前 IP 的匿名额度已用完，请稍后重试，或直接粘贴带完整 40 位 commit 的 git: 来源`)
+          }
+        }
+        const what = ref === 'HEAD' ? '默认分支' : HEX_REF.test(ref) ? `提交或分支 ${ref} ` : `分支 ${ref} `
+        throw new Error(`解析${what}的最新 commit 失败（HTTP ${res.status}）：仓库或分支不存在，或是私有仓库（只支持公开的 GitHub 仓库）`)
+      }
+      const data = (await res.json()) as { sha?: unknown }
+      if (typeof data.sha !== 'string' || !FULL_SHA.test(data.sha)) throw new Error('GitHub 响应缺少 sha')
+      const sha = data.sha.toLowerCase()
+      if (epoch === cacheEpoch) {
+        shaCache.set(key, { value: sha, expiresAt: Date.now() + CACHE_TTL_MS })
+      }
+      return sha
+    } finally {
+      if (epoch === cacheEpoch) shaInflight.delete(key)
+    }
+  })()
+  shaInflight.set(key, task)
+  return task
 }
 
 /** 最多同时 limit 个：每一项都要打 GitHub，一下全发出去没必要 */

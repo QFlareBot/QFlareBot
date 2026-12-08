@@ -1,16 +1,16 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { parseSource, resolveSource } from './gitSource.js'
+import { clearGitSourceCache, parseSource, resolveSource } from './gitSource.js'
 
 const SHA = 'abc1234' + '0'.repeat(33)
 const OTHER_SHA = '9'.repeat(40)
 
 /** 按地址回放 GitHub API：commits/{ref} → sha，repos/{o}/{r} → 默认分支 */
 function stubGitHub(commits: Record<string, string>, defaultBranch = 'main') {
-  const calls: string[] = []
+  const calls: { url: string; init?: RequestInit }[] = []
   vi.stubGlobal(
     'fetch',
-    vi.fn(async (url: string) => {
-      calls.push(url)
+    vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, init })
       const commit = /\/commits\/([^/]+)$/.exec(url)
       if (commit) {
         const sha = commits[decodeURIComponent(commit[1]!)]
@@ -23,6 +23,8 @@ function stubGitHub(commits: Record<string, string>, defaultBranch = 'main') {
 }
 
 afterEach(() => {
+  clearGitSourceCache()
+  vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
@@ -73,7 +75,8 @@ describe('resolveSource', () => {
   it('没写分支跟 HEAD；写的就是默认分支不提醒', async () => {
     const calls = stubGitHub({ HEAD: SHA, main: SHA })
     await expect(resolveSource('https://github.com/o/r.git/')).resolves.toEqual({ source: `git:o/r@${SHA}` })
-    expect(calls[0]).toBe('https://api.github.com/repos/o/r/commits/HEAD')
+    expect(calls[0]?.url).toBe('https://api.github.com/repos/o/r/commits/HEAD')
+    expect(calls[0]?.init?.signal).toBeInstanceOf(AbortSignal)
     await expect(resolveSource('https://github.com/o/r/tree/main/plugins/foo?tab=readme')).resolves.toEqual({
       source: `git:o/r@${SHA}#plugins/foo`,
     })
@@ -82,5 +85,64 @@ describe('resolveSource', () => {
   it('解析失败说清楚是哪个 ref', async () => {
     stubGitHub({})
     await expect(resolveSource('https://github.com/o/r/tree/abc1234')).rejects.toThrow(/提交或分支 abc1234/)
+  })
+
+  it('同仓库与 ref 在 60 秒内复用缓存，并合并并发在途请求', async () => {
+    vi.useFakeTimers()
+    const calls = stubGitHub({ main: SHA })
+    // 并发解析同一 monorepo 下两个子目录：只各发 1 次 commits 与 repos 请求
+    const [a, b] = await Promise.all([
+      resolveSource('https://github.com/O/R/tree/main/plugins/a'),
+      resolveSource('https://github.com/o/r/tree/main/plugins/b'),
+    ])
+    expect(a).toEqual({ source: `git:O/R@${SHA}#plugins/a` })
+    expect(b).toEqual({ source: `git:o/r@${SHA}#plugins/b` })
+    expect(calls).toHaveLength(2)
+
+    // 60 秒内再次请求直接命中缓存
+    await expect(resolveSource('https://github.com/o/r/tree/main/plugins/c')).resolves.toEqual({
+      source: `git:o/r@${SHA}#plugins/c`,
+    })
+    expect(calls).toHaveLength(2)
+
+    // 超过 60 秒后重新向 GitHub 拉取
+    vi.advanceTimersByTime(60_001)
+    await resolveSource('https://github.com/o/r/tree/main/plugins/d')
+    expect(calls).toHaveLength(4)
+  })
+
+  it('失败的请求不缓存，重试会重新发起 fetch', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(new Response('{}', { status: 500 }))
+      .mockResolvedValueOnce(Response.json({ sha: SHA }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(resolveSource('o/r')).rejects.toThrow(/HTTP 500/)
+    await expect(resolveSource('o/r')).resolves.toEqual({ source: `git:o/r@${SHA}` })
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+
+  it('HTTP 403 命中限流头或限流消息时提示频率超限，不误报私有仓库', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ message: 'Forbidden' }), { status: 403, headers: { 'x-ratelimit-remaining': '0' } })),
+    )
+    await expect(resolveSource('o/r')).rejects.toThrow(/频率超限/)
+    await expect(resolveSource('o/r')).rejects.not.toThrow(/私有仓库/)
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ message: 'API rate limit exceeded for 1.2.3.4' }), { status: 403 })),
+    )
+    await expect(resolveSource('o/r')).rejects.toThrow(/频率超限/)
+  })
+
+  it('普通 HTTP 403（非限流）仍提示仓库或权限问题', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ message: 'Repository access blocked' }), { status: 403, headers: { 'x-ratelimit-remaining': '59' } })),
+    )
+    await expect(resolveSource('o/r')).rejects.toThrow(/私有仓库/)
   })
 })
