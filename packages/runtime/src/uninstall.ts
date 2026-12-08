@@ -22,6 +22,7 @@ import {
 } from './manifestStore.js'
 import {
   clearInstallMarker,
+  CRON_KV_PURGE_BATCH,
   describeRemaining,
   knownPluginNames,
   purgeComplete,
@@ -177,6 +178,38 @@ async function dropPluginState(env: RuntimeEnv, name: string): Promise<void> {
   await writeSnapshot(env, next)
 }
 
+/** 触发配额/限流或连续失败后的 isolate 退避时长（30 分钟），避免每分钟空转消耗 KV list 配额 */
+export const CLEANUP_BACKOFF_MS = 30 * 60_000
+/** 连续多少轮非配额失败（且无任何进展）后触发退避 */
+const CLEANUP_FAILURE_THRESHOLD = 3
+/** 配额 / 限流类错误：命中即立刻退避 30 分钟，停止本轮剩余清理 */
+const QUOTA_ERROR_RE = /\b429\b|quota|too many|rate[\s-]*limit|limit/i
+
+interface CleanupBackoffState {
+  backoffUntil: number
+  consecutiveFailures: number
+}
+
+let cleanupBackoff = new WeakMap<D1Database, CleanupBackoffState>()
+
+/** 测试用：清掉卸载收尾的 isolate 退避状态 */
+export function resetCleanupBackoff(): void {
+  cleanupBackoff = new WeakMap()
+}
+
+function isQuotaError(err: unknown): boolean {
+  if (err && typeof err === 'object' && 'status' in err && (err as { status?: unknown }).status === 429) return true
+  const msg = err instanceof Error ? err.message : String(err)
+  return QUOTA_ERROR_RE.test(msg)
+}
+
+function recordCleanupFailure(db: D1Database, now: number, quota: boolean): void {
+  const prev = cleanupBackoff.get(db)
+  const consecutiveFailures = (prev?.consecutiveFailures ?? 0) + 1
+  const backoffUntil = quota || consecutiveFailures >= CLEANUP_FAILURE_THRESHOLD ? now + CLEANUP_BACKOFF_MS : 0
+  cleanupBackoff.set(db, { backoffUntil, consecutiveFailures })
+}
+
 /**
  * 卸载的后半段，由 Cron 调用：等插件真的不在这份部署里了，再删一遍 onInstall 标记，按需再清一遍数据。
  *
@@ -184,22 +217,34 @@ async function dropPluginState(env: RuntimeEnv, name: string): Promise<void> {
  * 把表建回来、把标记写回去，以后重装时 onInstall 就静默不跑了。在旧代码没机会再动之后收尾，
  * 这两件事才靠得住。插件还在部署里（重建没完成、构建失败）就等下一次；清数据还会连快照里的配置一起清。
  *
- * 清数据一次只删一批（见 purge.ts），没删完就留着这一行，下一分钟接着删；每次 Cron 最多清一个插件的数据——
- * 一批的操作数是按单次调用的上限估的，两个插件一起删就可能超。每项单独接住错误，一个失败不挡别的。
+ * 清数据一次只删一批（Cron 用更小的 CRON_KV_PURGE_BATCH，避免几分钟就把免费版每天 1000 次 KV 删额耗尽），
+ * 没删完就留着这一行，下一分钟接着删；每次 Cron 最多清一个插件的数据。遇配额/限流错误或连续失败时在 isolate
+ * 内存退避 30 分钟（不额外写 KV），避免每分钟继续翻 20 页 KV.list 耗尽额度。
  *
  * 另一种就绪：D1 里装过一份与仓库内置插件同名的覆盖，卸掉之后内置的回来了（注册表里是 repo 来源、D1 清单里已经没有它）。
  * 这时插件永远「在部署里」，按老规则这一行永远等不到。数据现在归正在运行的内置插件，一样都不清；
  * 只再删一次标记——覆盖那一份的代码交接时可能写过它，而 onInstall 本来就要求幂等，让内置的重跑一遍无害。
  */
-export async function processPendingCleanups(scope: Pick<RequestScope, 'env'>, deps: AdminDeps): Promise<void> {
+export async function processPendingCleanups(
+  scope: Pick<RequestScope, 'env'>,
+  deps: AdminDeps,
+  scheduledTime = Date.now(),
+): Promise<void> {
   const db = scope.env.DB
   if (!db) return
+  const now = typeof scheduledTime === 'number' && Number.isFinite(scheduledTime) ? scheduledTime : Date.now()
+  const backoff = cleanupBackoff.get(db)
+  if (backoff && now < backoff.backoffUntil) return
+
   type Ready = PendingCleanup & { builtinBack: boolean }
   let pending: PendingCleanup[]
   let ready: Ready[]
   try {
     pending = await listPendingCleanups(db)
-    if (pending.length === 0) return
+    if (pending.length === 0) {
+      cleanupBackoff.delete(db)
+      return
+    }
     const builtin = pending.filter((c) => deps.registry.get(c.name)?.origin?.from === 'repo')
     // 只有碰上内置插件时才需要读 D1 清单
     const inD1 = builtin.length > 0 ? new Set((await listManifestPlugins(db)).map((p) => p.name)) : new Set<string>()
@@ -209,6 +254,7 @@ export async function processPendingCleanups(scope: Pick<RequestScope, 'env'>, d
       return live.origin?.from === 'repo' && !inD1.has(c.name) ? [{ ...c, builtinBack: true }] : []
     })
   } catch (err) {
+    recordCleanupFailure(db, now, isQuotaError(err))
     deps.logger.warn('卸载收尾失败，下次定时任务再试', { error: err instanceof Error ? err.message : String(err) })
     return
   }
@@ -224,25 +270,31 @@ export async function processPendingCleanups(scope: Pick<RequestScope, 'env'>, d
       for (const c of pending) known.add(c.name)
     }
   } catch (err) {
+    recordCleanupFailure(db, now, isQuotaError(err))
     deps.logger.warn('卸载收尾失败，下次定时任务再试', { error: err instanceof Error ? err.message : String(err) })
     return
   }
 
   let purgedOne = false
+  let hadProgress = false
+  let hadError = false
+  let hitQuota = false
   for (const c of ready) {
     try {
       if (c.builtinBack) {
         await clearInstallMarker(c.name, scope.env)
         await removePendingCleanup(db, c.name)
+        hadProgress = true
         deps.logger.info('卸载收尾完成：内置插件已回来，只删了标记、没清数据', { plugin: c.name })
         continue
       }
       if (c.purge) {
         if (purgedOne || !known) continue
         await clearInstallMarker(c.name, scope.env)
-        const report = await purgePluginData(c.name, scope.env, known)
+        const report = await purgePluginData(c.name, scope.env, known, { kvBatchLimit: CRON_KV_PURGE_BATCH })
         // 删成了才占掉这一轮的名额：抛错的那个不该一直挡着后面的
         purgedOne = true
+        hadProgress = true
         if (!purgeComplete(report)) {
           deps.logger.info('卸载收尾：数据还没清完，下一分钟接着清', { plugin: c.name, remaining: describeRemaining(report) })
           continue
@@ -252,10 +304,28 @@ export async function processPendingCleanups(scope: Pick<RequestScope, 'env'>, d
         await clearInstallMarker(c.name, scope.env)
       }
       await removePendingCleanup(db, c.name)
+      hadProgress = true
       deps.logger.info('卸载收尾完成', { plugin: c.name, purge: c.purge })
     } catch (err) {
+      hadError = true
+      if (isQuotaError(err)) {
+        hitQuota = true
+        deps.logger.warn('卸载收尾触发配额或限流保护，30 分钟后再试', {
+          plugin: c.name,
+          error: err instanceof Error ? err.message : String(err),
+        })
+        break
+      }
       deps.logger.warn('卸载收尾失败，下次定时任务再试', { plugin: c.name, error: err instanceof Error ? err.message : String(err) })
     }
+  }
+
+  if (hitQuota) {
+    recordCleanupFailure(db, now, true)
+  } else if (hadProgress) {
+    cleanupBackoff.delete(db)
+  } else if (hadError) {
+    recordCleanupFailure(db, now, false)
   }
 }
 

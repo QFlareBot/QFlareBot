@@ -1,6 +1,6 @@
 import type { Logger } from '@qqbot/sdk'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { clearEvents, listEvents, LIVE_SLOTS, recordEvent, resetEventsSchema, setLiveDebug, type RecordInput } from './events.js'
+import { clearEvents, listEvents, LIVE_SLOTS, LIVE_STATE_TTL_MS, recordEvent, resetEventsSchema, setLiveDebug, type RecordInput } from './events.js'
 import { createD1, createKV } from './testing/mocks.js'
 import type { RuntimeEnv } from './types.js'
 
@@ -96,5 +96,70 @@ describe('实时调试记录', () => {
     resetEventsSchema()
     await listEvents(env)
     expect(execSpy).toHaveBeenCalledTimes(2)
+  })
+
+  it('关闭态负缓存且不触发冷启动 DDL：TTL 内零 D1 查询，过期后重新探测', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(1_000_000)
+      const env = envWithD1()
+      const execSpy = vi.spyOn(env.DB, 'exec')
+      const batchSpy = vi.spyOn(env.DB, 'batch')
+
+      // 首次探测发现未开启：不建表（零 exec），命中 1 次 batch 后进入负缓存
+      await recordEvent(env, input('e1'), logger)
+      expect(execSpy).not.toHaveBeenCalled()
+      expect(batchSpy).toHaveBeenCalledTimes(1)
+
+      // TTL 内连续事件：0 D1 查询
+      vi.advanceTimersByTime(LIVE_STATE_TTL_MS - 1)
+      await recordEvent(env, input('e2'), logger)
+      expect(batchSpy).toHaveBeenCalledTimes(1)
+
+      // 超过 TTL 且外部（如别的 isolate）已打开实时调试：重新探测并写入
+      vi.advanceTimersByTime(1)
+      env.DB.live.until = Date.now() + 60_000
+      await recordEvent(env, input('e3'), logger)
+      expect(batchSpy).toHaveBeenCalledTimes(2)
+      expect((await listEvents(env)).map((e) => e.id)).toEqual(['e3'])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('表尚未建立时（no such table）静默按关闭处理并负缓存，不打 warn 也不建表', async () => {
+    const env = envWithD1()
+    const warn = vi.fn()
+    const spyLogger = { debug() {}, info() {}, warn, error() {} } as unknown as Logger
+    const execSpy = vi.spyOn(env.DB, 'exec')
+    const batchSpy = vi.spyOn(env.DB, 'batch').mockRejectedValue(new Error('D1_ERROR: no such table: rt_live_debug: SQLITE_ERROR'))
+
+    await recordEvent(env, input('e1'), spyLogger)
+    await recordEvent(env, input('e2'), spyLogger)
+
+    expect(execSpy).not.toHaveBeenCalled()
+    expect(warn).not.toHaveBeenCalled()
+    expect(batchSpy).toHaveBeenCalledTimes(1)
+  })
+
+  it('同 isolate 调 setLiveDebug 立即生效：打开立刻清负缓存，关闭立刻零 D1 查询', async () => {
+    const env = envWithD1()
+    const batchSpy = vi.spyOn(env.DB, 'batch')
+
+    // 先触发负缓存
+    await recordEvent(env, input('e0'), logger)
+    expect(batchSpy).toHaveBeenCalledTimes(1)
+
+    // 立即打开：不等 5s，马上写进 D1
+    await setLiveDebug(env, true)
+    await recordEvent(env, input('e1'), logger)
+    expect(batchSpy).toHaveBeenCalledTimes(2)
+    expect((await listEvents(env)).map((e) => e.id)).toEqual(['e1'])
+
+    // 立即关闭：接下来的事件零 D1 查询
+    await setLiveDebug(env, false)
+    await recordEvent(env, input('e2'), logger)
+    expect(batchSpy).toHaveBeenCalledTimes(2)
+    expect((await listEvents(env)).map((e) => e.id)).toEqual(['e1'])
   })
 })

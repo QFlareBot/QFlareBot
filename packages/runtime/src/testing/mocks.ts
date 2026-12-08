@@ -197,10 +197,14 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
   const alters: string[] = []
 
   const writes: string[] = []
+  const parseIdent = (quoted?: string, bare?: string) => (quoted !== undefined ? quoted.replace(/""/g, '"') : bare!)
+  const COUNT_SQL_RE = /^SELECT COUNT\(\*\) AS n FROM (?:"((?:[^"]|"")+)"|(\w+))$/
+  const DROP_SQL_RE = /^DROP TABLE IF EXISTS (?:"((?:[^"]|"")+)"|(\w+))$/
 
   const prepare = (sql: string) => {
     let params: unknown[] = []
     const stmt = {
+      sql,
       bind(...p: unknown[]) {
         params = p
         return stmt
@@ -332,6 +336,10 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
         throw new Error(`fake D1 不支持：${sql}`)
       },
       async all<T>() {
+        const count = COUNT_SQL_RE.exec(sql)
+        if (count) {
+          return { results: [{ n: tables.get(parseIdent(count[1], count[2])) ?? 0 }] } as { results: T[] }
+        }
         if (sql.startsWith('PRAGMA table_info(rt_manifest_plugins)')) {
           return { results: [...pluginColumns].map((name) => ({ name })) } as { results: T[] }
         }
@@ -368,8 +376,8 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
         throw new Error(`fake D1 不支持：${sql}`)
       },
       async first<T>() {
-        const count = /^SELECT COUNT\(\*\) AS n FROM (\w+)$/.exec(sql)
-        if (count) return { n: tables.get(count[1]!) ?? 0 } as T
+        const count = COUNT_SQL_RE.exec(sql)
+        if (count) return { n: tables.get(parseIdent(count[1], count[2])) ?? 0 } as T
         if (sql.includes("FROM rt_installs WHERE action = 'build' AND build_uuid = ?")) {
           const matches = [...installs.values()].filter((r) => r.action === 'build' && r.build_uuid === params[0])
           return (matches.sort((a, b) => (b.ts as number) - (a.ts as number))[0] ?? null) as T | null
@@ -394,9 +402,9 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
     writes,
     prepare,
     async exec(sql: string) {
-      const drop = /^DROP TABLE IF EXISTS (\w+)$/.exec(sql)
+      const drop = DROP_SQL_RE.exec(sql)
       if (drop) {
-        tables.delete(drop[1]!)
+        tables.delete(parseIdent(drop[1], drop[2]))
         return { count: 1, duration: 0 }
       }
       const alter = /^ALTER TABLE rt_manifest_plugins ADD COLUMN (\w+) \w+$/.exec(sql)
@@ -409,11 +417,17 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
       }
       return { count: 0, duration: 0 }
     },
-    // 真 D1 的 batch 在一个事务里按顺序执行每条语句；这里同样逐条 run，
-    // 否则「只走 batch 的写入」在测试里会静默消失（退役 DO 类就踩过）
-    async batch(statements: Array<{ run(): Promise<unknown> }>) {
+    // 真 D1 的 batch 在一个事务里按顺序执行每条语句：SELECT 返回 { results, success, meta }，写语句走 run()
+    async batch(statements: Array<{ sql?: string; all?: () => Promise<{ results: unknown[] }>; run(): Promise<unknown> }>) {
       const results = []
-      for (const statement of statements) results.push(await statement.run())
+      for (const statement of statements) {
+        if (statement.sql && /^\s*(?:SELECT|PRAGMA)\b/i.test(statement.sql) && statement.all) {
+          const out = await statement.all()
+          results.push({ ...out, success: true, meta: { changes: 0 } })
+        } else {
+          results.push(await statement.run())
+        }
+      }
       return results
     },
     dump: async () => new ArrayBuffer(0),

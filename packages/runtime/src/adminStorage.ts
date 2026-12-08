@@ -25,7 +25,7 @@ export async function storageReport(scope: RequestScope, deps: AdminDeps): Promi
   const known = await knownPluginNames(scope.env, deps.registry)
   for (const name of active) known.add(name)
 
-  const { usage, unattributedTables } = await collectUsage(scope.env, [...known])
+  const { usage, unattributedTables, truncated } = await collectUsage(scope.env, [...known])
   const all = [...usage.values()].sort((a, b) => a.plugin.localeCompare(b.plugin))
   const nonEmpty = (u: StorageUsage): boolean => u.kvKeys > 0 || u.tables.length > 0 || u.r2Objects > 0
 
@@ -35,6 +35,7 @@ export async function storageReport(scope: RequestScope, deps: AdminDeps): Promi
     plugins: all.filter((u) => active.has(u.plugin)),
     orphans: all.filter((u) => !active.has(u.plugin) && nonEmpty(u)),
     unattributedTables,
+    ...(truncated ? { truncated } : {}),
   })
 }
 

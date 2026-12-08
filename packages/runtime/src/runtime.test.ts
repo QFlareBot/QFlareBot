@@ -613,6 +613,79 @@ describe('scheduled', () => {
     )
     expect(order).toEqual(['provider:install', 'provider:boot', 'provider:factory', 'svc:called'])
   })
+
+  it('独立插件的定时任务并发执行，慢插件不会阻塞其他插件', async () => {
+    const events: string[] = []
+    const gate = Promise.withResolvers<void>()
+    const slow = definePlugin({
+      name: 'slow-cron',
+      version: '1.0.0',
+      cron: [
+        {
+          name: 'slow-job',
+          cron: '* * * * *',
+          async handler() {
+            events.push('slow:start')
+            await gate.promise
+            events.push('slow:end')
+          },
+        },
+      ],
+    })
+    const fast = definePlugin({
+      name: 'fast-cron',
+      version: '1.0.0',
+      cron: [
+        {
+          name: 'fast-job',
+          cron: '* * * * *',
+          async handler() {
+            events.push('fast:run')
+            gate.resolve()
+          },
+        },
+      ],
+    })
+    const runtime = createRuntime({ plugins: [slow, fast] })
+    await runtime.scheduled!(
+      { scheduledTime: Date.UTC(2026, 8, 18, 9, 0), cron: '* * * * *', noRetry() {} } as ScheduledController,
+      createEnv(),
+      createExecutionContext(),
+    )
+    expect(events).toEqual(['slow:start', 'fast:run', 'slow:end'])
+  })
+
+  it('单个插件定时任务抛错不影响其他插件并发完成，安全模式下跳过所有插件定时任务', async () => {
+    const ran: string[] = []
+    const bad = definePlugin({
+      name: 'bad-cron',
+      version: '1.0.0',
+      cron: [{ name: 'fail', cron: '* * * * *', async handler() { throw new Error('cron boom') } }],
+    })
+    const good = definePlugin({
+      name: 'good-cron',
+      version: '1.0.0',
+      cron: [{ name: 'ok', cron: '* * * * *', async handler() { ran.push('good') } }],
+    })
+    const runtime = createRuntime({ plugins: [bad, good] })
+    await runtime.scheduled!(
+      { scheduledTime: Date.UTC(2026, 8, 18, 9, 0), cron: '* * * * *', noRetry() {} } as ScheduledController,
+      createEnv(),
+      createExecutionContext(),
+    )
+    expect(ran).toEqual(['good'])
+
+    ran.length = 0
+    const safeEnv = createEnv()
+    safeEnv.KV.store.set('rt:snapshot', JSON.stringify({ revision: 1, plugins: {}, safeMode: true }))
+    resetSnapshotCache()
+    await runtime.scheduled!(
+      { scheduledTime: Date.UTC(2026, 8, 18, 9, 0), cron: '* * * * *', noRetry() {} } as ScheduledController,
+      safeEnv,
+      createExecutionContext(),
+    )
+    expect(ran).toEqual([])
+  })
 })
 
 describe('cronMatches', () => {

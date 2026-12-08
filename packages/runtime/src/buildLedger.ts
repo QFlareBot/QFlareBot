@@ -14,7 +14,6 @@ import {
   updateInstallByBuildUuid,
   type InstallRecord,
 } from './manifestStore.js'
-import { Keys } from './store.js'
 import type { RequestScope } from './scope.js'
 import type { AdminDeps } from './admin.js'
 
@@ -159,33 +158,35 @@ async function settleStaleRecords(db: D1Database, rows: InstallRecord[]): Promis
   }
 }
 
-/** 两次自动同步之间的最短间隔：cron 每分钟都会来，构建通常跑几分钟，没必要每分钟问一次 */
-const LEDGER_SYNC_INTERVAL_MS = 3 * 60 * 1000
+/** 每隔几分钟由 Cron 查一次构建账本：cron 每分钟都会来，按计划时刻取模节流，零 KV 读写并省掉 2/3 空闲 D1 查询 */
+const LEDGER_SYNC_EVERY_MINUTES = 3
 
 /**
- * Cron 里的账本同步。只有账本里真有「要问 Cloudflare」的记录才会走到网络，
- * 并用 KV 时间戳节流——否则每分钟一次 cron 会把 Builds API 打成 1440 次/天。
+ * Cron 里的账本同步。按 scheduledTime 每 3 分钟执行一次（Math.floor(scheduledTime / 60_000) % 3 === 0），
+ * 不再往 KV 写节流时间戳（0 KV 读/写），空闲时也跳过 2/3 的 listInFlightInstalls D1 查询；
+ * 只有账本里真有带 build_uuid 的进行中记录且配了 Builds 凭证才会走到网络。
  */
-export async function syncBuildLedgerOnSchedule(scope: Pick<RequestScope, 'env'>, deps: AdminDeps): Promise<void> {
+export async function syncBuildLedgerOnSchedule(
+  scope: Pick<RequestScope, 'env'>,
+  deps: AdminDeps,
+  scheduledTime = Date.now(),
+): Promise<void> {
   const db = scope.env.DB
   if (!db) return
+  const now = typeof scheduledTime === 'number' && Number.isFinite(scheduledTime) ? scheduledTime : Date.now()
+  if (Math.floor(now / 60_000) % LEDGER_SYNC_EVERY_MINUTES !== 0) return
   try {
     const rows = await listInFlightInstalls(db)
     if (!rows.length) return
 
     // 要问 Cloudflare 的只有带 build_uuid 的进行中记录，而且得配了 Builds 凭证（syncBuildLedger 同样据此决定联不联网）。
     // 只剩没有 build_uuid 的 pending 时——构建 token 没配、构建触发失败、`build: false` 之后没再构建——
-    // 联网也没东西可问，只做 24 小时收敛：纯 D1，不碰 KV。以前这时照样先写节流时间戳，
-    // 每 3 分钟一次、一天白写约 480 次 KV，一直写到 24 小时后记录被收敛。
+    // 联网也没东西可问，只做 24 小时收敛：纯 D1，不联网。
     const canAsk = !!(scope.env.CF_ACCOUNT_ID && scope.env.CF_BUILDS_TOKEN)
     if (!canAsk || !rows.some((r) => r.buildUuid)) {
       await settleStaleRecords(db, rows)
       return
     }
-
-    const last = Number((await scope.env.KV.get(Keys.cfLedgerSyncedAt)) ?? 0)
-    if (Number.isFinite(last) && Date.now() - last < LEDGER_SYNC_INTERVAL_MS) return
-    await scope.env.KV.put(Keys.cfLedgerSyncedAt, String(Date.now()))
 
     const syncError = await syncBuildLedger(db, rows, scope, deps)
     if (syncError) deps.logger.warn('定时同步构建状态未完成', { error: syncError })

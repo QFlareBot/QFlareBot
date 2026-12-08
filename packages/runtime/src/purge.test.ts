@@ -1,22 +1,26 @@
 /**
  * 卸载清数据与存储视图。走真实的 admin 路由，顺带验证接线到位。
  */
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetEventsSchema } from './events.js'
 import { resetLifecycle } from './lifecycle.js'
 import { addPendingCleanup, insertInstall, resetManifestSchema, upsertManifestPlugin } from './manifestStore.js'
 import {
+  collectUsage,
+  CRON_KV_PURGE_BATCH,
   describeRemaining,
   knownPluginNames,
   listPluginTables,
   ownerOfTable,
   purgeComplete,
   purgePluginData,
+  STORAGE_LIST_PAGES,
 } from './purge.js'
 import { PluginRegistry } from './registry.js'
 import { resetSnapshotCache } from './store.js'
 import { createRuntime } from './runtime.js'
 import { createEnv, createExecutionContext, createManifestD1 } from './testing/mocks.js'
+import { resetCleanupBackoff } from './uninstall.js'
 import type { RuntimeEnv } from './types.js'
 
 const BASE = 'https://bot.test'
@@ -52,6 +56,7 @@ beforeEach(() => {
   resetSnapshotCache()
   resetLifecycle()
   resetEventsSchema()
+  resetCleanupBackoff()
 })
 
 describe('按前缀枚举插件的表', () => {
@@ -219,6 +224,58 @@ describe('purgePluginData 一次只删一批', () => {
     }) as typeof env.KV.list
     await purgePluginData('hello', env)
     expect(prefixes).toEqual(['p:hello:'])
+  })
+
+  it('KV 删除限制并发上限（≤16）并支持自定义 kvBatchLimit', async () => {
+    const { env } = setup()
+    for (let i = 0; i < 200; i++) env.KV.store.set(`p:hello:k${i}`, '1')
+    let inflight = 0
+    let maxInflight = 0
+    const del = env.KV.delete.bind(env.KV)
+    env.KV.delete = (async (key: string) => {
+      inflight++
+      maxInflight = Math.max(maxInflight, inflight)
+      await Promise.resolve()
+      try {
+        return await del(key)
+      } finally {
+        inflight--
+      }
+    }) as typeof env.KV.delete
+
+    const report = await purgePluginData('hello', env, [], { kvBatchLimit: CRON_KV_PURGE_BATCH })
+    expect(report).toMatchObject({ kvKeys: CRON_KV_PURGE_BATCH, kvRemaining: 50 })
+    expect(maxInflight).toBeGreaterThan(1)
+    expect(maxInflight).toBeLessThanOrEqual(16)
+  })
+
+  it('DROP TABLE 与 SELECT COUNT(*) 均使用双引号转义表名', async () => {
+    const { env } = setup()
+    const weird = 'p_hello_odd"name'
+    tablesOf(env).set(weird, 4)
+
+    const prepared: string[] = []
+    const origPrepare = env.DB!.prepare.bind(env.DB)
+    env.DB!.prepare = ((sql: string) => {
+      prepared.push(sql)
+      return origPrepare(sql)
+    }) as typeof env.DB.prepare
+
+    const usage = await collectUsage(env, ['hello'])
+    expect(usage.usage.get('hello')?.tables).toEqual([{ name: weird, rows: 4 }])
+    expect(prepared).toContain('SELECT COUNT(*) AS n FROM "p_hello_odd""name"')
+
+    const execd: string[] = []
+    const origExec = env.DB!.exec.bind(env.DB)
+    env.DB!.exec = ((sql: string) => {
+      execd.push(sql)
+      return origExec(sql)
+    }) as typeof env.DB.exec
+
+    const purged = await purgePluginData('hello', env)
+    expect(purged.tables).toEqual([weird])
+    expect(execd).toContain('DROP TABLE IF EXISTS "p_hello_odd""name"')
+    expect(tablesOf(env).has(weird)).toBe(false)
   })
 })
 
@@ -395,5 +452,46 @@ describe('GET /admin/storage', () => {
     expect(body.tables).toEqual(['p_game_rooms'])
     expect(body.skippedTables).toEqual(['p_game_stats_scores'])
     expect(db.tables.has('p_game_stats_scores')).toBe(true)
+  })
+
+  it('collectUsage 批量用 D1 batch 统计表行数，并将 KV/R2 列举限制在 STORAGE_LIST_PAGES 页以内', async () => {
+    const { call, env, admin } = setup([{ name: 'hello', version: '1.0.0' }])
+    const db = env.DB as unknown as { tables: Map<string, number> }
+    for (let i = 0; i < 35; i++) db.tables.set(`p_hello_t${String(i).padStart(2, '0')}`, i + 1)
+    // 假 R2 每页 2 个，20 页最多列 40 个：45 个对象应触发 r2 truncated
+    for (let i = 0; i < STORAGE_LIST_PAGES * 2 + 5; i++) {
+      await env.R2!.put(`p/hello/o${String(i).padStart(2, '0')}`, 'x')
+    }
+    // KV 超过 20 页（每页 1000 个）：20_005 个键应触发 kv truncated
+    for (let i = 0; i < STORAGE_LIST_PAGES * 1000 + 5; i++) {
+      env.KV.store.set(`p:hello:k${i}`, '1')
+    }
+
+    const batchSpy = vi.spyOn(env.DB!, 'batch')
+    const kvListSpy = vi.spyOn(env.KV, 'list')
+    const r2ListSpy = vi.spyOn(env.R2!, 'list')
+
+    const res = await call('/admin/storage', { headers: admin })
+    const body = (await res.json()) as {
+      plugins: Array<{ plugin: string; kvKeys: number; r2Objects: number; tables: Array<{ name: string; rows: number }> }>
+      truncated?: { kv?: boolean; r2?: boolean }
+    }
+
+    // 35 张表按每批 30 条分 2 次 batch，而不是 35 次串行往返
+    expect(batchSpy).toHaveBeenCalledTimes(2)
+    expect(kvListSpy).toHaveBeenCalledTimes(STORAGE_LIST_PAGES)
+    expect(r2ListSpy).toHaveBeenCalledTimes(STORAGE_LIST_PAGES)
+    expect(body.plugins[0]!.tables).toHaveLength(35)
+    expect(body.plugins[0]!.tables[34]).toEqual({ name: 'p_hello_t34', rows: 35 })
+    expect(body.plugins[0]!.kvKeys).toBe(STORAGE_LIST_PAGES * 1000)
+    expect(body.plugins[0]!.r2Objects).toBe(STORAGE_LIST_PAGES * 2)
+    expect(body.truncated).toEqual({ kv: true, r2: true })
+  })
+
+  it('KV/R2 列举完整时响应不带 truncated 字段', async () => {
+    const { call, env, admin } = setup([{ name: 'hello2', version: '1.0.0' }])
+    await seedData(env)
+    const body = (await (await call('/admin/storage', { headers: admin })).json()) as { truncated?: unknown }
+    expect(body.truncated).toBeUndefined()
   })
 })

@@ -28,14 +28,64 @@ const R2_DELETE_BATCH = 1000
  * + 批量删除 ≤5 次；D1 读 sqlite_master 1 条 + DROP ≤20 条。合计约 610 次绑定操作、21 条 D1 查询，
  * 同一次调用里的 onUninstall 钩子、快照、账本与构建触发还剩约 390 次操作、近 30 条查询。
  */
-/** 每次最多删的 KV 键数 */
-const KV_PURGE_BATCH = 500
+/** 每次最多删的 KV 键数（手动清理 / 卸载当场） */
+export const KV_PURGE_BATCH = 500
+/** Cron 后台收尾每次最多删的 KV 键数，避免两分钟就把免费版每天 1000 次删额耗尽 */
+export const CRON_KV_PURGE_BATCH = 150
+/** 单次清理并发删 KV 的上限，避免 500 个删除请求同时打出去 */
+const KV_DELETE_CONCURRENCY = 16
 /** 每次最多删的 R2 对象数（5 次批量删除） */
 const R2_PURGE_BATCH = 5 * R2_DELETE_BATCH
 /** 每次最多 DROP 的表数 */
 const TABLE_PURGE_BATCH = 20
 /** 清数据时 KV / R2 每种列举最多翻几页（每页至多 1000 个）：列不到底就按「还有剩」处理，下一批再列 */
 const PURGE_LIST_PAGES = 20
+/** GET /admin/storage 枚举 KV / R2 时的最大翻页数，避免大桶耗尽列举配额或 OOM */
+export const STORAGE_LIST_PAGES = 20
+/** collectUsage 批量查表行数时每批的语句数，避免 N 次串行 D1 往返 */
+const COUNT_BATCH_SIZE = 30
+
+/** SQLite 标识符转义：双引号包裹并将内部 `"` 翻倍 */
+function quoteSqlIdent(name: string): string {
+  return `"${name.replace(/"/g, '""')}"`
+}
+
+/** 限制并发执行异步任务；首个报错后不再派发剩余项，并等在途任务收敛后再抛出 */
+async function mapWithConcurrency<T>(items: readonly T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
+  if (items.length === 0) return
+  let next = 0
+  let failed = false
+  let firstErr: unknown
+  const worker = async () => {
+    while (!failed) {
+      const idx = next++
+      if (idx >= items.length) return
+      try {
+        await fn(items[idx]!)
+      } catch (err) {
+        if (!failed) {
+          failed = true
+          firstErr = err
+        }
+        return
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(Math.max(1, limit), items.length) }, worker))
+  if (failed) throw firstErr
+}
+
+export interface PurgeOptions {
+  /** 本批最多删多少个 KV 键；默认 KV_PURGE_BATCH（500） */
+  kvBatchLimit?: number
+}
+
+export interface CollectUsageResult {
+  usage: Map<string, StorageUsage>
+  unattributedTables: string[]
+  /** 翻到 STORAGE_LIST_PAGES 上限仍未列完时标记对应存储 */
+  truncated?: { kv?: boolean; r2?: boolean }
+}
 
 export interface StorageUsage {
   plugin: string
@@ -211,10 +261,10 @@ const emptyUsage = (plugin: string): StorageUsage => ({ plugin, kvKeys: 0, table
 export async function collectUsage(
   env: RuntimeEnv,
   knownPlugins: string[],
-): Promise<{ usage: Map<string, StorageUsage>; unattributedTables: string[] }> {
-  const [kvKeys, objects, tableNames] = await Promise.all([
-    listKvKeys(env, 'p:').then((l) => l.items),
-    listR2Objects(env, 'p/').then((l) => l.items),
+): Promise<CollectUsageResult> {
+  const [kv, r2, tableNames] = await Promise.all([
+    listKvKeys(env, 'p:', STORAGE_LIST_PAGES),
+    listR2Objects(env, 'p/', STORAGE_LIST_PAGES),
     listPluginTables(env.DB),
   ])
 
@@ -225,11 +275,11 @@ export async function collectUsage(
     return u
   }
 
-  for (const key of kvKeys) {
+  for (const key of kv.items) {
     const name = nameFromKey(key, ':')
     if (name) of(name).kvKeys += 1
   }
-  for (const o of objects) {
+  for (const o of r2.items) {
     const name = nameFromKey(o.key, '/')
     if (!name) continue
     const u = of(name)
@@ -240,19 +290,34 @@ export async function collectUsage(
   // KV/R2 里反推出的名字也是可信候选，一并拿去认领表
   const candidates = [...new Set([...knownPlugins, ...usage.keys()])]
   const unattributedTables: string[] = []
+  const attributed: Array<{ table: string; owner: string }> = []
   for (const table of tableNames) {
     const owner = ownerOfTable(table, candidates)
     if (!owner) {
       unattributedTables.push(table)
       continue
     }
-    // 表名来自 sqlite_master 且已按前缀过滤，只含 [A-Za-z0-9_]，拼进 SQL 是安全的
-    const row = await env.DB!.prepare(`SELECT COUNT(*) AS n FROM ${table}`).first<{ n: number }>()
-    of(owner).tables.push({ name: table, rows: row?.n ?? 0 })
+    attributed.push({ table, owner })
+  }
+
+  if (attributed.length > 0 && env.DB) {
+    for (let i = 0; i < attributed.length; i += COUNT_BATCH_SIZE) {
+      const chunk = attributed.slice(i, i + COUNT_BATCH_SIZE)
+      const stmts = chunk.map(({ table }) => env.DB!.prepare(`SELECT COUNT(*) AS n FROM ${quoteSqlIdent(table)}`))
+      const results = await env.DB.batch<{ n: number }>(stmts)
+      for (let j = 0; j < chunk.length; j++) {
+        const rows = results[j]?.results?.[0]?.n ?? 0
+        of(chunk[j]!.owner).tables.push({ name: chunk[j]!.table, rows })
+      }
+    }
   }
 
   for (const plugin of knownPlugins) of(plugin)
-  return { usage, unattributedTables }
+  const truncated =
+    !kv.complete || !r2.complete
+      ? { ...(!kv.complete ? { kv: true } : {}), ...(!r2.complete ? { r2: true } : {}) }
+      : undefined
+  return { usage, unattributedTables, ...(truncated ? { truncated } : {}) }
 }
 
 /**
@@ -296,6 +361,7 @@ export async function purgePluginData(
   env: RuntimeEnv,
   /** 其余已知插件名（knownPluginNames）；用来判断某张表到底是不是本插件的 */
   otherPlugins: Iterable<string> = [],
+  options: PurgeOptions = {},
 ): Promise<PurgeReport> {
   const own = kvPrefix(plugin)
   const tables = await listPluginTables(env.DB, plugin)
@@ -323,8 +389,9 @@ export async function purgePluginData(
     kv = await listKvKeys(env, own, PURGE_LIST_PAGES)
   }
 
-  const kvBatch = kv.items.slice(0, KV_PURGE_BATCH)
-  await Promise.all(kvBatch.map((k) => env.KV.delete(k)))
+  const kvLimit = Math.max(1, Math.floor(options.kvBatchLimit ?? KV_PURGE_BATCH))
+  const kvBatch = kv.items.slice(0, kvLimit)
+  await mapWithConcurrency(kvBatch, KV_DELETE_CONCURRENCY, (k) => env.KV.delete(k))
   // 没列到底：至少还有一个没列出来的
   const kvRemaining = kv.items.length - kvBatch.length + (kv.complete ? 0 : 1)
 
@@ -337,8 +404,8 @@ export async function purgePluginData(
   const skippedTables = deferred.length > 0 ? ambiguous : [...ambiguous, ...undecided]
   const droppable = neighboursComplete ? mine : []
   const dropped = droppable.slice(0, TABLE_PURGE_BATCH)
-  // 表名已按前缀过滤，只含 [A-Za-z0-9_]；DROP TABLE 会连带删掉它的索引和触发器
-  for (const name of dropped) await env.DB!.exec(`DROP TABLE IF EXISTS ${name}`)
+  // 用双引号转义标识符；DROP TABLE 会连带删掉它的索引和触发器
+  for (const name of dropped) await env.DB!.exec(`DROP TABLE IF EXISTS ${quoteSqlIdent(name)}`)
 
   let r2Objects = 0
   let r2Remaining = 0
