@@ -3,21 +3,31 @@
  * 省掉每个请求的 KV 读。要守住的是缓存不能让换号后的请求用上旧凭证、旧 token。
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { QQBotClient } from '@qqbot/api'
 import { kvTokenCache, readSnapshot, readStoredBotConfig, resetSnapshotCache, writeBotConfig, writeSnapshot } from './store.js'
 import { createKV } from './testing/mocks.js'
 import type { RuntimeEnv } from './types.js'
 
-/** 记下每次 KV 读的键 */
+/** 记下每次 KV 读写的键 */
 function countingEnv() {
   const kv = createKV()
   const reads: string[] = []
-  const raw = kv as unknown as { get(key: string, type?: string): Promise<unknown> }
+  const writes: Array<{ key: string; value: string }> = []
+  const raw = kv as unknown as {
+    get(key: string, type?: string): Promise<unknown>
+    put(key: string, value: string, options?: unknown): Promise<void>
+  }
   const get = raw.get.bind(kv)
+  const put = raw.put.bind(kv)
   raw.get = (key, type) => {
     reads.push(key)
     return get(key, type)
   }
-  return { env: { KV: kv } as unknown as RuntimeEnv, kv, reads }
+  raw.put = (key, value, options) => {
+    writes.push({ key, value })
+    return put(key, value, options)
+  }
+  return { env: { KV: kv } as unknown as RuntimeEnv, kv, reads, writes }
 }
 
 const now = () => Math.floor(Date.now() / 1000)
@@ -64,6 +74,38 @@ describe('面板保存的凭证（rt:bot）', () => {
     expect(await readStoredBotConfig(env)).toEqual({ appId: '222', secret: 's2' })
     expect(reads).toEqual(['rt:bot'])
     expect(JSON.parse(kv.store.get('rt:bot')!)).toEqual({ appId: '222', secret: 's2' })
+  })
+
+  it('迟到的并发 readStoredBotConfig 在 writeBotConfig 之后完成时不会覆盖新凭证', async () => {
+    const { env, kv, reads } = countingEnv()
+    let finishRead!: (value: unknown) => void
+    const pendingRead = new Promise<unknown>((resolve) => { finishRead = resolve })
+    vi.spyOn(kv, 'get').mockImplementationOnce(() => pendingRead as ReturnType<typeof kv.get>)
+
+    const slowRead = readStoredBotConfig(env, true)
+    await writeBotConfig(env, { appId: '222', secret: 's2' })
+    finishRead({ appId: '111', secret: 's1' })
+
+    expect(await slowRead).toEqual({ appId: '222', secret: 's2' })
+    // 后续读取直接命中新凭证缓存，不回退到旧值也不再读 KV
+    expect(await readStoredBotConfig(env)).toEqual({ appId: '222', secret: 's2' })
+    expect(reads).toEqual([])
+  })
+
+  it('botConfigCache 按 KVNamespace 隔离，不同环境的缓存互不串扰', async () => {
+    const a = countingEnv()
+    const b = countingEnv()
+    a.kv.store.set('rt:bot', JSON.stringify({ appId: '111', secret: 's1' }))
+    b.kv.store.set('rt:bot', JSON.stringify({ appId: '222', secret: 's2' }))
+
+    expect(await readStoredBotConfig(a.env)).toEqual({ appId: '111', secret: 's1' })
+    expect(await readStoredBotConfig(b.env)).toEqual({ appId: '222', secret: 's2' })
+    expect(a.reads).toEqual(['rt:bot'])
+    expect(b.reads).toEqual(['rt:bot'])
+
+    await writeBotConfig(a.env, { appId: '333', secret: 's3' })
+    expect(await readStoredBotConfig(a.env)).toEqual({ appId: '333', secret: 's3' })
+    expect(await readStoredBotConfig(b.env)).toEqual({ appId: '222', secret: 's2' })
   })
 })
 
@@ -123,11 +165,65 @@ describe('token 的 isolate 内副本', () => {
     expect(reads).toEqual([])
   })
 
-  it('invalidate 写进去的空 token 让内存失效', async () => {
-    const { env } = countingEnv()
+  it('传入空 token 仅清掉内存缓存，不向 KV 写空墓碑', async () => {
+    const { env, kv, reads, writes } = countingEnv()
     const cache = kvTokenCache(env, '111')
     await cache.set({ token: 't1', expiresAt: now() + 7200 })
+    expect(writes).toHaveLength(1)
+
     await cache.set({ token: '', expiresAt: 0 })
-    expect(await cache.get()).toMatchObject({ token: '', expiresAt: 0 })
+    // 未向 KV 写空墓碑
+    expect(writes).toHaveLength(1)
+    expect(JSON.parse(kv.store.get('rt:token')!)).toMatchObject({ token: 't1', appId: '111' })
+
+    // 内存已清空，下次 get 会回源读 KV（从而能看到别的 isolate 轮换的新 token）
+    kv.store.set('rt:token', JSON.stringify({ token: 't2', expiresAt: now() + 7200, appId: '111' }))
+    expect(await cache.get()).toMatchObject({ token: 't2' })
+    expect(reads).toEqual(['rt:token'])
+  })
+
+  it('401 刷新最多执行 1 次 KV.put("rt:token")，且别的 isolate 已轮换时零写入直接复用', async () => {
+    const { env, kv, writes } = countingEnv()
+    const cache = kvTokenCache(env, '111')
+    await cache.set({ token: 'old', expiresAt: now() + 7200 })
+    writes.length = 0
+
+    // 场景 1：KV 中还是 old，401 刷新向 QQ 换新，只写 1 次 KV（不写空墓碑）
+    const fetch1 = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith('/app/getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'fresh', expires_in: 7200 }))
+      }
+      const auth = (init?.headers as Record<string, string>).authorization
+      return auth === 'QQBot fresh'
+        ? new Response(JSON.stringify({ id: 'm1' }))
+        : new Response(JSON.stringify({ code: 11243 }), { status: 401 })
+    })
+    const client1 = new QQBotClient({ appId: '111', secret: 's1', fetchImpl: fetch1, tokenCache: cache })
+    expect((await client1.sendMessage({ scene: 'c2c', id: 'U1' }, 'hi')).ok).toBe(true)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]!.key).toBe('rt:token')
+    expect(JSON.parse(writes[0]!.value)).toMatchObject({ token: 'fresh', appId: '111' })
+
+    // 场景 2：本 isolate 内存里是 fresh，另一个 isolate 已经把 KV 轮换成了 rotated；
+    // 401 后清内存回源 KV，直接复用 rotated，0 次 KV.put、0 次换 token 请求
+    writes.length = 0
+    kv.store.set('rt:token', JSON.stringify({ token: 'rotated', expiresAt: now() + 7200, appId: '111' }))
+    const fetch2 = vi.fn<typeof fetch>(async (input, init) => {
+      if (String(input).endsWith('/app/getAppAccessToken')) {
+        return new Response(JSON.stringify({ access_token: 'should-not-call', expires_in: 7200 }))
+      }
+      const auth = (init?.headers as Record<string, string>).authorization
+      return auth === 'QQBot rotated'
+        ? new Response(JSON.stringify({ id: 'm2' }))
+        : new Response(JSON.stringify({ code: 11243 }), { status: 401 })
+    })
+    const client2 = new QQBotClient({ appId: '111', secret: 's1', fetchImpl: fetch2, tokenCache: kvTokenCache(env, '111') })
+    expect((await client2.sendMessage({ scene: 'c2c', id: 'U1' }, 'hi')).ok).toBe(true)
+    expect(writes).toHaveLength(0)
+    expect(fetch2.mock.calls.filter(([u]) => String(u).endsWith('/app/getAppAccessToken'))).toHaveLength(0)
+    expect(fetch2.mock.calls.map(([, init]) => (init!.headers as Record<string, string>).authorization)).toEqual([
+      'QQBot fresh',
+      'QQBot rotated',
+    ])
   })
 })

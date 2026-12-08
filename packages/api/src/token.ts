@@ -11,11 +11,17 @@ export interface CachedToken {
 export interface TokenCache {
   get(): Promise<CachedToken | null>
   set(value: CachedToken): Promise<void>
+  /** 可选：仅清除当前 isolate 内存缓存，不写底层持久层（避免向 KV 写空墓碑） */
+  invalidateMemory?(): void
 }
 
 export interface TokenGetOptions {
   signal?: AbortSignal
   deadline?: number
+  /** 跳过失效的缓存 token（如收到 HTTP 401 后） */
+  force?: boolean
+  /** 触发本次刷新的失效 token；若缓存中已有不同的有效 token，直接复用而不再请求平台 */
+  failedToken?: string
 }
 
 export interface TokenProvider {
@@ -81,6 +87,10 @@ interface InflightRefresh {
   waiters: number
 }
 
+function isUsable(cached: CachedToken | null, skew: number): cached is CachedToken {
+  return Boolean(cached && cached.token && cached.expiresAt - skew > Date.now() / 1000)
+}
+
 export function createTokenProvider(options: TokenProviderOptions): TokenProvider {
   const cache = options.cache ?? memoryTokenCache()
   const fetchImpl = options.fetchImpl ?? fetch
@@ -121,10 +131,30 @@ export function createTokenProvider(options: TokenProviderOptions): TokenProvide
     async get(getOptions?: TokenGetOptions) {
       const signal = getOptions?.signal
       const deadline = getOptions?.deadline
+      const force = getOptions?.force === true
+      const failedToken = getOptions?.failedToken
       signal?.throwIfAborted()
-      const cached = invalidated ? null : await raceSignal(cache.get(), signal)
-      signal?.throwIfAborted()
-      if (cached && cached.expiresAt - skew > Date.now() / 1000) return cached.token
+      if (!invalidated) {
+        if (!force) {
+          const cached = await raceSignal(cache.get(), signal)
+          signal?.throwIfAborted()
+          if (isUsable(cached, skew)) return cached.token
+        } else if (failedToken !== undefined) {
+          // 401 强制刷新前先检查缓存是否已有其他请求或 isolate 换好的新 token，避免重复刷新与写 KV。
+          let cached = await raceSignal(cache.get(), signal)
+          signal?.throwIfAborted()
+          if (isUsable(cached, skew) && cached.token !== failedToken) return cached.token
+          if (cached && cache.invalidateMemory) {
+            cache.invalidateMemory()
+            cached = await raceSignal(cache.get(), signal)
+            signal?.throwIfAborted()
+            if (isUsable(cached, skew) && cached.token !== failedToken) return cached.token
+            if (cached?.token === failedToken) cache.invalidateMemory()
+          }
+        } else {
+          cache.invalidateMemory?.()
+        }
+      }
 
       const gen = generation
       let entry = inflight
@@ -209,7 +239,11 @@ export function createTokenProvider(options: TokenProviderOptions): TokenProvide
       generation++
       inflight = null
       try {
-        await cache.set({ token: '', expiresAt: 0 })
+        if (cache.invalidateMemory) {
+          cache.invalidateMemory()
+        } else {
+          await cache.set({ token: '', expiresAt: 0 })
+        }
       } catch {
         // 本实例仍会强制刷新，不让缓存故障阻止发送恢复。
       }

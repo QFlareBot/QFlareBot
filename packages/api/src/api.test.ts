@@ -384,3 +384,123 @@ describe('入群自动审批策略', () => {
     await expect(client.group.updateJoinStrategyWhitelist('st_1', 'add', [])).rejects.toThrow('10000')
   })
 })
+
+describe('路径段编码与频道 Markdown 转换', () => {
+  function makeClient(fetchMock: FetchMock) {
+    return new QQBotClient({
+      appId: 'app',
+      secret: 's',
+      fetchImpl: fetchMock,
+      tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
+    })
+  }
+
+  it('client 与 group 所有动态路径段都对 /、..、?、# 做百分号编码', async () => {
+    const nasty = '../a/b?x=1#frag'
+    const enc = encodeURIComponent(nasty)
+    const f: FetchMock = vi.fn(async (input) =>
+      String(input).endsWith('/files') ? jsonResponse({ file_info: 'FI', ttl: 0 }) : jsonResponse({ id: 'ok' }),
+    )
+    const c = makeClient(f)
+
+    await c.sendMessage({ scene: 'group', id: nasty }, 'hi')
+    await c.sendMessage({ scene: 'c2c', id: nasty }, 'hi')
+    await c.sendMessage({ scene: 'guild', id: nasty }, 'hi')
+    await c.sendMessage({ scene: 'guild_dm', id: nasty }, 'hi')
+    await c.uploadMedia({ scene: 'group', id: nasty }, { base64: 'AA' })
+    await c.uploadMedia({ scene: 'c2c', id: nasty }, { base64: 'AA' })
+    await c.typing(nasty)
+    await c.streamChunk(nasty, 'chunk', { index: 0, final: true, messageId: 'M' })
+    await c.recallMessage({ scene: 'group', id: nasty }, nasty)
+    await c.recallMessage({ scene: 'c2c', id: nasty }, nasty)
+    await c.recallMessage({ scene: 'guild', id: nasty }, nasty)
+    await c.ackInteraction(nasty, 0)
+
+    await c.group.info(nasty)
+    await c.group.botState(nasty)
+    await c.group.members(nasty)
+    await c.group.member(nasty, nasty)
+    await c.group.removeMembers(nasty, ['U1'])
+    await c.group.blacklist(nasty)
+    await c.group.updateBlacklist(nasty, 'add', ['U1'])
+    await c.group.mute(nasty, [{ op: 'del', memberOpenid: 'U1' }])
+    await c.group.muteState(nasty)
+    await c.group.joinRequests(nasty)
+    await c.group.reviewJoinRequest(nasty, nasty, { approve: true })
+    await c.group.updateJoinStrategy(nasty, { remark: 'r' })
+    await c.group.deleteJoinStrategy(nasty)
+    await c.group.executeJoinStrategy(nasty)
+    await c.group.updateJoinStrategyWhitelist(nasty, 'add', ['10000'])
+
+    const urls = f.mock.calls.map(([input]) => String(input))
+    expect(urls).toEqual([
+      `https://api.bot.qq.com/v2/groups/${enc}/messages`,
+      `https://api.bot.qq.com/v2/users/${enc}/messages`,
+      `https://api.bot.qq.com/channels/${enc}/messages`,
+      `https://api.bot.qq.com/dms/${enc}/messages`,
+      `https://api.bot.qq.com/v2/groups/${enc}/files`,
+      `https://api.bot.qq.com/v2/users/${enc}/files`,
+      `https://api.bot.qq.com/v2/users/${enc}/messages`,
+      `https://api.bot.qq.com/v2/users/${enc}/stream_messages`,
+      `https://api.bot.qq.com/v2/groups/${enc}/messages/${enc}`,
+      `https://api.bot.qq.com/v2/users/${enc}/messages/${enc}`,
+      `https://api.bot.qq.com/channels/${enc}/messages/${enc}?hidetip=true`,
+      `https://api.bot.qq.com/interactions/${enc}`,
+      `https://api.bot.qq.com/v2/groups/${enc}/info`,
+      `https://api.bot.qq.com/v2/groups/${enc}/bot_state`,
+      `https://api.bot.qq.com/v2/groups/${enc}/members?cursor=`,
+      `https://api.bot.qq.com/v2/groups/${enc}/members/${enc}`,
+      `https://api.bot.qq.com/v2/groups/${enc}/batch_remove_members`,
+      `https://api.bot.qq.com/v2/groups/${enc}/member_blacklist`,
+      `https://api.bot.qq.com/v2/groups/${enc}/member_blacklist`,
+      `https://api.bot.qq.com/v2/groups/${enc}/restrict_chat_setting`,
+      `https://api.bot.qq.com/v2/groups/${enc}/restrict_chat_setting`,
+      `https://api.bot.qq.com/v2/groups/${enc}/join_request_list`,
+      `https://api.bot.qq.com/v2/groups/${enc}/approval_join_request/${enc}`,
+      `https://api.bot.qq.com/v2/groups/join_approval_strategy/${enc}`,
+      `https://api.bot.qq.com/v2/groups/join_approval_strategy/${enc}`,
+      `https://api.bot.qq.com/v2/groups/join_approval_strategy/${enc}/execute`,
+      `https://api.bot.qq.com/v2/groups/join_approval_strategy/${enc}/whitelist_users`,
+    ])
+    for (const rawUrl of urls) {
+      const parsed = new URL(rawUrl)
+      expect(parsed.hash).toBe('')
+      expect(parsed.pathname).toContain(enc)
+    }
+  })
+
+  it('频道与频道私信的 Markdown 同样将 customTemplateId 与 forceVerifyImage 转为下划线字段', async () => {
+    const f: FetchMock = vi.fn(async () => jsonResponse({ id: 'm1' }))
+    const c = makeClient(f)
+    const md = {
+      content: '**标题**',
+      customTemplateId: 'tpl_123',
+      params: [{ key: 'title', values: ['你好'] }],
+      forceVerifyImage: true,
+    }
+    await c.sendMessage({ scene: 'guild', id: 'C1' }, { markdown: md }, { messageId: 'M1' })
+    await c.sendMessage({ scene: 'guild_dm', id: 'D1' }, { markdown: md, text: '纯文本兜底' }, { eventId: 'E1' })
+
+    const guildBody = JSON.parse(String(f.mock.calls[0]![1]!.body)) as Record<string, unknown>
+    const dmBody = JSON.parse(String(f.mock.calls[1]![1]!.body)) as Record<string, unknown>
+    expect(guildBody).toEqual({
+      markdown: {
+        content: '**标题**',
+        custom_template_id: 'tpl_123',
+        params: [{ key: 'title', values: ['你好'] }],
+        force_verify_image_resource: true,
+      },
+      msg_id: 'M1',
+    })
+    expect(dmBody).toEqual({
+      content: '纯文本兜底',
+      markdown: {
+        content: '**标题**',
+        custom_template_id: 'tpl_123',
+        params: [{ key: 'title', values: ['你好'] }],
+        force_verify_image_resource: true,
+      },
+      event_id: 'E1',
+    })
+  })
+})

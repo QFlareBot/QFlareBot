@@ -12,7 +12,8 @@ function toRfc3339(value: Date | string): string {
 
 /** 群管理接口的类型化包装；字段名与官方文档一致，机器人需为群管理员 */
 export function createGroupApi(client: Caller): GroupApi {
-  const base = (g: string) => `/v2/groups/${g}`
+  const base = (g: string) => `/v2/groups/${encodeURIComponent(g)}`
+  const strategyBase = (strategyId: string) => `/v2/groups/join_approval_strategy/${encodeURIComponent(strategyId)}`
   return {
     info: (g) => client.call<GroupInfo>('GET', `${base(g)}/info`, undefined, '获取群信息'),
     botState: (g) => client.call('GET', `${base(g)}/bot_state`, undefined, '获取机器人群内状态'),
@@ -61,7 +62,7 @@ export function createGroupApi(client: Caller): GroupApi {
       }
       const data = await client.call<{ is_enable?: string; expire_at?: string }>(
         'PATCH',
-        `/v2/groups/join_approval_strategy/${strategyId}`,
+        strategyBase(strategyId),
         {
           ...(patch.isEnable ? { is_enable: patch.isEnable } : {}),
           ...(patch.expireAt ? { expire_at: toRfc3339(patch.expireAt) } : {}),
@@ -85,17 +86,17 @@ export function createGroupApi(client: Caller): GroupApi {
     },
 
     deleteJoinStrategy: (strategyId) =>
-      client.call('DELETE', `/v2/groups/join_approval_strategy/${strategyId}`, {}, '删除入群自动审批策略'),
+      client.call('DELETE', strategyBase(strategyId), {}, '删除入群自动审批策略'),
 
     executeJoinStrategy: (strategyId) =>
-      client.call('POST', `/v2/groups/join_approval_strategy/${strategyId}/execute`, {}, '执行入群自动审批策略'),
+      client.call('POST', `${strategyBase(strategyId)}/execute`, {}, '执行入群自动审批策略'),
 
     async updateJoinStrategyWhitelist(strategyId, op, qqNumbers) {
       if (op !== 'add' && op !== 'del') throw new Error('op 仅支持 add/del')
       if (!qqNumbers.length || qqNumbers.length > 10000) throw new Error('白名单号码单次 1～10000 个')
       const data = await client.call<{ whitelist_user_count?: number; updated_at?: string }>(
         'POST',
-        `/v2/groups/join_approval_strategy/${strategyId}/whitelist_users`,
+        `${strategyBase(strategyId)}/whitelist_users`,
         { op, whitelist_users: qqNumbers },
         '修改审批策略白名单',
       )
@@ -115,7 +116,7 @@ export function createGroupApi(client: Caller): GroupApi {
       return { members: data.members ?? [], nextCursor: data.next_cursor ?? '' }
     },
 
-    member: (g, m) => client.call('GET', `${base(g)}/members/${m}`, undefined, '获取群成员信息'),
+    member: (g, m) => client.call('GET', `${base(g)}/members/${encodeURIComponent(m)}`, undefined, '获取群成员信息'),
 
     async removeMembers(g, ids, options = {}) {
       if (ids.length > 20) throw new Error('单次最多移除 20 人')
@@ -171,7 +172,7 @@ export function createGroupApi(client: Caller): GroupApi {
         if (decision.reason) body.reject_reason = decision.reason
         if (decision.addToBlacklist) body.add_to_member_blacklist = true
       }
-      await client.call('POST', `${base(g)}/approval_join_request/${m}`, body, '审批入群申请')
+      await client.call('POST', `${base(g)}/approval_join_request/${encodeURIComponent(m)}`, body, '审批入群申请')
     },
   }
 }

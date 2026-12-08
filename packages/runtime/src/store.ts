@@ -85,7 +85,8 @@ export function writeSnapshot(env: RuntimeEnv, snapshot: Snapshot): Promise<Snap
 /** 测试用：清掉 isolate 内缓存（快照、面板保存的凭证、token） */
 export function resetSnapshotCache(): void {
   snapshotCache = new WeakMap()
-  botConfigCache = null
+  botConfigCache = new WeakMap()
+  botConfigGen = new WeakMap()
   tokenMemory.clear()
 }
 
@@ -101,9 +102,11 @@ export async function readBotConfig(env: RuntimeEnv): Promise<BotConfig | null> 
 /**
  * 面板保存的凭证同样每个请求都要读，缓存道理与快照相同（见 SNAPSHOT_CACHE_MS）。
  * 没配凭证（null）也缓存，否则没配好的机器人每个请求照样读一次 KV。
- * `rt:bot` 只有 writeBotConfig 在写，它顺手刷新缓存，面板保存后本 isolate 立刻用上新凭证
+ * 按 KVNamespace 隔离并记录写代次（gen），防止迟到的 KV.get 覆盖 writeBotConfig 刚写入的新凭证。
  */
-let botConfigCache: { value: BotConfig | null; at: number } | null = null
+type BotConfigEntry = { value: BotConfig | null; at: number; gen: number }
+let botConfigCache = new WeakMap<KVNamespace, BotConfigEntry>()
+let botConfigGen = new WeakMap<KVNamespace, number>()
 
 function storedBot(value: Partial<BotConfig> | null | undefined): BotConfig | null {
   return value?.appId && value.secret ? { appId: value.appId, secret: value.secret } : null
@@ -111,15 +114,25 @@ function storedBot(value: Partial<BotConfig> | null | undefined): BotConfig | nu
 
 /** 只看 KV 里面板保存的那份，不管 Worker Secret */
 export async function readStoredBotConfig(env: RuntimeEnv, force = false): Promise<BotConfig | null> {
-  if (!force && botConfigCache && Date.now() - botConfigCache.at < SNAPSHOT_CACHE_MS) return botConfigCache.value
+  const cached = botConfigCache.get(env.KV)
+  if (!force && cached && Date.now() - cached.at < SNAPSHOT_CACHE_MS) return cached.value
+  const gens = botConfigGen
+  const gen = gens.get(env.KV) ?? 0
   const value = storedBot(await env.KV.get<BotConfig>(Keys.botConfig, 'json'))
-  botConfigCache = { value, at: Date.now() }
+  // 读 KV 期间 writeBotConfig 可能已经提交新凭证（或测试重置了缓存）；迟到的旧读取不能回写覆盖本地缓存。
+  if (botConfigGen !== gens || (botConfigGen.get(env.KV) ?? 0) !== gen) {
+    const latest = botConfigCache.get(env.KV)
+    return latest ? latest.value : value
+  }
+  botConfigCache.set(env.KV, { value, at: Date.now(), gen })
   return value
 }
 
 export async function writeBotConfig(env: RuntimeEnv, config: BotConfig): Promise<void> {
   await env.KV.put(Keys.botConfig, JSON.stringify(config))
-  botConfigCache = { value: storedBot(config), at: Date.now() }
+  const gen = (botConfigGen.get(env.KV) ?? 0) + 1
+  botConfigGen.set(env.KV, gen)
+  botConfigCache.set(env.KV, { value: storedBot(config), at: Date.now(), gen })
   tokenMemory.clear()
   await env.KV.delete(Keys.token)
 }
@@ -165,15 +178,20 @@ export function kvTokenCache(env: RuntimeEnv, appId = ''): TokenCache {
   return {
     get: async () => {
       const memo = tokenMemory.get(appId)
-      if (memo && memo.expiresAt - TOKEN_MEMORY_SKEW_SEC > Date.now() / 1000) return memo
+      if (memo && memo.token && memo.expiresAt - TOKEN_MEMORY_SKEW_SEC > Date.now() / 1000) return memo
       const stored = await env.KV.get<StoredToken>(Keys.token, 'json')
       // 换号后别的节点可能还读到 KV 里旧号的 token（边缘缓存），标了 AppID 就认得出来；没标的照旧用
-      if (!stored || (appId && stored.appId && stored.appId !== appId)) return null
+      if (!stored || !stored.token || (appId && stored.appId && stored.appId !== appId)) return null
       const value = { token: stored.token, expiresAt: stored.expiresAt }
       tokenMemory.set(appId, value)
       return value
     },
     set: async (value) => {
+      if (!value.token || value.expiresAt <= 0) {
+        // 仅清掉本 isolate 内存副本，不向 KV 写空墓碑——避免紧随其后的新 token 写入撞上 KV 1 次/秒单键限流。
+        tokenMemory.delete(appId)
+        return
+      }
       tokenMemory.set(appId, value)
       const ttl = Math.max(60, value.expiresAt - Math.floor(Date.now() / 1000))
       try {
@@ -181,6 +199,9 @@ export function kvTokenCache(env: RuntimeEnv, appId = ''): TokenCache {
       } catch {
         // KV 写不进去（当天写额度用完）不影响本 isolate 用内存里这份，别的 isolate 各自再换一次
       }
+    },
+    invalidateMemory: () => {
+      tokenMemory.delete(appId)
     },
   }
 }

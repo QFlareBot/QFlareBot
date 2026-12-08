@@ -37,26 +37,28 @@ type HttpMethod = 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE'
 
 /** 各场景的消息与文件端点；频道场景没有 /files，图片走消息体里的 image URL */
 function messagePath(target: SendTarget): string {
+  const id = encodeURIComponent(target.id)
   switch (target.scene) {
     case 'group':
-      return `/v2/groups/${target.id}/messages`
+      return `/v2/groups/${id}/messages`
     case 'c2c':
-      return `/v2/users/${target.id}/messages`
+      return `/v2/users/${id}/messages`
     case 'guild':
-      return `/channels/${target.id}/messages`
+      return `/channels/${id}/messages`
     case 'guild_dm':
-      return `/dms/${target.id}/messages`
+      return `/dms/${id}/messages`
     default:
       throw new Error(`场景 ${target.scene} 无法发送消息`)
   }
 }
 
 function filesPath(target: SendTarget): string {
+  const id = encodeURIComponent(target.id)
   switch (target.scene) {
     case 'group':
-      return `/v2/groups/${target.id}/files`
+      return `/v2/groups/${id}/files`
     case 'c2c':
-      return `/v2/users/${target.id}/files`
+      return `/v2/users/${id}/files`
     default:
       throw new Error(`场景 ${target.scene} 不支持富媒体上传`)
   }
@@ -72,6 +74,21 @@ function normalizeMessage(message: OutgoingMessage): Exclude<OutgoingMessage, st
 
 function toMedia(media: MediaSource | ImageSource): MediaSource {
   return 'type' in media ? media : { type: 'image', ...media }
+}
+
+/** 统一转换 Markdown 驼峰字段为 QQ 开放平台要求的下划线字段（v2 与频道共用） */
+function formatMarkdown(
+  msg: Exclude<OutgoingMessage, string>,
+  fallbackText = false,
+): Record<string, unknown> {
+  const md = msg.markdown ?? {}
+  const markdown: Record<string, unknown> = {}
+  const content = md.content ?? (fallbackText ? msg.text : undefined)
+  if (content !== undefined) markdown.content = content
+  if (md.customTemplateId) markdown.custom_template_id = md.customTemplateId
+  if (md.params) markdown.params = md.params
+  if (md.forceVerifyImage) markdown.force_verify_image_resource = true
+  return markdown
 }
 
 type SendResponse = { id?: string; message?: string; trace_id?: string; ext_info?: { ref_idx?: string } }
@@ -146,9 +163,19 @@ export class QQBotClient implements BotApi {
     // append 流在网络中断时无法确认分片是否已追加，交给流状态机停止，避免重复文本。
     const upload = method === 'POST' && /\/files$/.test(path) && b.srv_send_msg === false
     const json = body === undefined ? null : JSON.stringify(body)
-    return requestJson(this.fetchImpl, this.baseUrl + path, async (refreshToken) => {
-      if (refreshToken) await this.tokens.invalidate()
-      const token = await this.tokens.get()
+    let lastToken: string | undefined
+    return requestJson(this.fetchImpl, this.baseUrl + path, async (refreshToken, ctx) => {
+      const token = await this.tokens.get(
+        refreshToken
+          ? {
+              force: true,
+              ...(lastToken !== undefined ? { failedToken: lastToken } : {}),
+              signal: ctx.signal,
+              deadline: ctx.deadline,
+            }
+          : { signal: ctx.signal, deadline: ctx.deadline },
+      )
+      lastToken = token
       return {
         method,
         headers: {
@@ -222,15 +249,8 @@ export class QQBotClient implements BotApi {
         if (msg.text) body.content = msg.text
       } else if (msg.markdown || msg.keyboard) {
         // 键盘只能挂在 markdown 消息上；只给文本时自动升级
-        const md = msg.markdown ?? {}
         body.msg_type = MsgType.Markdown
-        const markdown: Record<string, unknown> = {}
-        const content = md.content ?? msg.text
-        if (content !== undefined) markdown.content = content
-        if (md.customTemplateId) markdown.custom_template_id = md.customTemplateId
-        if (md.params) markdown.params = md.params
-        if (md.forceVerifyImage) markdown.force_verify_image_resource = true
-        body.markdown = markdown
+        body.markdown = formatMarkdown(msg, true)
         if (msg.keyboard) body.keyboard = msg.keyboard
       } else {
         body.msg_type = MsgType.Text
@@ -241,7 +261,7 @@ export class QQBotClient implements BotApi {
     } else {
       if (msg.text) body.content = msg.text
       if (media?.url) body.image = media.url
-      if (msg.markdown) body.markdown = msg.markdown
+      if (msg.markdown) body.markdown = formatMarkdown(msg)
       if (msg.keyboard) body.keyboard = msg.keyboard
       if (typeof msg.quote === 'string') body.message_reference = { message_id: msg.quote }
       if (options.messageId) body.msg_id = options.messageId
@@ -267,7 +287,7 @@ export class QQBotClient implements BotApi {
 
   async typing(userOpenid: string, seconds = 10, options: SendOptions = {}): Promise<SendResult> {
     return toSendResult(
-      await this.safeRaw('POST', `/v2/users/${userOpenid}/messages`, {
+      await this.safeRaw('POST', `/v2/users/${encodeURIComponent(userOpenid)}/messages`, {
         msg_type: MsgType.InputNotify,
         input_notify: { input_type: 1, input_second: Math.min(60, Math.max(1, Math.round(seconds))) },
         ...passiveFields(options),
@@ -285,19 +305,23 @@ export class QQBotClient implements BotApi {
       ...passiveFields(options),
     }
     if (options.streamId) body.stream_msg_id = options.streamId
-    const result = toSendResult(await this.safeRaw('POST', `/v2/users/${userOpenid}/stream_messages`, body))
+    const result = toSendResult(
+      await this.safeRaw('POST', `/v2/users/${encodeURIComponent(userOpenid)}/stream_messages`, body),
+    )
     this.onSent?.({ scene: 'c2c', id: userOpenid }, result)
     return result
   }
 
   async recallMessage(target: SendTarget, messageId: string): Promise<boolean> {
+    const id = encodeURIComponent(target.id)
+    const msgId = encodeURIComponent(messageId)
     const path =
       target.scene === 'group'
-        ? `/v2/groups/${target.id}/messages/${messageId}`
+        ? `/v2/groups/${id}/messages/${msgId}`
         : target.scene === 'c2c'
-          ? `/v2/users/${target.id}/messages/${messageId}`
+          ? `/v2/users/${id}/messages/${msgId}`
           : target.scene === 'guild'
-            ? `/channels/${target.id}/messages/${messageId}?hidetip=true`
+            ? `/channels/${id}/messages/${msgId}?hidetip=true`
             : null
     if (!path) return false
     const { status, data, error } = await this.safeRaw('DELETE', path)
@@ -305,7 +329,7 @@ export class QQBotClient implements BotApi {
   }
 
   async ackInteraction(interactionId: string, code: InteractionCode = 0): Promise<boolean> {
-    const { status, data, error } = await this.safeRaw('PUT', `/interactions/${interactionId}`, { code })
+    const { status, data, error } = await this.safeRaw('PUT', `/interactions/${encodeURIComponent(interactionId)}`, { code })
     return error === undefined && !apiFailed(status, data)
   }
 }

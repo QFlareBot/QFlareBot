@@ -200,3 +200,102 @@ describe('取消与期限透传', () => {
     expect(fetchSignal?.aborted).toBe(true)
   })
 })
+
+describe('401 单次写入强制刷新与轮换复用', () => {
+  it('force + failedToken 跳过旧 token，刷新并只写一次缓存（不写空墓碑）', async () => {
+    const writes: Array<{ token: string; expiresAt: number }> = []
+    let stored = { token: 'old', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
+    const cache: TokenCache = {
+      get: async () => stored,
+      set: async (v) => {
+        writes.push(v)
+        stored = v
+      },
+    }
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ access_token: 'fresh', expires_in: 7200 })))
+    const provider = createTokenProvider({ appId: 'a', secret: 's', cache, fetchImpl })
+
+    expect(await provider.get()).toBe('old')
+    expect(await provider.get({ force: true, failedToken: 'old' })).toBe('fresh')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]!.token).toBe('fresh')
+    expect(writes[0]!.expiresAt).toBeGreaterThan(0)
+  })
+
+  it('force + failedToken 发现缓存已轮换为新 token 时直接复用，不再请求平台也不写缓存', async () => {
+    const set = vi.fn(async () => {})
+    const cache: TokenCache = {
+      get: async () => ({ token: 'rotated', expiresAt: Math.floor(Date.now() / 1000) + 3600 }),
+      set,
+    }
+    const fetchImpl = vi.fn(async () => tokenResponse())
+    const provider = createTokenProvider({ appId: 'a', secret: 's', cache, fetchImpl })
+
+    expect(await provider.get({ force: true, failedToken: 'old' })).toBe('rotated')
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(set).not.toHaveBeenCalled()
+  })
+
+  it('支持 invalidateMemory 的双层缓存：先清内存探底层，已轮换则复用，否则只写一次', async () => {
+    let memory: { token: string; expiresAt: number } | null = {
+      token: 'old',
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    }
+    let backing: { token: string; expiresAt: number } | null = {
+      token: 'rotated-in-kv',
+      expiresAt: Math.floor(Date.now() / 1000) + 3600,
+    }
+    const writes: Array<{ token: string; expiresAt: number }> = []
+    const invalidateMemory = vi.fn(() => {
+      memory = null
+    })
+    const cache: TokenCache = {
+      get: async () => {
+        if (memory) return memory
+        if (backing) memory = backing
+        return backing
+      },
+      set: async (v) => {
+        writes.push(v)
+        memory = v
+        backing = v
+      },
+      invalidateMemory,
+    }
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ access_token: 'brand-new', expires_in: 7200 })))
+    const provider = createTokenProvider({ appId: 'a', secret: 's', cache, fetchImpl })
+
+    // 底层 KV 已被其他 isolate 轮换：清内存后直接拿到 rotated-in-kv
+    expect(await provider.get({ force: true, failedToken: 'old' })).toBe('rotated-in-kv')
+    expect(invalidateMemory).toHaveBeenCalledTimes(1)
+    expect(fetchImpl).not.toHaveBeenCalled()
+    expect(writes).toHaveLength(0)
+
+    // 底层 KV 仍是失败的 token：再清内存并向平台换新，仅写 1 次
+    expect(await provider.get({ force: true, failedToken: 'rotated-in-kv' })).toBe('brand-new')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]!.token).toBe('brand-new')
+
+    // legacy invalidate() 在支持 invalidateMemory 时不写空墓碑
+    await provider.invalidate()
+    expect(writes).toHaveLength(1)
+    expect(memory).toBeNull()
+  })
+
+  it('force 不带 failedToken 时无条件重新获取且只写一次缓存', async () => {
+    const writes: Array<{ token: string; expiresAt: number }> = []
+    const cache: TokenCache = {
+      get: async () => ({ token: 'cached', expiresAt: Math.floor(Date.now() / 1000) + 3600 }),
+      set: async (v) => { writes.push(v) },
+    }
+    const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ access_token: 'forced', expires_in: 7200 })))
+    const provider = createTokenProvider({ appId: 'a', secret: 's', cache, fetchImpl })
+
+    expect(await provider.get({ force: true })).toBe('forced')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(writes).toHaveLength(1)
+    expect(writes[0]!.token).toBe('forced')
+  })
+})
