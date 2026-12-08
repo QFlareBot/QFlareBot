@@ -57,14 +57,61 @@ describe('buildQuote（session.quote）', () => {
     expect(quote).toMatchObject({ messageId: 'found', refIndex: 'REFIDX_q' })
   })
 
-  it('没引用时返回 undefined', () => {
+  it('没引用或仅带无标识的 103 被动回显时返回 undefined', () => {
     expect(buildQuote(msg({}))).toBeUndefined()
     expect(buildQuote(msg({ message_scene: { ext: ['msg_idx=REFIDX_self'] } }))).toBeUndefined()
+    // 被动回复场景 QQ 可能下发 message_type=103 且把上一条消息塞进 msg_elements，但不带任何引用标识
+    expect(
+      buildQuote(
+        msg({
+          message_type: 103,
+          msg_elements: [{ content: '上一条机器人回复', attachments: [] }],
+        }),
+      ),
+    ).toBeUndefined()
+    expect(
+      buildQuote(
+        msg({
+          message_type: 103,
+          message_reference: { message_id: '  ' },
+          message_scene: { ext: ['ref_msg_idx=  '] },
+          msg_elements: [{ id: ' ', message_id: '', msg_idx: ' ', content: '空白标识不算引用' }],
+        }),
+      ),
+    ).toBeUndefined()
   })
 
-  it.each([undefined, [], 'x', [null]])('103 缺少有效原文时仍标记引用，不抛：%j', (elements) => {
-    expect(buildQuote(msg({ message_type: 103, msg_elements: elements as RawMessageEvent['msg_elements'] })))
-      .toEqual({ messageId: '', content: '', attachments: [], refIndex: undefined })
+  it.each([undefined, [], 'x', [null]])('103 缺少有效原文时无引用标识返回 undefined，有标识保留空原文，均不抛：%j', (elements) => {
+    expect(buildQuote(msg({ message_type: 103, msg_elements: elements as RawMessageEvent['msg_elements'] }))).toBeUndefined()
+    expect(
+      buildQuote(
+        msg({
+          message_type: 103,
+          message_scene: { ext: ['ref_msg_idx=REFIDX_q'] },
+          msg_elements: elements as RawMessageEvent['msg_elements'],
+        }),
+      ),
+    ).toEqual({ messageId: '', content: '', attachments: [], refIndex: 'REFIDX_q' })
+  })
+
+  it.each([
+    '[附件1] 类型:图片 URL:https://multimedia.example.com/chart.png',
+    '=== 消息 1 ===\n[消息类型] 引用消息\n[附件1] 类型:图片 文件名:chart.png 尺寸:2117x287 大小:57.3KB URL:https://multimedia.example.com/chart.png\n\n=== 消息 2 ===\n[消息内容] old text',
+  ])('引用正文里形似附件描述的文本原样保留，不从纯文本推断附件', (quotedContent) => {
+    expect(
+      buildQuote(
+        msg({
+          message_type: 103,
+          message_reference: { message_id: 'quoted-1' },
+          msg_elements: [{ content: quotedContent, attachments: [] }],
+        }),
+      ),
+    ).toEqual({
+      messageId: 'quoted-1',
+      content: quotedContent,
+      attachments: [],
+      refIndex: undefined,
+    })
   })
 
   it('挂在 session 上', () => {

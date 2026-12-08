@@ -137,14 +137,23 @@ describe('消息收件人必须在清理 @ 之前判断', () => {
   )
 
   it.each([
-    { message_type: 103 },
-    { message_type: 103, msg_elements: [] },
     { message_reference: { message_id: 'quoted' } },
     { message_scene: { ext: ['ref_msg_idx=REFIDX_quote'] } },
-    { message_type: 103, msg_elements: [{ content: '原文没有任何艾特' }] },
-  ])('不同引用结构均不能仅靠 @ 事件类型唤醒：%j', (quote) => {
+    { message_type: 103, msg_elements: [{ id: 'quoted', content: '原文没有任何艾特' }] },
+    { message_type: 103, msg_elements: [{ msg_idx: 'REFIDX_quote', content: '原文没有任何艾特' }] },
+    { message_type: 103, message_scene: { ext: ['ref_msg_idx=REFIDX_quote'] }, msg_elements: [] },
+  ])('带显式引用标识的不同引用结构均不能仅靠 @ 事件类型唤醒：%j', (quote) => {
     expect(session({ ...quote, content: '收到' }, 'GROUP_AT_MESSAGE_CREATE'))
       .toMatchObject({ atMe: false, addressedToOthers: false })
+  })
+
+  it.each([
+    { message_type: 103 },
+    { message_type: 103, msg_elements: [] },
+    { message_type: 103, msg_elements: [{ content: '上一条机器人回复', attachments: [] }] },
+  ])('无显式引用标识的 103 被动回显不当作引用，不误伤专用 @ 事件：%j', (echo) => {
+    expect(session({ ...echo, content: '地球是平的吗' }, 'GROUP_AT_MESSAGE_CREATE'))
+      .toMatchObject({ quote: undefined, atMe: true, addressedToOthers: false })
   })
 
   it.each(['<@ABC>', '<@!ABC>', '<qqbot-at-user id="ABC" />'])(

@@ -17,7 +17,7 @@ description: QQ 机器人 API v2 的各项能力在 QFlareBot 插件里怎么用
 | 富媒体：视频 / 语音 / 文件 | `{ media: { type: 'video' \| 'voice' \| 'file', url, filename } }` | 图 png/jpg、视频 mp4、语音 silk；软限 20–30MB |
 | 分片上传大文件（upload_prepare / part_finish） | raw | 暂无高层封装；当前使用 URL/base64。官方列出的 200MB 是硬上限，不是分片起点 |
 | 引用回复 `message_reference` | `{ quote: true }` 引用当前消息；`{ quote: refIndex }` 引用指定 | `session.refIndex` / `SendResult.refIndex` |
-| 收到引用消息 | `session.quote` | 原文与附件在 `message_type` 为 103 时取 `msg_elements[0]`。消息 id 优先取 `message_reference.message_id` 或引用元素中的 `id` / `message_id`；`REFIDX_` 开头的 `message_reference.message_id` 按 ref index 处理。ref index 优先取 `message_scene.ext` 的 `ref_msg_idx`，再取 `msg_elements[0].msg_idx` 或上述 `REFIDX_` 值。缺少消息 id 时，按 ref index 查询当前实例的内存对照表；对照表记录收到和发出的消息，保留 2 分钟，查不到时 `messageId` 为空串 |
+| 收到引用消息 | `session.quote` | 须存在显式引用标识（`message_reference.message_id`、`msg_elements[0]` 的 `id` / `message_id` / `msg_idx` 或 `message_scene.ext` 的 `ref_msg_idx`）才视为引用，无标识的 `message_type` 103 被动回显会忽略。原文与附件在 `message_type` 为 103 时取 `msg_elements[0]`，不从纯文本反推附件。消息 id 优先取 `message_reference.message_id` 或引用元素中的 `id` / `message_id`；`REFIDX_` 开头的 `message_reference.message_id` 按 ref index 处理。ref index 优先取 `message_scene.ext` 的 `ref_msg_idx`，再取 `msg_elements[0].msg_idx` 或上述 `REFIDX_` 值。缺少消息 id 时，按 ref index 查询当前实例的内存对照表；对照表记录收到和发出的消息，保留 2 分钟，查不到时 `messageId` 为空串 |
 | 被动回复 `msg_id` + `msg_seq` | `session.reply()` | `msg_seq` 集中分配，默认上限 5 |
 | **被动回复 `event_id`** | `session.reply()` | 对 `GROUP_ADD_ROBOT`、`INTERACTION_CREATE`、`*_MSG_RECEIVE`、`FRIEND_ADD` 自动改用 event_id，不消耗主动额度；`session.canReply` 可判断 |
 | 主动消息 | `session.send(msg, target?)` / `ctx.api.sendMessage()` | 群聊需群主打开机器人的「主动消息」权限；单聊有频控 |
