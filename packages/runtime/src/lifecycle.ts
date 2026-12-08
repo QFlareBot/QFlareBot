@@ -6,10 +6,11 @@ import { Keys } from './store.js'
 import type { RuntimeEnv } from './types.js'
 
 /**
- * isolate 内每个插件的就绪过程，按插件名存一个 Promise，并发请求都 await 同一个。
- * 以前是「开始跑就记下」：onBoot 还没跑完，并发进来的请求就已经进了处理器；onInstall 也会被并发请求各跑一遍
+ * isolate 内已完成生命周期钩子的插件名集合。
+ * 只在 runHooks 完成后写入，不跨请求共享未决 I/O Promise（workerd 禁止跨 IoContext await 别的请求的 KV/D1 Promise）；
+ * 冷启动瞬间的并发请求各自在自己的 IoContext 里跑完幂等的 onInstall 与 onBoot 再进处理器，之后都直接命中 ready。
  */
-const ready = new Map<string, Promise<void>>()
+const ready = new Set<string>()
 const failed = new Map<string, string>()
 
 /**
@@ -29,7 +30,7 @@ const failed = new Map<string, string>()
  * 所以重跑是安全的（本意就是「幂等」这两个字）。老部署的标记值是旧格式（可能是空串或
  * 任意字符串），与版本号对不上，因此会在下次冷启动时补跑一次——这正是我们想要的。
  */
-export function ensureReady(
+export async function ensureReady(
   plugin: RegisteredPlugin,
   def: PluginDefinition<unknown>,
   env: RuntimeEnv,
@@ -38,20 +39,14 @@ export function ensureReady(
   strict = false,
 ): Promise<void> {
   const { name } = plugin.manifest
-  let task = ready.get(name)
-  if (!task) {
-    task = runHooks(plugin, def, env, contexts, logger).catch((err: unknown) => {
-      ready.delete(name)
-      throw err
-    })
-    ready.set(name, task)
+  if (!ready.has(name)) {
+    await runHooks(plugin, def, env, contexts, logger)
+    ready.add(name)
   }
-  return strict
-    ? task.then(() => {
-        const error = failed.get(name)
-        if (error) throw new Error(error)
-      })
-    : task
+  if (strict) {
+    const error = failed.get(name)
+    if (error) throw new Error(error)
+  }
 }
 
 async function runHooks(

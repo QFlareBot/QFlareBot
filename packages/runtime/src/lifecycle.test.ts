@@ -1,6 +1,7 @@
 /**
- * 生命周期钩子在并发请求下的约束：所有请求 await 同一次就绪过程。
- * 以前 onBoot 一开始跑就记成「已启动」，并发进来的请求不等它跑完就进了处理器；onInstall 也会被各跑一遍。
+ * 生命周期钩子在并发与顺序请求下的约束：
+ * 不跨请求共享未决 I/O Promise（避免 workerd IoContext 违规），冷启动并发请求各自在自己的
+ * IoContext 内等 onInstall/onBoot 跑完再进处理器；任一请求完成后标记 ready，后续请求直接跳过。
  */
 import type { Logger, PluginDefinition } from '@qqbot/sdk'
 import { beforeEach, describe, expect, it } from 'vitest'
@@ -29,16 +30,16 @@ const tick = () => new Promise((r) => setTimeout(r, 0))
 beforeEach(() => resetLifecycle())
 
 describe('ensureReady', () => {
-  it('onBoot 跑完之前，并发请求都在等，不会提前进处理器', async () => {
+  it('onBoot 跑完之前请求不会提前进处理器；并发请求各自在独立上下文执行，完成后后续请求不再重跑', async () => {
     const env = { KV: createKV() } as unknown as RuntimeEnv
-    const gate = deferred()
+    const gates = [deferred(), deferred()]
     let boots = 0
     const def = {
       name: 'p',
       hooks: {
         onBoot: async () => {
-          boots++
-          await gate.promise
+          const i = boots++
+          await gates[i]?.promise
         },
       },
     } as unknown as PluginDefinition<unknown>
@@ -48,14 +49,25 @@ describe('ensureReady', () => {
     const second = ensureReady(registered('p'), def, env, contexts, logger).then(() => done.push(2))
     await tick()
     expect(done).toEqual([])
+    // 不跨请求共享未决 Promise：两个并发冷启动请求各自跑自己的 onBoot
+    expect(boots).toBe(2)
 
-    gate.resolve()
-    await Promise.all([first, second])
+    // 先放行第一个请求：第一个完成并标记 ready，第二个仍须等自己的 onBoot 完成
+    gates[0]!.resolve()
+    await first
+    expect(done).toEqual([1])
+
+    // 已标记 ready 后，新进来的请求直接跳过 onBoot
+    await ensureReady(registered('p'), def, env, contexts, logger)
+    expect(boots).toBe(2)
+
+    gates[1]!.resolve()
+    await second
     expect(done).toEqual([1, 2])
-    expect(boots).toBe(1)
+    expect(boots).toBe(2)
   })
 
-  it('onInstall 并发只跑一次，KV 标记写一次', async () => {
+  it('onInstall 并发请求不共享未决 I/O Promise，完成后标记写入 KV 且后续请求跳过', async () => {
     const kv = createKV()
     const env = { KV: kv } as unknown as RuntimeEnv
     const gate = deferred()
@@ -70,15 +82,19 @@ describe('ensureReady', () => {
       },
     } as unknown as PluginDefinition<unknown>
 
-    const all = Promise.all([1, 2, 3].map(() => ensureReady(registered('p'), def, env, contexts, logger)))
+    const all = Promise.all([1, 2].map(() => ensureReady(registered('p'), def, env, contexts, logger)))
     await tick()
+    expect(installs).toBe(2)
     gate.resolve()
     await all
-    expect(installs).toBe(1)
     expect(kv.store.get('rt:installed:p')).toBe('1.0.0')
+
+    // 完成后后续请求直接命中 ready，不再跑 onInstall 也不再读 KV
+    await ensureReady(registered('p'), def, env, contexts, logger)
+    expect(installs).toBe(2)
   })
 
-  it('onInstall 失败本 isolate 不重试，onBoot 照跑；KV 标记跨部署只跑一次', async () => {
+  it('onInstall 失败本 isolate 不重试，onBoot 照跑；strict 模式在首次与后续调用均抛错；KV 标记跨部署只跑一次', async () => {
     const kv = createKV()
     const env = { KV: kv } as unknown as RuntimeEnv
     const calls: string[] = []
@@ -97,11 +113,13 @@ describe('ensureReady', () => {
     await ensureReady(registered('p'), def, env, contexts, logger)
     expect(calls).toEqual(['install', 'boot'])
     expect(kv.store.has('rt:installed:p')).toBe(false)
+    // strict 模式仍能看到记录下来的失败原因
+    await expect(ensureReady(registered('p'), def, env, contexts, logger, true)).rejects.toThrow('建表失败')
 
     // 新 isolate（resetLifecycle）：标记已在的插件不再跑 onInstall，onBoot 每个 isolate 一次
     kv.store.set('rt:installed:p', '1.0.0')
     resetLifecycle()
-    await ensureReady(registered('p'), def, env, contexts, logger)
+    await ensureReady(registered('p'), def, env, contexts, logger, true)
     expect(calls).toEqual(['install', 'boot', 'boot'])
   })
 

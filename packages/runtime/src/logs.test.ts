@@ -186,22 +186,77 @@ describe('dispatchStats', () => {
     expect(await dispatchStats(env, fetchImpl, bg.waitUntil)).toMatchObject({ last24h: 3670, sampled: true })
   })
 
-  it('缓存一分钟：期间不再查，过期后先给旧值再后台刷新；刷新中不重复发请求', async () => {
+  it('缓存一分钟：期间不再查，过期后先给旧值再后台刷新；刷新中不重复发请求也不向第二个 waitUntil 传共享 Promise', async () => {
     const { fetchImpl, calls } = telemetry([calc([['true', 1]]), calc([['true', 2]])])
-    const bg = background()
-    await dispatchStats(env, fetchImpl, bg.waitUntil)
-    await dispatchStats(env, fetchImpl, bg.waitUntil)
-    await bg.settle()
+    const bg1 = background()
+    const bg2Calls: Array<Promise<unknown>> = []
+    const waitUntil2 = (p: Promise<unknown>) => void bg2Calls.push(p)
+
+    await dispatchStats(env, fetchImpl, bg1.waitUntil)
+    await dispatchStats(env, fetchImpl, waitUntil2)
+    // 请求 2 命中 refreshingAt 窗口：不调用 waitUntil2，不跨请求传递请求 1 的未决 Promise
+    expect(bg2Calls).toHaveLength(0)
+    await bg1.settle()
     expect(calls).toHaveLength(1)
-    expect((await dispatchStats(env, fetchImpl, bg.waitUntil))?.last24h).toBe(1)
+    expect((await dispatchStats(env, fetchImpl, bg1.waitUntil))?.last24h).toBe(1)
     expect(calls).toHaveLength(1)
 
     const realNow = Date.now
     Date.now = () => realNow() + 61_000
     try {
-      expect((await dispatchStats(env, fetchImpl, bg.waitUntil))?.last24h).toBe(1)
-      await bg.settle()
-      expect((await dispatchStats(env, fetchImpl, bg.waitUntil))?.last24h).toBe(2)
+      expect((await dispatchStats(env, fetchImpl, bg1.waitUntil))?.last24h).toBe(1)
+      await bg1.settle()
+      expect((await dispatchStats(env, fetchImpl, bg1.waitUntil))?.last24h).toBe(2)
+    } finally {
+      Date.now = realNow
+    }
+  })
+
+  it('刷新挂死超过超时窗口后自动恢复，且迟到的旧刷新不会覆盖新结果', async () => {
+    let releaseFirst!: (res: Response) => void
+    let callCount = 0
+    const fetchImpl = (async () => {
+      callCount++
+      if (callCount === 1) {
+        return new Promise<Response>((resolve) => {
+          releaseFirst = resolve
+        })
+      }
+      return new Response(JSON.stringify({ success: true, result: calc([['true', 99]]) }), { status: 200 })
+    }) as typeof fetch
+
+    const realNow = Date.now
+    let now = 1_000_000
+    Date.now = () => now
+    try {
+      const bg1 = background()
+      const bg2 = background()
+      const bg3 = background()
+
+      // 请求 1 启动刷新但一直挂住
+      expect(await dispatchStats(env, fetchImpl, bg1.waitUntil)).toBeNull()
+      expect(callCount).toBe(1)
+
+      // 19 秒内仍在刷新窗口，请求 2 不重复启动也不注册 waitUntil
+      now += 19_000
+      let bg2Count = 0
+      expect(await dispatchStats(env, fetchImpl, (p) => { bg2Count++; bg2.waitUntil(p) })).toBeNull()
+      expect(bg2Count).toBe(0)
+      expect(callCount).toBe(1)
+
+      // 超过 20 秒窗口后自愈：请求 3 重新发起后台刷新
+      now += 2_000
+      let bg3Count = 0
+      expect(await dispatchStats(env, fetchImpl, (p) => { bg3Count++; bg3.waitUntil(p) })).toBeNull()
+      expect(bg3Count).toBe(1)
+      expect(callCount).toBe(2)
+      await bg3.settle()
+      expect((await dispatchStats(env, fetchImpl, bg3.waitUntil))?.last24h).toBe(99)
+
+      // 迟到的请求 1 最终返回旧数据，不能覆盖请求 3 已经写好的缓存
+      releaseFirst(new Response(JSON.stringify({ success: true, result: calc([['true', 1]]) }), { status: 200 }))
+      await bg1.settle()
+      expect((await dispatchStats(env, fetchImpl, bg3.waitUntil))?.last24h).toBe(99)
     } finally {
       Date.now = realNow
     }

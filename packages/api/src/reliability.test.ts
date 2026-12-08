@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBindTask, pollBindResult } from './bind.js'
 import { QQBotClient } from './client.js'
+import { requestJson } from './request.js'
 import type { TokenProvider } from './token.js'
 
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(data), { status, headers })
@@ -144,6 +145,50 @@ describe('请求期限', () => {
     await vi.advanceTimersByTimeAsync(20_000)
     expect(await result).toMatchObject({ ok: false, error: 'QQ API 请求超时' })
     expect(fetch).toHaveBeenCalledTimes(3)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('requestJson 将当次尝试的 signal 与 deadline 传给 init，并在调用方取消时立即中止且不重试', async () => {
+    vi.useFakeTimers()
+    let attemptCtx: { signal: AbortSignal; deadline: number } | undefined
+    const fetch = vi.fn<typeof fetch>(async (_url, init) => new Promise<Response>((_, reject) => {
+      init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true })
+    }))
+    const ac = new AbortController()
+    const deadline = Date.now() + 5_000
+    const pending = requestJson(
+      fetch,
+      'https://example.test/ping',
+      async (_refresh, ctx) => {
+        attemptCtx = ctx
+        return { method: 'GET' }
+      },
+      { retry: true, deadline, signal: ac.signal },
+    )
+    const caught = pending.catch((err: unknown) => err)
+    await Promise.resolve()
+    expect(attemptCtx?.deadline).toBe(deadline)
+    expect(attemptCtx?.signal.aborted).toBe(false)
+
+    const reason = new Error('aborted by caller')
+    ac.abort(reason)
+    expect(await caught).toBe(reason)
+    expect(attemptCtx?.signal.aborted).toBe(true)
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('requestJson 在重试等待期间收到调用方取消，立即结束且不残留定时器', async () => {
+    vi.useFakeTimers()
+    const fetch = vi.fn<typeof fetch>().mockResolvedValueOnce(json({}, 503))
+    const ac = new AbortController()
+    const pending = requestJson(fetch, 'https://example.test/ping', { method: 'GET' }, { retry: true, signal: ac.signal })
+    const caught = pending.catch((err: unknown) => err)
+    await vi.advanceTimersByTimeAsync(50)
+    const reason = new Error('cancel backoff')
+    ac.abort(reason)
+    expect(await caught).toBe(reason)
+    expect(fetch).toHaveBeenCalledTimes(1)
     expect(vi.getTimerCount()).toBe(0)
   })
 })

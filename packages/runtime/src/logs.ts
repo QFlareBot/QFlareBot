@@ -196,13 +196,14 @@ async function fetchStats(env: RuntimeEnv, fetchImpl: typeof fetch): Promise<Dis
   return { total: last24h, last24h, errors24h, ...(sampled ? { sampled } : {}) }
 }
 
-let statsCache: { key: string; at: number; value: DispatchStats | null; pending?: Promise<void> | undefined } | null = null
+let statsCache: { key: string; at: number; value: DispatchStats | null; refreshingAt?: number | undefined } | null = null
 
 /**
  * 24 小时事件数与出错数；查不到（没 token、缺权限、接口出错）或还没查回来时返回 null。
  *
  * 面板概览页定时拉 /admin/status，而一次查询要好几秒，绝不能让 status 等它：
- * 结果（包括查不到）缓存 STATS_TTL_MS，过期或还没有时都只在后台刷新，先返回手上的值
+ * 结果（包括查不到）缓存 STATS_TTL_MS，过期或还没有时都只在后台刷新，先返回手上的值。
+ * 用纯时间戳 refreshingAt 抑制并发重复刷新，不跨请求传递未决 Promise 给别的请求的 waitUntil。
  */
 export async function dispatchStats(
   env: RuntimeEnv,
@@ -213,15 +214,20 @@ export async function dispatchStats(
   const key = `${env.CF_ACCOUNT_ID}:${workerName(env)}`
   if (statsCache?.key !== key) statsCache = { key, at: 0, value: null }
   const entry = statsCache
-  const refresh = () =>
-    (entry.pending ??= fetchStats(env, fetchImpl)
+  const now = Date.now()
+  const refreshing = entry.refreshingAt !== undefined && now >= entry.refreshingAt && now - entry.refreshingAt < TIMEOUT_MS
+  if (now - entry.at > STATS_TTL_MS && !refreshing) {
+    entry.refreshingAt = now
+    const refresh = fetchStats(env, fetchImpl)
       .catch(() => null)
       .then((value) => {
+        if (entry.refreshingAt !== now) return
         entry.value = value
         entry.at = Date.now()
-        entry.pending = undefined
-      }))
-  if (Date.now() - entry.at > STATS_TTL_MS) waitUntil(refresh())
+        entry.refreshingAt = undefined
+      })
+    waitUntil(refresh)
+  }
   return entry.value
 }
 

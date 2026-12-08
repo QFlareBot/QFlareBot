@@ -54,20 +54,14 @@ const SCHEMA = [
 const BUMP_SQL = `UPDATE ${STATE_TABLE} SET seq = seq + 1 WHERE id = 1 AND until > ?`
 const INSERT_SQL = `INSERT INTO ${TABLE} (slot, seq, ${COLUMNS.join(', ')}) SELECT seq % ${LIVE_SLOTS}, seq, ${COLUMNS.map(() => '?').join(', ')} FROM ${STATE_TABLE} WHERE id = 1 AND until > ? LIMIT changes() ON CONFLICT(slot) DO UPDATE SET seq = excluded.seq, ${COLUMNS.map((c) => `${c} = excluded.${c}`).join(', ')}`
 
-let schemaReady: Promise<void> | null = null
+let schemaReady = new WeakSet<D1Database>()
 
-/** 未绑定 D1 时返回 null，调用方按"没有事件记录"处理 */
-function ensureSchema(env: RuntimeEnv): Promise<void> | null {
-  const db = env.DB
-  if (!db) return null
+async function ensureSchema(db: D1Database): Promise<void> {
+  const set = schemaReady
+  if (set.has(db)) return
   // D1 的 exec 按行拆语句：三条一行一条，一次发过去，新 isolate 上只多一次往返而不是三次
-  schemaReady ??= (async () => {
-    await db.exec(SCHEMA.join('\n'))
-  })().catch((err) => {
-    schemaReady = null
-    throw err
-  })
-  return schemaReady
+  await db.exec(SCHEMA.join('\n'))
+  set.add(db)
 }
 
 export interface RecordInput {
@@ -84,14 +78,14 @@ export interface RecordInput {
 
 /** 写入失败只记日志，绝不影响事件处理 */
 export async function recordEvent(env: RuntimeEnv, input: RecordInput, logger: Logger): Promise<void> {
-  const ready = ensureSchema(env)
-  if (!ready || !env.DB) return
+  const db = env.DB
+  if (!db) return
   try {
-    await ready
+    await ensureSchema(db)
     const now = Date.now()
-    await env.DB.batch([
-      env.DB.prepare(BUMP_SQL).bind(now),
-      env.DB.prepare(INSERT_SQL).bind(
+    await db.batch([
+      db.prepare(BUMP_SQL).bind(now),
+      db.prepare(INSERT_SQL).bind(
         input.id,
         now,
         input.event,
@@ -113,11 +107,11 @@ export async function recordEvent(env: RuntimeEnv, input: RecordInput, logger: L
 
 /** 开启（续期）或关闭实时调试；返回写到什么时候为止，关闭时为 0 */
 export async function setLiveDebug(env: RuntimeEnv, on: boolean): Promise<number | null> {
-  const ready = ensureSchema(env)
-  if (!ready || !env.DB) return null
-  await ready
+  const db = env.DB
+  if (!db) return null
+  await ensureSchema(db)
   const until = on ? Date.now() + LIVE_TTL_MS : 0
-  await env.DB.prepare(`UPDATE ${STATE_TABLE} SET until = ? WHERE id = 1`).bind(until).run()
+  await db.prepare(`UPDATE ${STATE_TABLE} SET until = ? WHERE id = 1`).bind(until).run()
   return until
 }
 
@@ -125,26 +119,26 @@ export async function listEvents(
   env: RuntimeEnv,
   options: { limit?: number; before?: number } = {},
 ): Promise<EventRecord[]> {
-  const ready = ensureSchema(env)
-  if (!ready || !env.DB) return []
-  await ready
+  const db = env.DB
+  if (!db) return []
+  await ensureSchema(db)
   const limit = Math.min(LIVE_SLOTS, Math.max(1, options.limit ?? LIVE_SLOTS))
   const fields = COLUMNS.join(', ')
   const stmt = options.before
-    ? env.DB.prepare(`SELECT ${fields} FROM ${TABLE} WHERE ts < ? ORDER BY seq DESC LIMIT ?`).bind(options.before, limit)
-    : env.DB.prepare(`SELECT ${fields} FROM ${TABLE} ORDER BY seq DESC LIMIT ?`).bind(limit)
+    ? db.prepare(`SELECT ${fields} FROM ${TABLE} WHERE ts < ? ORDER BY seq DESC LIMIT ?`).bind(options.before, limit)
+    : db.prepare(`SELECT ${fields} FROM ${TABLE} ORDER BY seq DESC LIMIT ?`).bind(limit)
   const { results } = await stmt.all<EventRecord>()
   return results
 }
 
 export async function clearEvents(env: RuntimeEnv): Promise<void> {
-  const ready = ensureSchema(env)
-  if (!ready || !env.DB) return
-  await ready
-  await env.DB.exec(`DELETE FROM ${TABLE}`)
+  const db = env.DB
+  if (!db) return
+  await ensureSchema(db)
+  await db.exec(`DELETE FROM ${TABLE}`)
 }
 
 /** 测试用 */
 export function resetEventsSchema(): void {
-  schemaReady = null
+  schemaReady = new WeakSet()
 }

@@ -1,5 +1,5 @@
 import type { Logger } from '@qqbot/sdk'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearEvents, listEvents, LIVE_SLOTS, recordEvent, resetEventsSchema, setLiveDebug, type RecordInput } from './events.js'
 import { createD1, createKV } from './testing/mocks.js'
 import type { RuntimeEnv } from './types.js'
@@ -85,5 +85,16 @@ describe('实时调试记录', () => {
     const env = { KV: createKV() } as unknown as RuntimeEnv
     expect(await setLiveDebug(env, true)).toBeNull()
     expect(await listEvents(env)).toEqual([])
+  })
+
+  it('建表成功后同一 D1 实例不再重复 exec，resetEventsSchema 会重置', async () => {
+    const env = envWithD1()
+    const execSpy = vi.spyOn(env.DB, 'exec')
+    await setLiveDebug(env, true)
+    await listEvents(env)
+    expect(execSpy).toHaveBeenCalledTimes(1)
+    resetEventsSchema()
+    await listEvents(env)
+    expect(execSpy).toHaveBeenCalledTimes(2)
   })
 })

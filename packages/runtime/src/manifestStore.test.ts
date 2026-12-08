@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
   addPendingCleanup,
   addRetiredDoClasses,
@@ -237,6 +237,26 @@ describe('老库迁移', () => {
     }) as typeof racing.prepare
     resetManifestSchema()
     await expect(listManifestPlugins(racing)).resolves.toEqual([])
+  })
+
+  it('建表与迁移成功后同一 D1 不再重复 exec，失败则下次重试', async () => {
+    const db = createManifestD1()
+    const realExec = db.exec.bind(db)
+    let fail = true
+    const execSpy = vi.fn(async (sql: string) => {
+      if (fail) {
+        fail = false
+        throw new Error('schema exec failed')
+      }
+      return realExec(sql)
+    })
+    db.exec = execSpy as typeof db.exec
+    resetManifestSchema()
+
+    await expect(listManifestPlugins(db)).rejects.toThrow('schema exec failed')
+    await expect(listManifestPlugins(db)).resolves.toEqual([])
+    await expect(listManifestPlugins(db)).resolves.toEqual([])
+    expect(execSpy).toHaveBeenCalledTimes(2)
   })
 })
 

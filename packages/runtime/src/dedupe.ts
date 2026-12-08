@@ -25,26 +25,19 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS ${TABLE} (slot INTEGER PRIMARY KEY, i
  */
 const CLAIM_SQL = `INSERT INTO ${TABLE} (slot, id) VALUES (?, ?) ON CONFLICT(slot) DO UPDATE SET id = excluded.id WHERE ${TABLE}.id != excluded.id`
 
-let schemaReady: Promise<void> | null = null
+let schemaReady = new WeakSet<D1Database>()
 let legacyPruned = false
 
-/** 未绑定 D1 时返回 null，调用方降级到 KV */
-function ensureSchema(env: RuntimeEnv): Promise<void> | null {
-  const db = env.DB
-  if (!db) return null
-  schemaReady ??= db.exec(SCHEMA).then(
-    () => undefined,
-    (err: unknown) => {
-      schemaReady = null
-      throw err
-    },
-  )
-  return schemaReady
+async function ensureSchema(db: D1Database): Promise<void> {
+  const set = schemaReady
+  if (set.has(db)) return
+  await db.exec(SCHEMA)
+  set.add(db)
 }
 
 /** 测试用：清掉建表状态 */
 export function resetDedupeSchema(): void {
-  schemaReady = null
+  schemaReady = new WeakSet()
   legacyPruned = false
 }
 
@@ -83,12 +76,11 @@ async function claimViaKv(env: RuntimeEnv, id: string, ttlSec: number): Promise<
  * 宁可重复处理也不能把事件丢掉。`ttlSec` 只对 KV 降级有意义：格子没有过期，只会被覆盖。
  */
 export async function claimEvent(env: RuntimeEnv, id: string, ttlSec: number): Promise<boolean> {
-  const ready = ensureSchema(env)
   const db = env.DB
-  if (!ready || !db) return claimViaKv(env, id, ttlSec)
+  if (!db) return claimViaKv(env, id, ttlSec)
 
   try {
-    await ready
+    await ensureSchema(db)
     const result = await db.prepare(CLAIM_SQL).bind(dedupeSlot(id), id).run()
     return result.meta.changes === 1
   } catch {

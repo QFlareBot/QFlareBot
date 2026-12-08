@@ -25,22 +25,18 @@ export interface SavedPanel {
 /** 一个场景最多记这么多项（一个插件的命令加起来也到不了） */
 const MAX_ITEMS = 500
 
-let schemaReady: Promise<void> | null = null
+let schemaReady = new WeakSet<D1Database>()
 
-function ensureSchema(db: D1Database): Promise<void> {
-  schemaReady ??= db.exec(SCHEMA).then(
-    () => undefined,
-    (err: unknown) => {
-      schemaReady = null
-      throw err
-    },
-  )
-  return schemaReady
+async function ensureSchema(db: D1Database): Promise<void> {
+  const set = schemaReady
+  if (set.has(db)) return
+  await db.exec(SCHEMA)
+  set.add(db)
 }
 
 /** 测试用 */
 export function resetQQPanelSchema(): void {
-  schemaReady = null
+  schemaReady = new WeakSet()
 }
 
 export async function readSavedPanel(env: RuntimeEnv, scope: string): Promise<SavedPanel | null> {

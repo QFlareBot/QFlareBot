@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { claimEvent, dedupeSlot, pruneSeenEvents, resetDedupeSchema } from './dedupe.js'
 import { createD1, createKV } from './testing/mocks.js'
 import type { RuntimeEnv } from './types.js'
@@ -41,6 +41,35 @@ describe('claimEvent（D1 路径）', () => {
     expect(await claimEvent(env, 'evt-1', 600)).toBe(true)
     // 降级后走 KV，仍然能去重
     expect(await claimEvent(env, 'evt-1', 600)).toBe(false)
+  })
+
+  it('建表成功后同一 D1 实例不再重复 exec，失败会重试，resetDedupeSchema 会重置', async () => {
+    const db = createD1()
+    const realExec = db.exec.bind(db)
+    let failFirst = true
+    const execSpy = vi.fn(async (sql: string) => {
+      if (failFirst) {
+        failFirst = false
+        throw new Error('transient exec error')
+      }
+      return realExec(sql)
+    })
+    db.exec = execSpy as typeof db.exec
+    const env = { KV: createKV(), DB: db } as unknown as RuntimeEnv
+
+    // 第一次建表失败：降级 KV，不记入 schemaReady
+    expect(await claimEvent(env, 'evt-1', 600)).toBe(true)
+    expect(execSpy).toHaveBeenCalledTimes(1)
+
+    // 第二次重试建表成功，第三次命中 WeakSet 不再 exec
+    expect(await claimEvent(env, 'evt-2', 600)).toBe(true)
+    expect(await claimEvent(env, 'evt-3', 600)).toBe(true)
+    expect(execSpy).toHaveBeenCalledTimes(2)
+
+    // resetDedupeSchema 后重新建表
+    resetDedupeSchema()
+    expect(await claimEvent(env, 'evt-4', 600)).toBe(true)
+    expect(execSpy).toHaveBeenCalledTimes(3)
   })
 })
 

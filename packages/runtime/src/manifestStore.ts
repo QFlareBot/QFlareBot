@@ -78,23 +78,20 @@ async function migratePluginColumns(db: D1Database): Promise<void> {
   }
 }
 
-let schemaReady: Promise<void> | null = null
+let schemaReady = new WeakSet<D1Database>()
 
-function ensureSchema(db: D1Database): Promise<void> {
+async function ensureSchema(db: D1Database): Promise<void> {
+  const set = schemaReady
+  if (set.has(db)) return
   // D1 的 exec 按行拆语句：每条压成一行，建表和索引只要一次往返
-  schemaReady ??= (async () => {
-    await db.exec(SCHEMA.map((stmt) => stmt.replace(/\n\s*/g, ' ')).join('\n'))
-    await migratePluginColumns(db)
-  })().catch((err) => {
-    schemaReady = null
-    throw err
-  })
-  return schemaReady
+  await db.exec(SCHEMA.map((stmt) => stmt.replace(/\n\s*/g, ' ')).join('\n'))
+  await migratePluginColumns(db)
+  set.add(db)
 }
 
 /** 测试用：清掉建表状态 */
 export function resetManifestSchema(): void {
-  schemaReady = null
+  schemaReady = new WeakSet()
 }
 
 /** D1 里记录的插件条目：构建机据此拉源码编译 */
