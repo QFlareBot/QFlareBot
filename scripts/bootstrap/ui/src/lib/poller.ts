@@ -17,22 +17,26 @@ export function createPoller(
   let timer: ReturnType<typeof setTimeout> | null = null
   let active = false
   let failures = 0
+  let gen = 0
 
   async function run() {
     timer = null
     if (!active) return
+    const myGen = gen
     let again = true
     try {
       again = await tick()
+      if (myGen !== gen) return
       failures = 0
     } catch (err) {
+      if (myGen !== gen) return
       if (err instanceof ApiError && err.offline && ++failures >= maxFailures) {
         active = false
         onOffline()
         return
       }
     }
-    if (!active) return
+    if (!active || myGen !== gen) return
     if (!again) {
       active = false
       return
@@ -44,10 +48,13 @@ export function createPoller(
     start() {
       if (active) return
       active = true
+      failures = 0
+      gen++
       void run()
     },
     stop() {
       active = false
+      gen++
       if (timer) clearTimeout(timer)
       timer = null
     },

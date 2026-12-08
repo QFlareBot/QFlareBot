@@ -2,6 +2,13 @@
 @import '../../../../packages/ui/src/styles.css';
 @import './motion.css';
 
-/* 面板组件在另一个包里，Tailwind 自动扫描不到 */
-@source '../../../../packages/ui/src/components';
+/* 只扫向导实际用到的面板组件（含 ConfirmHost 间接依赖的 QDialog），避免把整个面板的样式打进来 */
+@source '../../../../packages/ui/src/components/BrandMark.vue';
+@source '../../../../packages/ui/src/components/ConfirmHost.vue';
+@source '../../../../packages/ui/src/components/ui/QBadge.vue';
+@source '../../../../packages/ui/src/components/ui/QButton.vue';
+@source '../../../../packages/ui/src/components/ui/QCollapse.vue';
+@source '../../../../packages/ui/src/components/ui/QDialog.vue';
+@source '../../../../packages/ui/src/components/ui/QField.vue';
+@source '../../../../packages/ui/src/components/ui/QInput.vue';
 @source './';

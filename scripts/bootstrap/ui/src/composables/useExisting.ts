@@ -29,13 +29,18 @@ export function useExisting(workerName: Ref<string>) {
     workerName,
     (name, old) => {
       clearTimeout(timer)
+      seq++
       info.value = null
+      checking.value = false
       if (old === undefined) void check(name)
       else timer = setTimeout(() => void check(name), 600)
     },
     { immediate: true },
   )
-  onScopeDispose(() => clearTimeout(timer))
+  onScopeDispose(() => {
+    seq++
+    clearTimeout(timer)
+  })
 
   return { info, checking }
 }

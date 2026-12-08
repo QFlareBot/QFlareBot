@@ -13,9 +13,11 @@ export function useAutoVerify<T>(verify: (value: string) => Promise<T>, { delay 
   const error = shallowRef<Error | null>(null)
   let timer: ReturnType<typeof setTimeout> | undefined
   let seq = 0
+  let pasted = false
 
   async function run() {
     clearTimeout(timer)
+    pasted = false
     const v = input.value.trim()
     const id = ++seq
     result.value = null
@@ -44,14 +46,19 @@ export function useAutoVerify<T>(verify: (value: string) => Promise<T>, { delay 
 
   watch(input, (v) => {
     // 一改输入，上一次的结论就不算数了
+    const ms = pasted ? 30 : delay
+    pasted = false
     seq++
     result.value = null
     error.value = null
     status.value = 'idle'
-    if (v.trim()) schedule()
+    if (v.trim()) schedule(ms)
     else clearTimeout(timer)
   })
-  onScopeDispose(() => clearTimeout(timer))
+  onScopeDispose(() => {
+    seq++
+    clearTimeout(timer)
+  })
 
   return {
     input,
@@ -59,7 +66,10 @@ export function useAutoVerify<T>(verify: (value: string) => Promise<T>, { delay 
     result,
     error,
     run,
-    /** input 的 paste 事件里调：值在 paste 之后的 input 事件里才更新，所以排到下一轮 */
-    onPaste: () => schedule(30),
+    /** input 的 paste 事件里调：值在 paste 之后的 input 事件里才更新，标记粘贴并在值未变时按 30ms 兜底 */
+    onPaste() {
+      pasted = true
+      schedule(30)
+    },
   }
 }
