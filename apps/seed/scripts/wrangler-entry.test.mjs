@@ -40,15 +40,38 @@ async function readLocalWorker(cwd, entry) {
   child.stdout.on('data', (chunk) => { output += chunk })
   child.stderr.on('data', (chunk) => { output += chunk })
   try {
-    for (let attempt = 0; attempt < 80 && child.exitCode === null; attempt++) {
-      const response = await fetch(`http://127.0.0.1:${port}`, { signal: AbortSignal.timeout(250) }).catch(() => undefined)
-      if (response?.ok) return await response.json()
-      await delay(100)
+    const deadline = Date.now() + 20_000
+    let lastError
+    while (child.exitCode === null && child.signalCode === null) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) break
+      try {
+        // AbortSignal.timeout 同时约束响应头与响应体读取，必须把 response.json() 也纳入重试捕获。
+        const response = await fetch(`http://127.0.0.1:${port}`, {
+          signal: AbortSignal.timeout(Math.min(1_500, remaining)),
+        })
+        if (response.ok) return await response.json()
+        lastError = new Error(`HTTP ${response.status}`)
+        await response.body?.cancel().catch(() => undefined)
+      } catch (error) {
+        lastError = error
+      }
+      const wait = Math.min(100, deadline - Date.now())
+      if (wait > 0) await delay(wait)
     }
-    throw new Error(`Wrangler dev 未成功启动：\n${output}`)
+    const detail = lastError ? `\n最后一次探测失败：${lastError.message ?? lastError}` : ''
+    throw new Error(`Wrangler dev 未成功启动：${detail}\n${output}`)
   } finally {
-    if (child.exitCode === null && child.signalCode === null) child.kill()
-    await closed
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGTERM')
+      const forceKill = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+      }, 5_000)
+      forceKill.unref()
+      await closed.finally(() => clearTimeout(forceKill))
+    } else {
+      await closed
+    }
   }
 }
 
@@ -88,7 +111,7 @@ it.each([
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
-}, 15_000)
+}, 30_000)
 
 it.each(['deploy', 'dev'])('%s 指定入口脚本时从脚本目录查找 Wrangler 配置', async (command) => {
   const cwd = mkdtempSync(join(tmpdir(), 'qflarebot-wrangler-entry-'))
@@ -125,4 +148,4 @@ it.each(['deploy', 'dev'])('%s 指定入口脚本时从脚本目录查找 Wrangl
   } finally {
     rmSync(cwd, { recursive: true, force: true })
   }
-}, 15_000)
+}, 30_000)
