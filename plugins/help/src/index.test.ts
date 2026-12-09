@@ -742,7 +742,7 @@ describe('help 内置插件', () => {
     expect(sidReply).not.toContain('其他插件中的同名指令')
   })
 
-  it('转义描述中的 Setext 标题与分隔线符号（--- / === / + / -），防止伪造标题或分隔线', async () => {
+  it('转义行首 Setext 标题、分隔线与列表符号（--- / === / - - - / + / -），同时保留行内 - / + / = 可读性', async () => {
     const setext = buildSnapshot([
       {
         plugin: 'dash-plugin',
@@ -761,6 +761,33 @@ describe('help 内置插件', () => {
           },
         ],
       },
+      {
+        plugin: 'my-plugin',
+        displayName: '开发助手 v1-beta',
+        description: '- - -',
+        commands: [
+          {
+            plugin: 'my-plugin',
+            pluginDisplayName: '开发助手 v1-beta',
+            name: 'build',
+            aliases: [],
+            description: '支持 my-plugin、a=1、c++ 与 https://example.com/my-plugin?a=1+2',
+            bare: false,
+            permission: 'member',
+            permitted: true,
+          },
+          {
+            plugin: 'my-plugin',
+            pluginDisplayName: '开发助手 v1-beta',
+            name: 'list-item',
+            aliases: [],
+            description: '+ 行首加号',
+            bare: false,
+            permission: 'member',
+            permitted: true,
+          },
+        ],
+      },
     ])
 
     const detail = markdownOf(
@@ -772,9 +799,39 @@ describe('help 内置插件', () => {
       ).replies[0],
     )
     const lines = detail.split('\n')
-    expect(lines.some((line) => /^\s*[-=]+\s*$/.test(line))).toBe(false)
+    expect(lines.some((line) => /^\s*(?:[-=]\s*)+$/.test(line))).toBe(false)
+    expect(detail).toContain('**短横线助手**（dash-plugin）')
     expect(detail).toContain('\\-\\-\\-')
-    expect(detail).toContain('\\=\\=\\= 分隔线与 \\+ 列表 \\- 条目')
+    expect(detail).toContain('\\=\\=\\= 分隔线与 + 列表 - 条目')
+
+    // 行内标识/参数/表达式/URL 不应被误转义，整行分隔线 - - - 与行首 + 仍被转义
+    const readable = markdownOf(
+      (
+        await runCommand(help, 'helps', 'my-plugin', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(setext) } },
+        })
+      ).replies[0],
+    )
+    expect(readable.split('\n').some((line) => /^\s*(?:[-=]\s*)+$/.test(line))).toBe(false)
+    expect(readable).toContain('**开发助手 v1-beta**（my-plugin）')
+    expect(readable).toContain('\\- \\- \\-')
+    expect(readable).toContain('支持 my-plugin、a=1、c++ 与 https://example.com/my-plugin?a=1+2')
+    expect(readable).not.toContain('my\\-plugin')
+    expect(readable).not.toContain('a\\=1')
+    expect(readable).not.toContain('c\\+\\+')
+    expect(readable).toContain('\\+ 行首加号')
+
+    const overview = markdownOf(
+      (
+        await runCommand(help, 'helps', '', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(setext) } },
+        })
+      ).replies[0],
+    )
+    expect(overview).toContain('**开发助手 v1-beta**（my-plugin）')
+    expect(overview).toContain('支持 my-plugin、a=1、c++')
   })
 
   it('所有 /helps 渲染路径在极端多字节输入下严格满足 <= 1500 字节、合法 UTF-16、Markdown 闭合且不出现 1/1 页脚', async () => {
@@ -997,6 +1054,130 @@ describe('help 内置插件', () => {
         ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeHugePrefix) } },
       })
       assertRenderInvariants(nfHugePrefix.replies[0], md)
+    }
+  })
+
+  it('页脚回退临界长度（如 306B 插件名 / 前缀）下保持单调预算，总览与详情每一页严格 <= 1500 字节', async () => {
+    const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
+    const extractText = (reply: OutgoingMessage | undefined, md: boolean): string =>
+      md ? markdownOf(reply) : (reply as string)
+
+    const makeManyCommands = (pluginId: string, count = 20): PluginCommandCatalog => ({
+      plugin: pluginId,
+      displayName: '临界插件',
+      description: '用于验证页脚临界点预算单调性的插件',
+      commands: Array.from({ length: count }, (_, i) => ({
+        plugin: pluginId,
+        pluginDisplayName: '临界插件',
+        name: `task-${i + 1}`,
+        aliases: [`t${i + 1}`],
+        description: `执行第 ${i + 1} 项批处理与状态校验任务`,
+        usage: `/task-${i + 1} [参数]`,
+        bare: false,
+        permission: 'member' as const,
+        permitted: true,
+      })),
+    })
+
+    // 1. 插件详情页脚临界反例：plugin.plugin = 'a'.repeat(306) 与 '测'.repeat(102)（均为 306 UTF-8 字节）
+    for (const pluginId of ['a'.repeat(306), '测'.repeat(102), 'a'.repeat(308)]) {
+      const snap = buildSnapshot([makeManyCommands(pluginId, 24)])
+      for (const scene of ['group', 'guild'] as const) {
+        const md = scene === 'group'
+        const p1 = extractText(
+          (
+            await runCommand(help, 'helps', pluginId, {
+              session: { scene },
+              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
+            })
+          ).replies[0],
+          md,
+        )
+        expect(utf8Bytes(p1)).toBeLessThanOrEqual(1500)
+        const match = /第 1\/(\d+) 页/.exec(p1)
+        expect(match).not.toBeNull()
+        const total = Number(match![1])
+        expect(total).toBeGreaterThanOrEqual(2)
+        for (let p = 2; p <= total; p += 1) {
+          const next = extractText(
+            (
+              await runCommand(help, 'helps', `${pluginId} ${p}`, {
+                session: { scene },
+                ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
+              })
+            ).replies[0],
+            md,
+          )
+          expect(utf8Bytes(next)).toBeLessThanOrEqual(1500)
+          expect(next).toContain(`第 ${p}/${total} 页`)
+        }
+      }
+    }
+
+    // 2. 总览与详情前缀临界反例：prefix = '/'.repeat(306)、'/'.repeat(303) 及周边边界
+    for (const prefix of ['/'.repeat(306), '/'.repeat(303), '/'.repeat(308), '/'.repeat(125)]) {
+      const plugins = Array.from({ length: 4 }, (_, idx) => makeManyCommands(`mod-${idx + 1}`, 6))
+      const snap = buildSnapshot(plugins, [prefix])
+      for (const scene of ['group', 'guild'] as const) {
+        const md = scene === 'group'
+        // (a) 总览所有页 <= 1500 字节且 >= 2 页
+        const ov1 = extractText(
+          (
+            await runCommand(help, 'helps', '', {
+              session: { scene },
+              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
+            })
+          ).replies[0],
+          md,
+        )
+        expect(utf8Bytes(ov1)).toBeLessThanOrEqual(1500)
+        const ovMatch = /第 1\/(\d+) 页/.exec(ov1)
+        expect(ovMatch).not.toBeNull()
+        const ovTotal = Number(ovMatch![1])
+        expect(ovTotal).toBeGreaterThanOrEqual(2)
+        for (let p = 2; p <= ovTotal; p += 1) {
+          const ovNext = extractText(
+            (
+              await runCommand(help, 'helps', String(p), {
+                session: { scene },
+                ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
+              })
+            ).replies[0],
+            md,
+          )
+          expect(utf8Bytes(ovNext)).toBeLessThanOrEqual(1500)
+          expect(ovNext).toContain(`第 ${p}/${ovTotal} 页`)
+        }
+
+        // (b) 插件详情所有页 <= 1500 字节且 >= 2 页
+        const detail1 = extractText(
+          (
+            await runCommand(help, 'helps', 'mod-1', {
+              session: { scene },
+              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
+            })
+          ).replies[0],
+          md,
+        )
+        expect(utf8Bytes(detail1)).toBeLessThanOrEqual(1500)
+        const dMatch = /第 1\/(\d+) 页/.exec(detail1)
+        expect(dMatch).not.toBeNull()
+        const dTotal = Number(dMatch![1])
+        expect(dTotal).toBeGreaterThanOrEqual(2)
+        for (let p = 2; p <= dTotal; p += 1) {
+          const dNext = extractText(
+            (
+              await runCommand(help, 'helps', `mod-1 ${p}`, {
+                session: { scene },
+                ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
+              })
+            ).replies[0],
+            md,
+          )
+          expect(utf8Bytes(dNext)).toBeLessThanOrEqual(1500)
+          expect(dNext).toContain(`第 ${p}/${dTotal} 页`)
+        }
+      }
     }
   })
 })

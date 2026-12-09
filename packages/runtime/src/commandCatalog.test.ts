@@ -1168,4 +1168,273 @@ describe('core.commands 命令目录服务', () => {
       },
     })
   })
+
+  it('prepareToolProvider 向 ensureReady/contexts.prepare 透传锁定 snapshot、failedProviders 与 skipActorScoped', async () => {
+    const provA = definePlugin({
+      name: 'prov-a',
+      version: '1.0.0',
+      services: { dep: () => ({ from: 'a' }) },
+    })
+    const provB = definePlugin({
+      name: 'prov-b',
+      version: '1.0.0',
+      services: { dep: () => ({ from: 'b' }) },
+    })
+    let optFactoryCalls = 0
+    const optProv = definePlugin({
+      name: 'opt-prov',
+      version: '1.0.0',
+      services: {
+        opt: () => {
+          optFactoryCalls += 1
+          return { ok: true }
+        },
+      },
+    })
+    let scopedFactoryCalls = 0
+    const scopedProv = definePlugin({
+      name: 'scoped-prov',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*' },
+      services: {
+        scoped: (ctx) => {
+          scopedFactoryCalls += 1
+          return {
+            prefixes: ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list().prefixes,
+          }
+        },
+      },
+    })
+
+    let bootSeenDep: string | undefined
+    let bootSawOptError: string | undefined
+    let bootConfigTag: string | undefined
+    const toolHost = definePlugin({
+      name: 'boot-tool',
+      version: '1.0.0',
+      defaultConfig: { tag: 'default' },
+      depends: { dep: '*', opt: 'optional', scoped: '*' },
+      hooks: {
+        onBoot(ctx) {
+          bootSeenDep = ctx.service<{ from: string }>('dep').from
+          bootConfigTag = (ctx.config as { tag: string }).tag
+          try {
+            ctx.service('opt')
+          } catch (err) {
+            bootSawOptError = err instanceof Error ? err.message : String(err)
+          }
+        },
+      },
+      tools: {
+        run: {
+          description: '验证锁定快照透传至生命周期钩子',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => ({
+            status: 'success',
+            output: {
+              dep: ctx.service<{ from: string }>('dep').from,
+              prefixes: ctx.service<{ prefixes: string[] }>('scoped').prefixes,
+            },
+          }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+
+    let currentSnapshot: Snapshot = {
+      revision: 1,
+      commandPrefixes: ['!'],
+      serviceProviders: { dep: 'prov-a' },
+      plugins: {
+        'opt-prov': { enabled: false },
+        'boot-tool': { enabled: true, config: { tag: 'v1' } },
+      },
+    }
+
+    let loadEntered!: () => void
+    const enteredPromise = new Promise<void>((resolve) => {
+      loadEntered = resolve
+    })
+    let releaseLoad!: () => void
+    const loadGate = new Promise<void>((resolve) => {
+      releaseLoad = resolve
+    })
+
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([
+      alpha,
+      {
+        manifest: extractManifest(provA),
+        load: async () => {
+          loadEntered()
+          await loadGate
+          return { default: provA }
+        },
+      },
+      provB,
+      optProv,
+      scopedProv,
+      toolHost,
+      consumer,
+    ])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: currentSnapshot,
+      refreshSnapshot: async () => currentSnapshot,
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+    const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const descriptor = (await tools.describe('boot-tool.run'))!
+
+    // 启动调用 1（锁定 snapshot v1：dep=prov-a, opt-prov 停用, tag=v1），在 provA.load() 期间并发切到 v2
+    const firstCall = tools.invoke(descriptor.id, {}, {
+      invocation,
+      callId: 'forward-1',
+      expectedRevision: descriptor.revision,
+    })
+    await enteredPromise
+
+    // 切换到 snapshot v2（dep=prov-b, opt-prov 启用, tag=v2, 前缀=?），再触发一次并发调用推进 options.snapshot
+    currentSnapshot = {
+      revision: 2,
+      commandPrefixes: ['?'],
+      serviceProviders: { dep: 'prov-b' },
+      plugins: {
+        'opt-prov': { enabled: true },
+        'boot-tool': { enabled: true, config: { tag: 'v2' } },
+      },
+    }
+    // 先等待调用 1 放行前的刷新生效（仅触发 refreshSnapshot，由另一工具或相同工具在 onBoot 之前完成切换）
+    // 这里直接发起一个无效 callId 前就会执行 refreshSnapshot 的并发调用，推进 factory.options.snapshot 到 v2
+    const refreshOnly = tools.invoke(descriptor.id, {}, {
+      invocation,
+      callId: '',
+      expectedRevision: descriptor.revision,
+    })
+    await refreshOnly
+    releaseLoad()
+
+    const r1 = await firstCall
+    expect(r1).toEqual({ status: 'success', output: { dep: 'a', prefixes: ['!'] } })
+    // onBoot 必须看到调用 1 锁定的 v1 快照与失败可选依赖，且不提前以无 actor 构造 scoped-prov
+    expect(bootSeenDep).toBe('a')
+    expect(bootConfigTag).toBe('v1')
+    expect(bootSawOptError).toContain('未启用')
+    expect(optFactoryCalls).toBe(0)
+    // scoped-prov 仅在调用 1 的 resolveInvocationScope 中构造一次，未在 ensureReady 期间被无 actor 提前实例化
+    expect(scopedFactoryCalls).toBe(1)
+  })
+
+  it('工具调用期间发生并发 refreshSnapshot 时，createCommandsForActor 仍读取锁定的 scope.snapshot', async () => {
+    let handlerEntered!: () => void
+    const enteredPromise = new Promise<void>((resolve) => {
+      handlerEntered = resolve
+    })
+    let releaseHandler!: () => void
+    const handlerGate = new Promise<void>((resolve) => {
+      releaseHandler = resolve
+    })
+
+    const provider = definePlugin({
+      name: 'locked-commands-tool',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*' },
+      tools: {
+        inspect: {
+          description: '等待并发刷新后再读取 core.commands',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: {
+            type: 'object',
+            required: ['pause'],
+            additionalProperties: false,
+            properties: { pause: { type: 'boolean' } },
+          },
+          handler: async ({ ctx, input }) => {
+            if ((input as { pause: boolean }).pause) {
+              handlerEntered()
+              await handlerGate
+            }
+            const catalog = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list()
+            return {
+              status: 'success',
+              output: {
+                prefixes: catalog.prefixes,
+                names: catalog.commands.map((c) => c.name),
+              },
+            }
+          },
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+
+    let currentSnapshot: Snapshot = {
+      revision: 1,
+      commandPrefixes: ['!'],
+      plugins: {},
+    }
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([alpha, provider, consumer])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: currentSnapshot,
+      refreshSnapshot: async () => currentSnapshot,
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+    const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const descriptor = (await tools.describe('locked-commands-tool.inspect'))!
+
+    // 调用 1 锁定 snapshot v1（前缀 !、alpha 启用）并在 handler 中挂起
+    const call1 = tools.invoke(descriptor.id, { pause: true }, {
+      invocation,
+      callId: 'locked-cmd-1',
+      expectedRevision: descriptor.revision,
+    })
+    await enteredPromise
+
+    // 并发刷新到 snapshot v2（前缀 ?、alpha 停用）并执行调用 2
+    currentSnapshot = {
+      revision: 2,
+      commandPrefixes: ['?'],
+      plugins: { alpha: { enabled: false } },
+    }
+    const call2 = tools.invoke(descriptor.id, { pause: false }, {
+      invocation,
+      callId: 'locked-cmd-2',
+      expectedRevision: descriptor.revision,
+    })
+    const r2 = await call2
+    expect(r2).toEqual({ status: 'success', output: { prefixes: ['?'], names: [] } })
+
+    // 放行调用 1：其 core.commands.list() 必须仍读取锁定的 v1 快照，不被并发刷新污染
+    releaseHandler()
+    const r1 = await call1
+    expect(r1).toEqual({
+      status: 'success',
+      output: { prefixes: ['!'], names: ['ping', 'sign'] },
+    })
+  })
 })

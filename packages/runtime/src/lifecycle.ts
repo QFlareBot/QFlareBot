@@ -1,5 +1,5 @@
 import type { Logger, PluginDefinition } from '@qqbot/sdk'
-import type { ContextFactory } from './context.js'
+import type { ContextFactory, PrepareOptions } from './context.js'
 import { errorInfo } from './logger.js'
 import type { RegisteredPlugin } from './registry.js'
 import { Keys } from './store.js'
@@ -36,14 +36,24 @@ export async function ensureReady(
   env: RuntimeEnv,
   contexts: ContextFactory,
   logger: Logger,
-  strict = false,
+  strictOrOptions: boolean | PrepareOptions = false,
 ): Promise<void> {
+  const strict =
+    typeof strictOrOptions === 'boolean' ? strictOrOptions : (strictOrOptions.strict ?? false)
+  const prepareOptions: PrepareOptions | undefined =
+    typeof strictOrOptions === 'boolean'
+      ? strict
+        ? { strict: true }
+        : undefined
+      : strictOrOptions
   const { name } = plugin.manifest
   if (!ready.has(name) && !failed.has(name)) {
-    const error = await runHooks(plugin, def, env, contexts, logger, strict)
+    const error = await runHooks(plugin, def, env, contexts, logger, prepareOptions)
     if (!error) {
       failed.delete(name)
       ready.add(name)
+    } else if (!ready.has(name)) {
+      failed.set(name, error)
     }
   }
   if (strict) {
@@ -58,7 +68,7 @@ async function runHooks(
   env: RuntimeEnv,
   contexts: ContextFactory,
   logger: Logger,
-  strict: boolean,
+  prepareOptions?: PrepareOptions,
 ): Promise<string | undefined> {
   const { name, version } = plugin.manifest
   let error: string | undefined
@@ -70,13 +80,13 @@ async function runHooks(
     if (!seen || seen !== version) {
       try {
         await def.hooks.onInstall(
-          await (strict ? contexts.prepare(plugin, { strict: true }) : contexts.prepare(plugin)),
+          await (prepareOptions ? contexts.prepare(plugin, prepareOptions) : contexts.prepare(plugin)),
         )
         await env.KV.put(marker, version)
         logger.info('插件初始化完成', { plugin: name, version, upgrade: Boolean(seen) })
       } catch (err) {
         error = `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`
-        failed.set(name, error)
+        if (!ready.has(name)) failed.set(name, error)
         logger.error('插件 onInstall 失败', { plugin: name, ...errorInfo(err) })
       }
     }
@@ -85,11 +95,11 @@ async function runHooks(
   if (def.hooks?.onBoot) {
     try {
       await def.hooks.onBoot(
-        await (strict ? contexts.prepare(plugin, { strict: true }) : contexts.prepare(plugin)),
+        await (prepareOptions ? contexts.prepare(plugin, prepareOptions) : contexts.prepare(plugin)),
       )
     } catch (err) {
       error ??= `插件 ${name} 启动失败：${err instanceof Error ? err.message : String(err)}`
-      failed.set(name, error)
+      if (!ready.has(name)) failed.set(name, error)
       logger.error('插件 onBoot 失败', { plugin: name, ...errorInfo(err) })
     }
   }

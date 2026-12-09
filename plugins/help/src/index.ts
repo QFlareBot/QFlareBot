@@ -93,8 +93,22 @@ function fitFormattedText(
   return best
 }
 
-/** 插件名、描述、用户输入都可能带 markdown 符号（含 Setext 标题 / 分隔线 / 列表符号 - + =） */
-const escapeMarkdown = (text: string): string => text.replace(/[\\`*_~[\]()#>|<+=-]/g, '\\$&')
+/**
+ * 转义插件名、描述中的 Markdown 语法字符：
+ * - 行内语法字符全局转义；
+ * - 列表 / Setext 标题 / 分隔线触发符（- / + / =）仅在行首或整行仅由其组成时转义，
+ *   避免误伤行内的常规标识、参数与表达式（如 my-plugin、a=1、c++）。
+ */
+function escapeMarkdown(text: string): string {
+  return text
+    .replace(/[\\`*_~[\]()#>|<]/g, '\\$&')
+    .replace(/^([ \t]*)((?:[-+=][ \t]*)+)$/gm, (_, indent: string, rest: string) =>
+      `${indent}${rest.replace(/[-+=]/g, '\\$&')}`,
+    )
+    .replace(/^([ \t]*)([-+=]+)/gm, (_, indent: string, marks: string) =>
+      `${indent}${marks.replace(/./g, '\\$&')}`,
+    )
+}
 
 /** 安全的行内代码包裹，折叠换行并兼容内容里本身出现反引号的情况 */
 function inlineCode(text: string): string {
@@ -374,7 +388,43 @@ function overviewHint(prefix: string, markdown: boolean): string {
   return byteLength(full) <= OVERVIEW_HINT_MAX_BYTES ? full : ''
 }
 
-function overviewPageFooter(
+const shortPageFooter = (page: number, totalPages: number): string =>
+  `（第 ${page}/${totalPages} 页）`
+
+function selectBoundedFooter(
+  full: string,
+  page: number,
+  totalPages: number,
+  maxBytes: number,
+): string {
+  if (maxBytes <= 0) return ''
+  if (byteLength(full) <= maxBytes) return full
+  const short = shortPageFooter(page, totalPages)
+  if (byteLength(short) <= maxBytes) return short
+  const compact = `(${page}/${totalPages})`
+  return byteLength(compact) <= maxBytes ? compact : ''
+}
+
+function estimateMaxFooterBytes(
+  buildFull: (page: number, totalPages: number) => string,
+  footerMaxBytes: number,
+): number {
+  const shortMax = Math.max(
+    byteLength(shortPageFooter(9998, 9999)),
+    byteLength(shortPageFooter(9999, 9999)),
+  )
+  // 用最短页码 (1/2, 2/2) 判断完整页脚是否可能命中：只有连最短页码都超限时，
+  // 所有页才都会回退到短页脚，避免高页码跃迁回退导致低估实际首页页脚字节数。
+  const minFull = Math.min(byteLength(buildFull(1, 2)), byteLength(buildFull(2, 2)))
+  if (minFull > footerMaxBytes) return shortMax
+  const maxRawFull = Math.max(
+    byteLength(buildFull(9998, 9999)),
+    byteLength(buildFull(9999, 9999)),
+  )
+  return Math.max(Math.min(maxRawFull, footerMaxBytes), shortMax)
+}
+
+function buildOverviewFooterFull(
   page: number,
   totalPages: number,
   prefix: string,
@@ -386,9 +436,18 @@ function overviewPageFooter(
     ? `（第 ${page}/${totalPages} 页，发送 ${inlineCode(targetCmd)} ${action}）`
     : `（第 ${page}/${totalPages} 页，发送 ${targetCmd} ${action}）`
   const hint = overviewHint(prefix, markdown)
-  const full = hint ? `${nav}\n${hint}` : nav
-  if (byteLength(full) <= OVERVIEW_FOOTER_MAX_BYTES) return full
-  return `（第 ${page}/${totalPages} 页）`
+  return hint ? `${nav}\n${hint}` : nav
+}
+
+function overviewPageFooter(
+  page: number,
+  totalPages: number,
+  prefix: string,
+  markdown: boolean,
+  maxBytes = OVERVIEW_FOOTER_MAX_BYTES,
+): string {
+  const full = buildOverviewFooterFull(page, totalPages, prefix, markdown)
+  return selectBoundedFooter(full, page, totalPages, Math.min(OVERVIEW_FOOTER_MAX_BYTES, maxBytes))
 }
 
 function buildOverviewPages(
@@ -436,9 +495,9 @@ function buildOverviewPages(
     }
   }
 
-  const maxFooterBytes = Math.max(
-    byteLength(overviewPageFooter(9998, 9999, prefix, markdown)),
-    byteLength(overviewPageFooter(9999, 9999, prefix, markdown)),
+  const maxFooterBytes = estimateMaxFooterBytes(
+    (page, totalPages) => buildOverviewFooterFull(page, totalPages, prefix, markdown),
+    OVERVIEW_FOOTER_MAX_BYTES,
   )
   const bodyBudget = Math.max(0, MAX_MESSAGE_BYTES - byteLength(header) - maxFooterBytes - 4)
 
@@ -530,9 +589,17 @@ function buildOverviewPages(
     if (byteLength(withHint) <= MAX_MESSAGE_BYTES) return [withHint]
     return [[header, ...pageBodies[0]!].join('\n\n')]
   }
-  return pageBodies.map((sections, index) =>
-    [header, ...sections, overviewPageFooter(index + 1, totalPages, prefix, markdown)].join('\n\n'),
-  )
+  return pageBodies.map((sections, index) => {
+    const pagePrefix = [header, ...sections].join('\n\n')
+    const maxFooterForPage = Math.min(
+      OVERVIEW_FOOTER_MAX_BYTES,
+      Math.max(0, MAX_MESSAGE_BYTES - byteLength(pagePrefix) - 2),
+    )
+    const footer = overviewPageFooter(index + 1, totalPages, prefix, markdown, maxFooterForPage)
+    if (!footer) return pagePrefix
+    const rendered = `${pagePrefix}\n\n${footer}`
+    return byteLength(rendered) <= MAX_MESSAGE_BYTES ? rendered : pagePrefix
+  })
 }
 
 function renderOverviewPage(
@@ -809,7 +876,7 @@ function formatOtherCommandsSection(
   return lines.join('\n')
 }
 
-function pluginDetailFooter(
+function buildPluginDetailFooterFull(
   pluginId: string,
   page: number,
   totalPages: number,
@@ -819,11 +886,21 @@ function pluginDetailFooter(
   const safePlugin = normalizeSingleLine(pluginId)
   const targetCmd = `${prefix}helps ${safePlugin} ${page < totalPages ? page + 1 : 1}`
   const action = page < totalPages ? '查看下一页' : '返回首页'
-  const full = markdown
+  return markdown
     ? `（第 ${page}/${totalPages} 页，发送 ${inlineCode(targetCmd)} ${action}）`
     : `（第 ${page}/${totalPages} 页，发送 ${targetCmd} ${action}）`
-  if (byteLength(full) <= DETAIL_FOOTER_MAX_BYTES) return full
-  return `（第 ${page}/${totalPages} 页）`
+}
+
+function pluginDetailFooter(
+  pluginId: string,
+  page: number,
+  totalPages: number,
+  prefix: string,
+  markdown: boolean,
+  maxBytes = DETAIL_FOOTER_MAX_BYTES,
+): string {
+  const full = buildPluginDetailFooterFull(pluginId, page, totalPages, prefix, markdown)
+  return selectBoundedFooter(full, page, totalPages, Math.min(DETAIL_FOOTER_MAX_BYTES, maxBytes))
 }
 
 function buildPluginDetailPages(
@@ -835,9 +912,10 @@ function buildPluginDetailPages(
 ): string[] {
   const heading = formatDetailHeading(plugin, markdown, false, DETAIL_HEADING_MAX_BYTES)
   const contHeader = formatDetailHeading(plugin, markdown, true, DETAIL_HEADING_MAX_BYTES)
-  const maxFooterBytes = Math.max(
-    byteLength(pluginDetailFooter(plugin.plugin, 9998, 9999, prefix, markdown)),
-    byteLength(pluginDetailFooter(plugin.plugin, 9999, 9999, prefix, markdown)),
+  const maxFooterBytes = estimateMaxFooterBytes(
+    (page, totalPages) =>
+      buildPluginDetailFooterFull(plugin.plugin, page, totalPages, prefix, markdown),
+    DETAIL_FOOTER_MAX_BYTES,
   )
 
   const headerLines = heading ? [heading] : []
@@ -921,8 +999,23 @@ function buildPluginDetailPages(
 
   return pageBodies.map((body, index) => {
     const pageHeader = index === 0 ? firstHeader : contHeader
-    const footer = pluginDetailFooter(plugin.plugin, index + 1, totalPages, prefix, markdown)
-    return [...(pageHeader ? [pageHeader] : []), ...body, footer].join('\n\n')
+    const pagePrefix = [...(pageHeader ? [pageHeader] : []), ...body].join('\n\n')
+    const sepBytes = pagePrefix ? 2 : 0
+    const maxFooterForPage = Math.min(
+      DETAIL_FOOTER_MAX_BYTES,
+      Math.max(0, MAX_MESSAGE_BYTES - byteLength(pagePrefix) - sepBytes),
+    )
+    const footer = pluginDetailFooter(
+      plugin.plugin,
+      index + 1,
+      totalPages,
+      prefix,
+      markdown,
+      maxFooterForPage,
+    )
+    if (!footer) return pagePrefix
+    const rendered = pagePrefix ? `${pagePrefix}\n\n${footer}` : footer
+    return byteLength(rendered) <= MAX_MESSAGE_BYTES ? rendered : pagePrefix
   })
 }
 
