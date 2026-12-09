@@ -35,6 +35,9 @@ importers:
       '@qqbot/ui':
         specifier: workspace:*
         version: link:../../packages/ui
+      qflarebot-plugin-help:
+        specifier: workspace:*
+        version: link:../../plugins/help
       qflarebot-plugin-sid:
         specifier: workspace:*
         version: link:../../plugins/sid
@@ -136,6 +139,15 @@ importers:
         version: 3.3.11(typescript@5.9.3)
 
   packages/ui-bridge: {}
+
+  plugins/help:
+    devDependencies:
+      '@qqbot/plugin-cli':
+        specifier: workspace:*
+        version: link:../../packages/plugin-cli
+      '@qqbot/sdk':
+        specifier: workspace:*
+        version: link:../../packages/sdk
 
   plugins/sid:
     devDependencies:

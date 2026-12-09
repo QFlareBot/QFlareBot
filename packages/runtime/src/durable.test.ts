@@ -68,6 +68,13 @@ describe('createDurableContext', () => {
     expect(await env.KV.get('p:game:seat')).toBe('1')
     expect(dctx.db.table('members')).toBe('p_game_members')
     expect(dctx.plugin.name).toBe('game')
+    expect(dctx.ai).toBeUndefined()
+  })
+
+  it('绑定了 AI 时透传给 DurableContext', () => {
+    const ai = { run: vi.fn() } as unknown as Ai
+    const dctx = createDurableContext(createEnv({ AI: ai }), 'game')
+    expect(dctx.ai).toBe(ai)
   })
 })
 

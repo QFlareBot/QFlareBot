@@ -111,6 +111,16 @@ function setup(overrides: Record<string, unknown> = {}, plugins: Parameters<type
       'raw.githubusercontent.com/me/qqbot-plugin-greeter2/a0b1c2d3e5/manifest.json': declaredManifest({ name: 'greeter2', services: ['greet'] }),
       'raw.githubusercontent.com/me/qqbot-plugin-curious/c3d4e5f6a8/manifest.json': declaredManifest({ name: 'curious', depends: { greet: 'optional' } }),
       'raw.githubusercontent.com/me/qqbot-plugin-tools/c3d4e5f6a9/manifest.json': declaredManifest({ name: 'tools-client', depends: { 'core.tools': '*' } }),
+      'raw.githubusercontent.com/me/qqbot-plugin-help/c3d4e5f6ac/manifest.json': declaredManifest({
+        name: 'help-client',
+        apiVersion: 7,
+        depends: { 'core.commands': '*' },
+      }),
+      'raw.githubusercontent.com/me/qqbot-plugin-help-opt/c3d4e5f6ad/manifest.json': declaredManifest({
+        name: 'help-opt',
+        apiVersion: 7,
+        depends: { 'core.commands': 'optional' },
+      }),
       // 同名、别家仓库
       'raw.githubusercontent.com/other/qqbot-plugin-hello/a1b2c3d4e5/manifest.json': declaredManifest(),
       'raw.githubusercontent.com/me/qqbot-plugin-chatty/c0d1e2f3a4/manifest.json': declaredManifest({
@@ -1268,6 +1278,16 @@ describe('只提醒、不拦的情况（以前能装的现在照样能装）', (
     expect(res.status).toBe(200)
     expect(data.ok).toBe(true)
     expect(JSON.stringify(data.warnings ?? [])).not.toContain('core.tools')
+  })
+
+  it('core.commands 是框架内置依赖，必需与可选声明均不报错、不产生缺提供者警告', async () => {
+    const { call } = setup()
+    for (const source of ['git:me/qqbot-plugin-help@c3d4e5f6ac', 'git:me/qqbot-plugin-help-opt@c3d4e5f6ad']) {
+      const { res, data } = await install(call, { source, dryRun: true })
+      expect(res.status).toBe(200)
+      expect(data.ok).toBe(true)
+      expect(JSON.stringify(data.warnings ?? [])).not.toContain('core.commands')
+    }
   })
 
   it('可选依赖没人提供：照装，提醒相关功能暂时用不了', async () => {

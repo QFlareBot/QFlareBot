@@ -53,6 +53,7 @@ export const bindings: BaseBindings = {
   r2: { binding: 'R2', bucketName: 'bucket' },
   images: { binding: 'IMAGES' },
   browser: { binding: 'BROWSER' },
+  ai: { binding: 'AI' },
   vars: { ENV: 'prod' },
 }
 

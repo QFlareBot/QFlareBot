@@ -20,6 +20,7 @@ export interface WranglerConfig {
   r2_buckets?: Array<{ binding: string; bucket_name?: string }>
   images?: { binding: string; remote?: boolean }
   browser?: { binding: string; remote?: boolean }
+  ai?: { binding: string; staging?: boolean; remote?: boolean }
   send_email?: Array<SendEmailBinding & { remote?: boolean }>
   ratelimits?: RateLimitBinding[]
   vars?: Record<string, unknown>
@@ -173,6 +174,9 @@ export function deriveBindings(config: WranglerConfig): DerivedBindings {
   if (Object.keys(vars).length) bindings.vars = vars
   if (config.images) bindings.images = { binding: config.images.binding }
   if (config.browser) bindings.browser = { binding: config.browser.binding }
+  if (config.ai) {
+    bindings.ai = config.ai.staging !== undefined ? { binding: config.ai.binding, staging: config.ai.staging } : { binding: config.ai.binding }
+  }
   if (config.send_email?.length) bindings.sendEmail = config.send_email
   if (config.ratelimits?.length) bindings.rateLimits = config.ratelimits
   return { bindings, warnings }

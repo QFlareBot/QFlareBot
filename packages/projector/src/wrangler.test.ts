@@ -73,6 +73,7 @@ describe('deriveBindings', () => {
       vars: { A: 'x', B: { c: 1 } },
       images: { binding: 'IMAGES' },
       browser: { binding: 'BROWSER', remote: true },
+      ai: { binding: 'AI', remote: true },
     })
     expect(bindings).toEqual({
       kv: { binding: 'KV', namespaceId: 'kv1' },
@@ -81,6 +82,7 @@ describe('deriveBindings', () => {
       vars: { A: 'x', B: '{"c":1}' },
       images: { binding: 'IMAGES' },
       browser: { binding: 'BROWSER' },
+      ai: { binding: 'AI' },
     })
     expect(warnings).toEqual([])
   })
@@ -96,6 +98,7 @@ describe('deriveBindings', () => {
     expect(bindings).not.toHaveProperty('vars')
     expect(bindings).not.toHaveProperty('images')
     expect(bindings).not.toHaveProperty('browser')
+    expect(bindings).not.toHaveProperty('ai')
     expect(bindings).not.toHaveProperty('rateLimits')
     expect(warnings).toHaveLength(2)
   })
@@ -184,6 +187,30 @@ describe('投影邮件绑定', () => {
     expect(projection.metadata.bindings.filter(b => b.type === 'send_email')).toEqual(expected)
     const generated = generateWranglerConfig({ base, bindings, projection, mainPath: 'dist/index.js' })
     expect(generated.send_email).toEqual(base.send_email)
+  })
+})
+
+describe('投影 Workers AI 绑定', () => {
+  it.each([
+    { label: '旧模板未声明', config: {}, expected: [] },
+    { label: '标准绑定（剥离本地 remote）', config: { ai: { binding: 'AI', remote: true } }, expected: [{ type: 'ai', name: 'AI' }] },
+    {
+      label: '保留 staging 开关',
+      config: { ai: { binding: 'AI', staging: true, remote: true } },
+      expected: [{ type: 'ai', name: 'AI', staging: true }],
+    },
+  ])('$label', async ({ config, expected }) => {
+    const base: WranglerConfig = { ...config, kv_namespaces: [{ binding: 'KV', id: 'kv-id' }] }
+    const { bindings } = deriveBindings(base)
+    const projection = await project({
+      manifest: { core: { version: '1.0.0' }, plugins: [] },
+      fetchArtifact: async () => 'export {}',
+      compatibilityDate: '2026-09-01',
+      bindings,
+    })
+    expect(projection.metadata.bindings.filter((b) => b.type === 'ai')).toEqual(expected)
+    const generated = generateWranglerConfig({ base, bindings, projection, mainPath: 'dist/index.js' })
+    expect(generated.ai).toEqual(base.ai)
   })
 })
 
@@ -726,15 +753,17 @@ describe('generateWranglerConfig', () => {
       r2_buckets?: Array<Record<string, unknown>>
       images?: Record<string, unknown>
       browser?: Record<string, unknown>
+      ai?: Record<string, unknown>
       send_email?: Array<Record<string, unknown>>
     }>(readFileSync(new URL('../../../apps/seed/wrangler.jsonc', import.meta.url), 'utf8'))
 
     expect(seedTemplate.kv_namespaces?.[0]).toEqual({ binding: 'KV' })
     expect(seedTemplate.r2_buckets?.[0]).toEqual({ binding: 'R2' })
     expect(seedTemplate.d1_databases?.[0]).toEqual({ binding: 'DB', database_name: 'qqbot' })
-    // 运行时按这两个名字取 env.IMAGES / env.BROWSER
+    // 运行时按这些名字取 env.IMAGES / env.BROWSER / env.AI
     expect(seedTemplate.images).toEqual({ binding: 'IMAGES' })
     expect(seedTemplate.browser).toEqual({ binding: 'BROWSER' })
+    expect(seedTemplate.ai).toEqual({ binding: 'AI' })
     expect(seedTemplate.send_email).toEqual([{ name: 'EMAIL' }])
   })
 })

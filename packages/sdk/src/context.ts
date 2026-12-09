@@ -336,6 +336,12 @@ export interface PluginContext<C = unknown> {
   readonly browser?: BrowserRun
   /** Cloudflare Email Sending 绑定。绑定缺失时为 undefined，发送时还需满足账号的发件域名和收件地址要求。 */
   readonly email?: SendEmail
+  /**
+   * Cloudflare Workers AI 绑定：运行文本、生图、语音等边缘模型。
+   * 没绑 AI 时是 undefined，老机器人上也是；先判断 undefined 降级即可，不必为此提高 apiVersion。
+   * 额度全机器人共用（免费版每天 10,000 Neurons）
+   */
+  readonly ai?: Ai
   readonly api: BotApi
   /** 本插件声明的 Durable Object；未声明该类名或绑定缺失时抛错 */
   readonly durable: ScopedDurableObjects

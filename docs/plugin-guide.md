@@ -95,7 +95,7 @@ npm test                 # @qqbot/sdk/testing 提供 runCommand / createMockSess
   抽清单的子进程只带白名单里的环境变量（PATH、HOME、代理、npm 源这类），入口顶层读不到构建机上的任何凭证。上线前还有一道：新版本先在预览地址上把每个插件都加载一遍（`/healthz?plugins=1`），入口一加载就抛错的插件会让这次部署不切流量、线上保持旧版，面板「未上线的改动」里会写明是哪个插件加载失败。
 - **命名**：仓库名 = 包名 = `qflarebot-plugin-<name>`（或 `@scope/qflarebot-plugin-<name>`），`name` 用小写字母/数字/`-`/`_`——它同时是 KV 前缀、D1 表前缀、路由 `/p/<name>/` 前缀与撞名检测键。改名前的 `qqbot-plugin-<name>` 构建时照样认，但登记不进插件目录。
 - **版本**：取自 `package.json` 的 `version`。
-- **契约版本（`apiVersion`）**：清单里的是插件**最低**要求的版本，不写就是构建时 SDK 的版本，当前是 **6**。机器人接受不高于自己的：老插件在新机器人上照常能装；用了新能力的插件装到老机器人上，安装时就被拦下并提示升级机器人。用新版 SDK 构建、但没用到新能力，又想让老版本的机器人也能装，就在 `definePlugin` 里写上更低的 `apiVersion`，并运行 `npm run sync` 更新声明清单。各版本的能力：1 是初版契约；2 加了 `ctx.db.batch()` 和 `ctx.publicUrl`（机器人 0.4.0 起；`ctx.publicUrl` 可能没有值，读的时候有退路就不必写 2）；3 加了 `ctx.botAdmins`、`meetsPermission()`、`mentionedUsers()`、`session.isBotAdmin` 和 `session.quote`（机器人 0.5.0 起；两个 session 字段在老机器人上读到 undefined，分别等于「不是管理员」「没引用」，只读它们就不必写 3）；4 加了 `ctx.images` 和 `ctx.browser`（机器人 0.6.0 起；没绑定时是 undefined，老机器人上也是，先判断 undefined 的就不必写 4）；5 加了声明式 `tools` 和框架内置服务 `core.tools`，用于统一发现和调用插件工具（见[统一插件工具协议](./tools.md)）。6 加了 `ctx.email`（机器人 0.8.0 起），能在缺少邮件绑定时正常工作的插件可以保留原最低版本。SDK 里的函数也算新能力：机器人构建插件时 `@qqbot/sdk` 用的是**机器人自己那一份**，不是插件装的，老机器人上没有这个函数，构建就会失败。
+- **契约版本（`apiVersion`）**：清单里的是插件**最低**要求的版本，不写就是构建时 SDK 的版本，当前是 **7**。机器人接受不高于自己的：老插件在新机器人上照常能装；用了新能力的插件装到老机器人上，安装时就被拦下并提示升级机器人。用新版 SDK 构建、但没用到新能力，又想让老版本的机器人也能装，就在 `definePlugin` 里写上更低的 `apiVersion`，并运行 `npm run sync` 更新声明清单。各版本的能力：1 是初版契约；2 加了 `ctx.db.batch()` 和 `ctx.publicUrl`（机器人 0.4.0 起；`ctx.publicUrl` 可能没有值，读的时候有退路就不必写 2）；3 加了 `ctx.botAdmins`、`meetsPermission()`、`mentionedUsers()`、`session.isBotAdmin` 和 `session.quote`（机器人 0.5.0 起；两个 session 字段在老机器人上读到 undefined，分别等于「不是管理员」「没引用」，只读它们就不必写 3）；4 加了 `ctx.images` 和 `ctx.browser`（机器人 0.6.0 起；没绑定时是 undefined，老机器人上也是，先判断 undefined 的就不必写 4）；5 加了声明式 `tools` 和框架内置服务 `core.tools`，用于统一发现和调用插件工具（见[统一插件工具协议](./tools.md)）；6 加了 `ctx.email`（机器人 0.8.0 起），能在缺少邮件绑定时正常工作的插件可以保留原最低版本；7 加了框架内置服务 `core.commands`（用于只读查询当前会话可用的命令目录，按启用状态、群范围、场景和权限过滤）与 `ctx.ai`（Cloudflare Workers AI 绑定，没绑定时是 undefined，先判断 undefined 降级的不必写 7）。SDK 里的函数也算新能力：机器人构建插件时 `@qqbot/sdk` 用的是**机器人自己那一份**，不是插件装的，老机器人上没有这个函数，构建就会失败。
 - **permissions 只是告知**：插件与核心同 isolate、无沙箱，声明的权限运行时不强制。
 - **行为语义也会变，不止是加字段**：`apiVersion` 管的是「新能力有没有」，但框架偶尔会**收紧已有语义**——不新增任何 API，但同样的插件代码在旧/新机器人上行为不同。这类变化不靠 `apiVersion` 拦（老插件在新机器人上照常装、照常跑），靠的是下面这几条：
   - 插件只依赖**写进文档的语义**，不依赖「碰巧这样跑」的顺序或时序。没写进文档的行为，框架随时可能调整。
@@ -531,6 +531,7 @@ if (base) return { image: { url: `${base}/p/${ctx.plugin.name}/img/${id}` } }
 | R2 | 存储 10 GB·月；Class A（写/列）1,000,000 次/月；Class B（读）10,000,000 次/月 |
 | Images（`ctx.images`） | 不重复的变换 5,000 次/月；超了新变换报错（不扣费），缓存过的照常出 |
 | Browser Run（`ctx.browser`） | 浏览器时间 10 分钟/天；Quick Actions（`quickAction()` 截图、转 PDF 等）每 10 秒 1 次；自己开浏览器会话每 20 秒新开 1 个、同时最多 3 个 |
+| Workers AI（`ctx.ai`） | 10,000 Neurons/天（UTC 0 点重置）；未调用不计量，不同模型单次推理消耗的 Neurons 不同，见 [Workers AI 定价](https://developers.cloudflare.com/workers-ai/platform/pricing/) |
 | Email Sending（`ctx.email`） | 只向本账户已验证的目标地址发送。这些邮件免计月度配额和每日发送限额。[Cloudflare 收件地址说明](https://developers.cloudflare.com/email-service/configuration/destination-addresses/) |
 
 Cron Triggers 免费版每账户只有 5 个——框架只注册一个每分钟触发器、再按插件的 cron 表达式内部分发，插件随便声明都不会撞这个限制，但**每次调度同样只有 10 ms CPU**。
@@ -588,10 +589,11 @@ D1 按**改动的行数**计费，不按语句条数：`DELETE` 也算写入，�
 | `ctx.images` | 图片处理（缩放、裁剪、转格式、叠图），Cloudflare 原生的 [Images 绑定](https://developers.cloudflare.com/images/optimization/binding/)；没绑定时是 undefined，额度全机器人共用，见[第 9 节](#_9-平台限额-免费版的硬预算) |
 | `ctx.browser` | 浏览器渲染（截图、HTML 转图片、PDF），Cloudflare 原生的 [Browser Run 绑定](https://developers.cloudflare.com/browser-run/quick-actions/)；没绑定时是 undefined。免费版限速很紧，只适合低频的活，见第 9 节 |
 | `ctx.email` | Cloudflare 原生发信绑定，缺少 `EMAIL` 时为 `undefined`。调用 `await ctx.email.send({ from, to, subject, text })`，成功时返回含 `messageId` 的对象。仓库锁定的 Workers 类型要求结构化邮件填写 `to`。[Email Sending Workers API](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/) |
+| `ctx.ai` | Cloudflare 原生 [Workers AI 绑定](https://developers.cloudflare.com/workers-ai/)，缺少 `AI` 时为 `undefined`（DO 里的 `this.env.ai` 同步透传）。额度全机器人共用，见第 9 节 |
 | `ctx.durable` | 自己声明的 Durable Object：`get(类名, 实例名)` / `namespace(类名)`，见第 6 节 |
 | `ctx.api` | QQ OpenAPI：`me()`（机器人资料）/ `sendMessage` / `uploadMedia` / `typing` / `streamChunk` / `recallMessage` / `ackInteraction` / `group.*`（含群信息、禁言、审批、入群策略）/ `raw()`。非 2xx 统一抛带错误码说明的 `QQApiError`，结果型方法转为 `SendResult.error` |
 | `ctx.logger` | `debug / info / warn / error`，结构化 JSON 行 |
-| `ctx.service(name)` | 取其他插件提供的服务（需在 depends 声明；可选依赖取不到时抛错），见[要读别的插件的数据](#要读别的插件的数据) |
+| `ctx.service(name)` | 取其他插件提供的服务或框架内置服务（`core.tools` / `core.commands`，均需在 depends 声明；可选依赖取不到时抛错），见[要读别的插件的数据](#要读别的插件的数据) |
 | `ctx.waitUntil(p)` | 后台任务在响应返回后继续执行 |
 | `ctx.plugin` / `ctx.botId` | 自己的名字与版本 / 机器人 AppID |
 | `ctx.publicUrl` | 机器人的公开地址 `https://域名`，拼自己路由的完整地址用；可能没有，见第 8 节 |

@@ -56,6 +56,7 @@ export class RequestScope {
       botId: bot?.appId ?? 'unconfigured',
       api: api ?? unavailableApi(),
       publicUrl: publicUrlFor(snapshot, requestOrigin),
+      commandPrefixes: options.commandPrefixes,
     })
     return new RequestScope(env, execCtx, snapshot, bot, api, contexts, registry, options, logger)
   }

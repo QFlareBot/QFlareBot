@@ -37,10 +37,21 @@ describe('可选的 Cloudflare 绑定', () => {
     expect(email.send).toHaveBeenCalledWith(message)
   })
 
+  it('ctx.ai 透传 AI 绑定并委托模型推理调用', async () => {
+    const result = { response: 'hello' }
+    const run = vi.fn().mockResolvedValue(result)
+    const ai = { run } as unknown as Ai
+    const ctx = contextOf(createEnv({ AI: ai }))
+    expect(ctx.ai).toBe(ai)
+    await expect(ctx.ai!.run('@cf/meta/llama-3.1-8b-instruct' as never, { prompt: 'hi' } as never)).resolves.toEqual(result)
+    expect(run).toHaveBeenCalledWith('@cf/meta/llama-3.1-8b-instruct', { prompt: 'hi' })
+  })
+
   it('没绑定时是 undefined', () => {
     const ctx = contextOf(createEnv())
     expect(ctx.images).toBeUndefined()
     expect(ctx.browser).toBeUndefined()
     expect(ctx.email).toBeUndefined()
+    expect(ctx.ai).toBeUndefined()
   })
 })

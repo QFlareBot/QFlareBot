@@ -15,10 +15,12 @@
   // 的降级失效：生成配置时它是个非空值，剥离分支永远进不去，R2 未激活的账户会卡在首次部署。
   "r2_buckets": [{ "binding": "R2" }],
 
-  // 插件的 ctx.images（图片处理）与 ctx.browser（浏览器渲染）。两个都是账户自带的服务，不用建资源，
-  // 免费版也能绑，没有插件调用就不计量。额度全机器人共用：Images 每月 5,000 次变换，Browser 每天 10 分钟
+  // 插件的 ctx.images（图片处理）、ctx.browser（浏览器渲染）与 ctx.ai（Workers AI）。均为账户自带服务，
+  // 不用建资源，免费版也能绑，没有插件调用就不计量。额度全机器人共用：Images 每月 5,000 次变换，
+  // Browser 每天 10 分钟，Workers AI 每天 10,000 Neurons
   "images": { "binding": "IMAGES" },
   "browser": { "binding": "BROWSER" },
+  "ai": { "binding": "AI" },
 
   // 插件通过 ctx.email 发送事务邮件。Free 套餐的收件地址须在 Cloudflare 账户内验证。
   "send_email": [{ "name": "EMAIL" }],

@@ -1,6 +1,18 @@
-import { CORE_TOOLS_SERVICE } from '@qqbot/sdk'
-import type { BotApi, PluginContext, PluginDefinition, ScopedDB, ScopedKV, ScopedR2, StoredObject, Session, ToolActor } from '@qqbot/sdk'
+import { CORE_COMMANDS_SERVICE, CORE_TOOLS_SERVICE } from '@qqbot/sdk'
+import type {
+  BotApi,
+  CoreCommandsService,
+  PluginContext,
+  PluginDefinition,
+  ScopedDB,
+  ScopedKV,
+  ScopedR2,
+  StoredObject,
+  Session,
+  ToolActor,
+} from '@qqbot/sdk'
 import { botAdminsOf } from './botAdmins.js'
+import { createCommandCatalog } from './commandCatalog.js'
 import { withConfigDefaults } from './configSchema.js'
 import { createLogger } from './logger.js'
 import { createScopedDurable } from './durable.js'
@@ -21,7 +33,13 @@ export interface ContextFactoryOptions {
   botId: string
   /** 见 publicUrl.ts；拿不到时是 undefined */
   publicUrl?: string | undefined
+  /** 默认命令前缀（快照未覆盖时生效），默认 ['/'] */
+  commandPrefixes?: string[]
   refreshSnapshot?: () => Promise<Snapshot>
+}
+
+function isCoreService(name: string): boolean {
+  return name === CORE_TOOLS_SERVICE || name === CORE_COMMANDS_SERVICE
 }
 
 /**
@@ -45,6 +63,7 @@ export class ContextFactory {
   private readonly unavailable = new Map<string, string>()
   private actor?: ToolActor
   readonly tools: ToolRegistryHost
+  readonly commands: CoreCommandsService
 
   constructor(private readonly options: ContextFactoryOptions) {
     this.tools = new ToolRegistryHost({
@@ -60,6 +79,12 @@ export class ContextFactory {
       actor: () => this.actor,
       prepare: plugin => this.prepareToolProvider(plugin),
       service: (plugin, name) => this.resolveProviderService(plugin, name),
+    })
+    this.commands = createCommandCatalog({
+      registry: options.registry,
+      snapshot: () => this.options.snapshot,
+      commandPrefixes: () => this.options.commandPrefixes ?? ['/'],
+      actor: () => this.actor,
     })
   }
 
@@ -82,7 +107,7 @@ export class ContextFactory {
       if (this.options.snapshot.plugins[current.manifest.name]?.enabled === false)
         throw new Error(`插件 ${current.manifest.name} 未启用`)
       for (const [name, range] of Object.entries(current.manifest.depends)) {
-        if (name === CORE_TOOLS_SERVICE) continue
+        if (isCoreService(name)) continue
         try {
           const owner = providerFor(this.options.registry, this.options.snapshot, name)
           const dependency = owner ? this.options.registry.get(owner) : undefined
@@ -126,6 +151,7 @@ export class ContextFactory {
       ...(env.IMAGES ? { images: env.IMAGES } : {}),
       ...(env.BROWSER ? { browser: env.BROWSER } : {}),
       ...(env.EMAIL ? { email: env.EMAIL } : {}),
+      ...(env.AI ? { ai: env.AI } : {}),
       api: this.options.api,
       durable: createScopedDurable(env, name, plugin.manifest.durableObjects),
       service: <T>(serviceName: string): T => {
@@ -135,6 +161,7 @@ export class ContextFactory {
           throw new Error(`插件 ${name} 没有在 depends 中声明服务 ${serviceName}`)
         }
         if (serviceName === CORE_TOOLS_SERVICE) return coreTools as T
+        if (serviceName === CORE_COMMANDS_SERVICE) return this.commands as T
         if (!this.services.has(serviceName)) {
           const reason = this.unavailable.get(serviceName)
           throw new Error(
@@ -207,7 +234,7 @@ export class ContextFactory {
     const order: string[] = []
     const seen = new Set<string>()
     const visit = (service: string) => {
-      if (seen.has(service)) return
+      if (seen.has(service) || isCoreService(service)) return
       seen.add(service)
       const provider = providerFor(registry, snapshot, service)
       if (!provider) return

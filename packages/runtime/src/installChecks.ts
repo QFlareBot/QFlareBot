@@ -4,7 +4,7 @@
  * 除了拉清单、读 D1 里已装的条目，其余都是纯函数；卸载提示与面板列表也用这里的「已知插件的清单」。
  */
 import { doExportName } from '@qqbot/projector'
-import { commandKey, validateManifest, type Manifest } from '@qqbot/sdk'
+import { CORE_COMMANDS_SERVICE, CORE_TOOLS_SERVICE, commandKey, validateManifest, type Manifest } from '@qqbot/sdk'
 import { requireDb } from './adminDb.js'
 import { PayloadTooLargeError, readTextWithLimit } from './http.js'
 import {
@@ -20,10 +20,12 @@ import {
 import { knownPluginNames } from './purge.js'
 import type { PluginRegistry } from './registry.js'
 import { optionalDepends, requiredDepends } from './services.js'
-import { CORE_TOOLS_SERVICE } from '@qqbot/sdk'
 import { prefixesCollide, tablePrefix } from './sqlScope.js'
 import type { RequestScope } from './scope.js'
 import type { AdminDeps } from './admin.js'
+
+/** 框架内置提供的保留服务，安装依赖检查不要求插件提供 */
+const CORE_SERVICES = new Set<string>([CORE_TOOLS_SERVICE, CORE_COMMANDS_SERVICE])
 
 /** 拉取 GitHub 文件（manifest.json / package.json / commits.atom）的超时与正文上限 */
 export const GITHUB_FETCH_TIMEOUT_MS = 15_000
@@ -261,7 +263,7 @@ export function blockingProblem(inspected: Inspected, deps: AdminDeps): (Failure
   // 可选依赖不拦：没有提供者也照常能装，缺什么在 installWarnings 里提一句
   const services = providedElsewhere(declared.name, known)
   const missingDeps = requiredDepends(declared).filter(
-    (d) => d !== CORE_TOOLS_SERVICE && !allNames.has(d) && !deps.registry.providerOf(d) && !services.has(d),
+    (d) => !CORE_SERVICES.has(d) && !allNames.has(d) && !deps.registry.providerOf(d) && !services.has(d),
   )
   if (missingDeps.length > 0) {
     return {
@@ -333,7 +335,7 @@ export function installWarnings(inspected: Inspected, registry: PluginRegistry):
 
   // 可选依赖没人提供：照样能装，只是那部分功能用不了
   const provided = providedElsewhere(name, known)
-  const absent = optionalDepends(declared).filter((d) => d !== CORE_TOOLS_SERVICE && !known.has(d) && !provided.has(d) && !registry.providerOf(d))
+  const absent = optionalDepends(declared).filter((d) => !CORE_SERVICES.has(d) && !known.has(d) && !provided.has(d) && !registry.providerOf(d))
   if (absent.length > 0) warnings.push(`可选依赖 ${absent.join('、')} 目前没有插件提供，相关功能暂时用不了，装上提供者后自动可用`)
 
   warnings.push(...tablePrefixWarnings(name, inspected.knownNames, new Set([...records.map((r) => r.name), ...registry.all().map((p) => p.manifest.name)])))

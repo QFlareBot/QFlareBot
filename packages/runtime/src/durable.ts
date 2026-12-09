@@ -75,6 +75,7 @@ export function createDurableContext(
     kv: createScopedKV(env.KV, pluginName),
     db: createScopedDB(env.DB, pluginName),
     r2: createScopedR2(env.R2, pluginName),
+    ...(env.AI ? { ai: env.AI } : {}),
     api: lazyBotApi(env, options.fetchImpl),
   }
 }

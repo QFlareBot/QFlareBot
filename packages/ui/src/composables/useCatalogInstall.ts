@@ -12,7 +12,7 @@ import { eachLimit, resolveSource } from '../lib/gitSource.js'
 import { useStatus } from './useStatus.js'
 import { useToast } from './useToast.js'
 
-const CORE_TOOLS_SERVICE = 'core.tools'
+const CORE_SERVICES = new Set<string>(['core.tools', 'core.commands'])
 
 export interface PreviewRow {
   plugin: CatalogPlugin
@@ -36,7 +36,7 @@ export function useCatalogInstall(available: Ref<Set<string>>) {
   const previews = ref<PreviewRow[] | null>(null)
   const previewing = ref(false)
   const installing = ref(false)
-  const isAvailable = (dep: string) => dep === CORE_TOOLS_SERVICE || available.value.has(dep)
+  const isAvailable = (dep: string) => CORE_SERVICES.has(dep) || available.value.has(dep)
   const plan = computed(() => {
     const items = (previews.value ?? []).flatMap((row) => {
       if (row.error || !row.source) return []

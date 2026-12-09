@@ -126,6 +126,14 @@ export { commandKey, extractManifest, validateManifest, type Manifest } from './
 export { qqAvatar, qqAt, type AvatarSize } from './identity.js'
 export { meetsPermission } from './permission.js'
 export { CORE_TOOLS_SERVICE, TOOL_CONTRACT_VERSION, pluginToolMetadata } from './tools.js'
+export { CORE_COMMANDS_SERVICE, COMMAND_CATALOG_CONTRACT_VERSION } from './commands.js'
+export type {
+  CommandCatalogEntry,
+  PluginCommandCatalog,
+  CommandCatalogSnapshot,
+  CommandCatalogListOptions,
+  CoreCommandsService,
+} from './commands.js'
 export { toolSchemaError, validateToolValue, stableJson } from './tool-schema.js'
 export type {
   PluginTool,

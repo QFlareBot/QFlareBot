@@ -10,6 +10,7 @@ export interface RuntimeEnv {
   IMAGES?: ImagesBinding
   BROWSER?: BrowserRun
   EMAIL?: SendEmail
+  AI?: Ai
   /** 优先用 secret；未设置时回退到 KV 中面板保存的配置 */
   BOT_APPID?: string
   BOT_SECRET?: string

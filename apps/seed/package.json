@@ -20,6 +20,7 @@
     "@qqbot/runtime": "workspace:*",
     "@qqbot/sdk": "workspace:*",
     "@qqbot/ui": "workspace:*",
+    "qflarebot-plugin-help": "workspace:*",
     "qflarebot-plugin-sid": "workspace:*",
     "qflarebot-plugin-t2i": "workspace:*"
   },

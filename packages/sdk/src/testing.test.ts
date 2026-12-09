@@ -39,19 +39,22 @@ function recordingDB() {
 
 const plugin = { name: 'hello' }
 
-describe('mock ctx.images / ctx.browser / ctx.email', () => {
+describe('mock ctx.images / ctx.browser / ctx.email / ctx.ai', () => {
   it('注入了给注入的，不注入是 undefined（和线上没绑定时一样）', () => {
     const images = {} as ImagesBinding
     const browser = {} as BrowserRun
     const email: SendEmail = { send: async () => ({ messageId: 'test-message' }) }
-    const ctx = createMockContext(plugin, { images, browser, email })
+    const ai = { run: async () => ({ response: 'ok' }) } as unknown as Ai
+    const ctx = createMockContext(plugin, { images, browser, email, ai })
     expect(ctx.images).toBe(images)
     expect(ctx.browser).toBe(browser)
     expect(ctx.email).toBe(email)
+    expect(ctx.ai).toBe(ai)
     const bare = createMockContext(plugin)
     expect(bare.images).toBeUndefined()
     expect(bare.browser).toBeUndefined()
     expect(bare.email).toBeUndefined()
+    expect(bare.ai).toBeUndefined()
   })
 })
 

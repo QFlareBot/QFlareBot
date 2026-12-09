@@ -37,6 +37,11 @@ export function buildBindings(bindings: BaseBindings, manifest: DeployManifest):
   }
   if (bindings.images) out.push({ type: 'images', name: bindings.images.binding })
   if (bindings.browser) out.push({ type: 'browser', name: bindings.browser.binding })
+  if (bindings.ai) {
+    const binding: WorkerBinding = { type: 'ai', name: bindings.ai.binding }
+    if (bindings.ai.staging !== undefined) binding.staging = bindings.ai.staging
+    out.push(binding)
+  }
   for (const email of bindings.sendEmail ?? []) {
     // 与 Wrangler 上传时的字段一致；remote 只供本地开发使用。
     const binding: WorkerBinding = { type: 'send_email', name: email.name }

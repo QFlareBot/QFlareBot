@@ -60,6 +60,8 @@ export interface DurableContext {
   readonly db: PluginDB
   /** 未绑定 R2 时调用会抛出可读错误 */
   readonly r2: ScopedR2
+  /** Cloudflare Workers AI 绑定；未绑定 AI 时为 undefined */
+  readonly ai?: Ai
   /**
    * QQ OpenAPI 客户端，惰性初始化。DO 里跑完 agent 后要发消息就用它。
    *

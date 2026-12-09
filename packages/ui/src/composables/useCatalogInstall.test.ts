@@ -131,12 +131,13 @@ describe('插件市场批量预检', () => {
     }
   })
 
-  it('旧端延后项仍被阻塞时保留服务端真实报错，仅含 core.tools 时直接报错不延后', async () => {
+  it('旧端延后项仍被阻塞时保留服务端真实报错，仅含内置服务（core.tools / core.commands）时直接报错不延后', async () => {
     const { install, preflight } = setup({})
     preflight.mockRejectedValue(new ApiError(400, '依赖未满足：llm（需先安装提供者）', [], DEPENDENCIES_MISSING))
     await install.startPreview([
       catalog('agent', { depends: ['llm', 'optional-memory'] }),
       catalog('stale', { depends: ['core.tools'] }),
+      catalog('help-ext', { depends: ['core.commands'] }),
     ])
     expect(install.installableRows.value).toEqual([])
     const agent = install.rows.value!.find((r) => r.plugin.name === 'agent')!
@@ -147,5 +148,27 @@ describe('插件市场批量预检', () => {
     const stale = install.rows.value!.find((r) => r.plugin.name === 'stale')!
     expect(stale.deferred).toBe(false)
     expect(stale.error).toBe('依赖未满足：llm（需先安装提供者）')
+
+    const helpExt = install.rows.value!.find((r) => r.plugin.name === 'help-ext')!
+    expect(helpExt.deferred).toBe(false)
+    expect(helpExt.error).toBe('依赖未满足：llm（需先安装提供者）')
+  })
+
+  it('旧端批量预检把 core.commands 当作内置已就绪依赖，不阻塞其他提供者顺序安装', async () => {
+    const consumer = preview('help-ext')
+    const { install, preflight, write, build } = setup({})
+    preflight.mockImplementation(async (pinned, options) => {
+      if (pinned === source('renderer')) return preview('renderer', undefined, ['render'])
+      if (options?.batchPreview) throw new ApiError(400, '缺少服务', [], DEPENDENCIES_MISSING)
+      return consumer
+    })
+    await install.startPreview([
+      catalog('help-ext', { depends: ['render', 'core.commands'] }),
+      catalog('renderer'),
+    ])
+    expect(install.installableRows.value.map((r) => r.plugin.name)).toEqual(['renderer', 'help-ext'])
+    await install.confirm()
+    expect(write.mock.calls.map(([pinned]) => pinned)).toEqual([source('renderer'), source('help-ext')])
+    expect(build).toHaveBeenCalledTimes(1)
   })
 })

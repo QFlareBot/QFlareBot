@@ -74,6 +74,7 @@ export interface BaseBindings {
   r2?: { binding: string; bucketName: string }
   images?: { binding: string }
   browser?: { binding: string }
+  ai?: { binding: string; staging?: boolean }
   sendEmail?: SendEmailBinding[]
   rateLimits?: RateLimitBinding[]
   vars?: Record<string, string>
@@ -124,6 +125,7 @@ export type WorkerBinding =
   | { type: 'r2_bucket'; name: string; bucket_name: string }
   | { type: 'images'; name: string }
   | { type: 'browser'; name: string }
+  | { type: 'ai'; name: string; staging?: boolean }
   | ({ type: 'send_email' } & SendEmailBinding)
   | ({ type: 'ratelimit' } & RateLimitBinding)
   | { type: 'plain_text'; name: string; text: string }

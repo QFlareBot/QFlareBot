@@ -4,10 +4,11 @@
  */
 import { createRuntime } from '@qqbot/runtime'
 import ui from '@qqbot/ui'
+import help from 'qflarebot-plugin-help'
 import sid from 'qflarebot-plugin-sid'
 import t2i from 'qflarebot-plugin-t2i'
 
 export default createRuntime({
-  plugins: [t2i, sid],
+  plugins: [t2i, sid, help],
   ui,
 })

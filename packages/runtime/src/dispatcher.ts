@@ -143,7 +143,11 @@ export function isEnabled(snapshot: Snapshot, name: string): boolean {
 }
 
 /** 按群的生效范围：只管群场景，单聊/频道一律放行；快照是整体 PUT 进来的，形状不对就当没设 */
-export function groupAllowed(snapshot: Snapshot, name: string, session: Session): boolean {
+export function groupAllowed(
+  snapshot: Snapshot,
+  name: string,
+  session: Pick<Session, 'scene' | 'targetId'>,
+): boolean {
   const groups = snapshot.plugins[name]?.groups
   if (!groups || !Array.isArray(groups.ids) || session.scene !== 'group') return true
   const listed = groups.ids.includes(session.targetId)
@@ -154,8 +158,13 @@ function priorityOf(snapshot: Snapshot, name: string, declared: number | undefin
   return snapshot.plugins[name]?.priority ?? declared ?? 0
 }
 
-function sceneAllowed(scenes: string[] | undefined, session: Session): boolean {
+export function sceneAllowed(scenes: string[] | undefined, session: Pick<Session, 'scene'>): boolean {
   return !scenes || scenes.includes(session.scene)
+}
+
+/** 当前生效的命令前缀：快照覆盖优先，形状不对或未设置时回落到运行时默认值 */
+export function effectiveCommandPrefixes(snapshot: Snapshot, defaults: readonly string[]): string[] {
+  return Array.isArray(snapshot.commandPrefixes) ? [...snapshot.commandPrefixes] : [...defaults]
 }
 
 /** 权限不足但其余条件（命令词/正则/场景）都命中的匹配器，供统一回复兜底判断 */
@@ -183,7 +192,7 @@ interface CollectContext {
 /** 这条事件的命令解析结果；不是消息事件为 null。清单预筛和收集候选共用这一份 */
 function commandOf(session: Session, deps: DispatchDeps): ParsedCommand | null {
   if (!isMessageEvent(session.event) || session.addressedToOthers) return null
-  const prefixes = deps.snapshot.commandPrefixes ?? deps.commandPrefixes
+  const prefixes = effectiveCommandPrefixes(deps.snapshot, deps.commandPrefixes)
   return parseCommand(session.content, prefixes) ?? parseBareCommand(session.content)
 }
 

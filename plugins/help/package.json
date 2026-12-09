@@ -1,0 +1,18 @@
+{
+  "name": "qflarebot-plugin-help",
+  "version": "0.1.0",
+  "description": "内置插件：查看当前会话可用的全部指令，按插件分组并自动按权限与群范围过滤",
+  "license": "MIT",
+  "type": "module",
+  "keywords": ["qflarebot-plugin"],
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "qqbot-plugin build",
+    "test": "vitest run --root ../.. plugins/help",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@qqbot/plugin-cli": "workspace:*",
+    "@qqbot/sdk": "workspace:*"
+  }
+}
