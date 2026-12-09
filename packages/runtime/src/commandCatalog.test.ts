@@ -374,4 +374,299 @@ describe('core.commands 命令目录服务', () => {
     })
     expect(result).toEqual({ status: 'success', output: { count: 2 } })
   })
+
+  it('在未调用 bindSession 的新 ContextFactory 中恢复工具调用时，core.commands 按 ticket.actor 过滤且不污染共享状态', async () => {
+    const provider = definePlugin({
+      name: 'catalog-tool',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*' },
+      tools: {
+        names: {
+          description: '列出当前发起人可见的命令名',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => ({
+            status: 'success',
+            output: {
+              names: ctx
+                .service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+                .list()
+                .commands.map((c) => c.name),
+            },
+          }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([alpha, mod, viewer, provider, consumer])
+    const snapshot: Snapshot = {
+      revision: 1,
+      plugins: {
+        alpha: { enabled: true, groups: { mode: 'deny', ids: ['G_DENY'] } },
+      },
+      admins: ['U_ADMIN'],
+    }
+    const newFactory = () =>
+      new ContextFactory({
+        env,
+        execCtx: createExecutionContext(),
+        registry,
+        snapshot,
+        botId: 'test-bot',
+        api: createRecordingApi(),
+      })
+
+    // 1. 签发普通成员（在 alpha 被禁用的群 G_DENY 中）的票据
+    const captureMemberGroup = newFactory()
+    captureMemberGroup.bindSession(
+      createMockSession({ scene: 'group', targetId: 'G_DENY', userId: 'U1', memberRole: 'member', isBotAdmin: false }),
+    )
+    const memberGroupTicket = await captureMemberGroup
+      .for(registry.get('agent')!)
+      .service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+      .capture()
+
+    // 2. 签发频道普通成员票据（alpha 未被群规则拦截，但 sign 限 group/c2c，mute 限 group）
+    const captureGuild = newFactory()
+    captureGuild.bindSession(
+      createMockSession({ scene: 'guild', targetId: 'CH1', userId: 'U2', memberRole: 'member', isBotAdmin: false }),
+    )
+    const guildTicket = await captureGuild
+      .for(registry.get('agent')!)
+      .service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+      .capture()
+
+    // 3. 在全新的、未 bindSession（模拟 Cron / HTTP / DO 回调恢复）的 ContextFactory 上执行
+    const resumed = newFactory()
+    const resumedTools = resumed.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const [descriptor] = await resumedTools.list()
+    expect(descriptor?.id).toBe('catalog-tool.names')
+
+    const memberRes = await resumedTools.invoke(descriptor!.id, {}, {
+      invocation: memberGroupTicket,
+      callId: 'resume-member-group',
+      expectedRevision: descriptor!.revision,
+    })
+    // alpha 在 G_DENY 被拒绝，mod 的 mute/reboot 权限不足，只应看到 viewer:list
+    expect(memberRes).toEqual({ status: 'success', output: { names: ['list'] } })
+
+    const guildRes = await resumedTools.invoke(descriptor!.id, {}, {
+      invocation: guildTicket,
+      callId: 'resume-guild',
+      expectedRevision: descriptor!.revision,
+    })
+    // 频道场景过滤掉 sign(group/c2c) 和 mute(group)，reboot(bot_admin) 权限不足
+    expect(guildRes).toEqual({ status: 'success', output: { names: ['ping', 'list'] } })
+
+    // 共享的 ContextFactory 自身未绑定 actor，路由侧直接读取不应被工具调用污染
+    const routeNames = resumed
+      .for(registry.get('viewer')!)
+      .service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+      .list()
+      .commands.map((c) => c.name)
+    expect(routeNames).toEqual(['ping', 'sign', 'mute', 'reboot', 'list'])
+  })
+
+  it('快照刷新撤销 Bot 管理员权限后，同一请求内工具调用 core.commands.list 立即隐藏超管指令', async () => {
+    const provider = definePlugin({
+      name: 'catalog-tool',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*' },
+      tools: {
+        names: {
+          description: '列出当前发起人可见的命令名',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => ({
+            status: 'success',
+            output: {
+              names: ctx
+                .service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+                .list()
+                .commands.map((c) => c.name),
+            },
+          }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([alpha, mod, provider, consumer])
+    let currentSnapshot: Snapshot = { revision: 1, plugins: {}, admins: ['U_ADMIN'] }
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: currentSnapshot,
+      refreshSnapshot: async () => currentSnapshot,
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(
+      createMockSession({ scene: 'group', targetId: 'G1', userId: 'U_ADMIN', memberRole: 'member', isBotAdmin: true }),
+    )
+
+    const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const [descriptor] = await tools.list(invocation)
+
+    // 撤销前：Bot 管理员可见全部命令（含 mute 与 reboot）
+    const before = await tools.invoke(descriptor!.id, {}, {
+      invocation,
+      callId: 'before-revoke',
+      expectedRevision: descriptor!.revision,
+    })
+    expect(before).toEqual({ status: 'success', output: { names: ['ping', 'sign', 'mute', 'reboot'] } })
+
+    // 快照刷新撤销 U_ADMIN 的 Bot 管理员身份（替换整个快照对象以模拟 KV 刷新）
+    currentSnapshot = { revision: 2, plugins: {}, admins: [] }
+    const after = await tools.invoke(descriptor!.id, {}, {
+      invocation,
+      callId: 'after-revoke',
+      expectedRevision: descriptor!.revision,
+    })
+    // 撤销后：bot_admin 的 reboot 与 group_admin 的 mute 均须隐藏
+    expect(after).toEqual({ status: 'success', output: { names: ['ping', 'sign'] } })
+  })
+
+  it('service 绑定工具及其上游服务依赖 core.commands 时，按调用身份隔离且不命中陈旧服务缓存', async () => {
+    const helperPlugin = definePlugin({
+      name: 'catalog-helper',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*' },
+      services: {
+        // 刻意在工厂创建期捕获 core.commands 引用，验证不会拿到未绑定或陈旧 actor 的实例
+        commandNames: (ctx) => {
+          const commands = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+          return {
+            list: () => commands.list().commands.map((c) => c.name),
+          }
+        },
+      },
+      tools: {
+        viaService: {
+          description: '通过服务绑定返回当前可见命令',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          service: 'commandNames',
+          method: 'list',
+          mapInput: () => [],
+          mapOutput: (names) => ({ status: 'success', output: { names } }),
+        },
+      },
+    })
+    const delegator = definePlugin({
+      name: 'catalog-delegator',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { commandNames: '*' },
+      tools: {
+        viaDep: {
+          description: '通过间接依赖服务返回当前可见命令',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => ({
+            status: 'success',
+            output: {
+              names: ctx.service<{ list(): string[] }>('commandNames').list(),
+            },
+          }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*', commandNames: '*' },
+    })
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([alpha, mod, helperPlugin, delegator, consumer])
+    const snapshot: Snapshot = { revision: 1, plugins: {}, admins: ['U_ADMIN'] }
+    const newFactory = () =>
+      new ContextFactory({
+        env,
+        execCtx: createExecutionContext(),
+        registry,
+        snapshot,
+        botId: 'test-bot',
+        api: createRecordingApi(),
+      })
+
+    const fMember = newFactory()
+    fMember.bindSession(
+      createMockSession({ scene: 'guild', targetId: 'CH1', userId: 'U_USER', memberRole: 'member', isBotAdmin: false }),
+    )
+    const memberTicket = await fMember
+      .for(registry.get('agent')!)
+      .service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+      .capture()
+
+    const fAdmin = newFactory()
+    fAdmin.bindSession(
+      createMockSession({ scene: 'group', targetId: 'G1', userId: 'U_ADMIN', memberRole: 'member', isBotAdmin: true }),
+    )
+    const adminTicket = await fAdmin
+      .for(registry.get('agent')!)
+      .service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+      .capture()
+
+    // 在未 bindSession 的恢复工厂上先预热普通服务缓存（actor 为 undefined）
+    const resumed = newFactory()
+    const ordinaryCtx = await resumed.prepare(registry.get('agent')!)
+    expect(ordinaryCtx.service<{ list(): string[] }>('commandNames').list()).toEqual([
+      'ping',
+      'sign',
+      'mute',
+      'reboot',
+    ])
+
+    const tools = ordinaryCtx.service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const svcTool = (await tools.describe('catalog-helper.viaService'))!
+    const depTool = (await tools.describe('catalog-delegator.viaDep'))!
+
+    // 同一 ContextFactory 上并发以不同身份调用 service 绑定工具和间接依赖工具，互不串扰
+    const [svcMember, svcAdmin, depMember, depAdmin] = await Promise.all([
+      tools.invoke(svcTool.id, {}, {
+        invocation: memberTicket,
+        callId: 'svc-member',
+        expectedRevision: svcTool.revision,
+      }),
+      tools.invoke(svcTool.id, {}, {
+        invocation: adminTicket,
+        callId: 'svc-admin',
+        expectedRevision: svcTool.revision,
+      }),
+      tools.invoke(depTool.id, {}, {
+        invocation: memberTicket,
+        callId: 'dep-member',
+        expectedRevision: depTool.revision,
+      }),
+      tools.invoke(depTool.id, {}, {
+        invocation: adminTicket,
+        callId: 'dep-admin',
+        expectedRevision: depTool.revision,
+      }),
+    ])
+
+    expect(svcMember).toEqual({ status: 'success', output: { names: ['ping'] } })
+    expect(svcAdmin).toEqual({ status: 'success', output: { names: ['ping', 'sign', 'mute', 'reboot'] } })
+    expect(depMember).toEqual({ status: 'success', output: { names: ['ping'] } })
+    expect(depAdmin).toEqual({ status: 'success', output: { names: ['ping', 'sign', 'mute', 'reboot'] } })
+  })
 })

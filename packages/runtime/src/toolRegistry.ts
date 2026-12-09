@@ -38,9 +38,15 @@ interface Options {
   snapshot: Snapshot
   refreshSnapshot?: () => Promise<Snapshot>
   actor: () => ToolActor | undefined
-  service: (plugin: RegisteredPlugin, name: string) => Promise<unknown>
+  service: (
+    plugin: RegisteredPlugin,
+    name: string,
+    actor?: ToolActor,
+    ctx?: PluginContext<unknown>,
+  ) => Promise<unknown>
   prepare: (
     plugin: RegisteredPlugin,
+    actor: ToolActor,
   ) => Promise<{ def: PluginDefinition<unknown>; ctx: PluginContext<unknown> }>
 }
 
@@ -356,7 +362,7 @@ export class ToolRegistryHost {
       })
       const execution = (async (): Promise<ExecutedResult> => {
         const provider = this.options.registry.get(tool.owner)!
-        const { def, ctx } = await this.options.prepare(provider)
+        const { def, ctx } = await this.options.prepare(provider, actor)
         if (controller.signal.aborted)
           return asExecuted(failure('cancelled', '调用已取消', 'cancelled'))
         const implementation = def.tools?.[tool.name]
@@ -383,7 +389,7 @@ export class ToolRegistryHost {
           if (implementation.handler || typeof implementation.mapOutput !== 'function') {
             return asExecuted(failure('tool_unavailable', '服务工具需要独立的 mapOutput'))
           }
-          const instance = await this.options.service(provider, implementation.service)
+          const instance = await this.options.service(provider, implementation.service, actor, ctx)
           const method =
             instance == null ? undefined : Reflect.get(Object(instance), implementation.method)
           if (typeof method !== 'function')

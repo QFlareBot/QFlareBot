@@ -77,8 +77,8 @@ export class ContextFactory {
           }
         : {}),
       actor: () => this.actor,
-      prepare: plugin => this.prepareToolProvider(plugin),
-      service: (plugin, name) => this.resolveProviderService(plugin, name),
+      prepare: (plugin, actor) => this.prepareToolProvider(plugin, actor),
+      service: (plugin, name, actor, ctx) => this.resolveProviderService(plugin, name, actor, ctx),
     })
     this.commands = createCommandCatalog({
       registry: options.registry,
@@ -99,7 +99,95 @@ export class ContextFactory {
     }
   }
 
-  private async prepareToolProvider(plugin: RegisteredPlugin) {
+  private createCommandsForActor(actor: ToolActor): CoreCommandsService {
+    const frozenActor = Object.freeze({ ...actor })
+    return createCommandCatalog({
+      registry: this.options.registry,
+      snapshot: () => this.options.snapshot,
+      commandPrefixes: () => this.options.commandPrefixes ?? ['/'],
+      actor: () => frozenActor,
+    })
+  }
+
+  /** 判断插件是否直接或经由所依赖的服务间接依赖 `core.commands`（用于按工具调用身份隔离服务实例）。 */
+  private dependsOnCoreCommands(plugin: RegisteredPlugin, visited = new Set<string>()): boolean {
+    const name = plugin.manifest.name
+    if (visited.has(name)) return false
+    visited.add(name)
+    const depends = plugin.manifest.depends ?? {}
+    if (Object.hasOwn(depends, CORE_COMMANDS_SERVICE)) return true
+    for (const serviceName of Object.keys(depends)) {
+      if (isCoreService(serviceName)) continue
+      const providerName = providerFor(this.options.registry, this.options.snapshot, serviceName)
+      const provider = providerName ? this.options.registry.get(providerName) : undefined
+      if (provider && this.dependsOnCoreCommands(provider, visited)) return true
+    }
+    return false
+  }
+
+  /** 为工具调用构造轻量 per-invocation 上下文：透传已核验的 ticket.actor，不修改共享的 this.actor。 */
+  private forWithActor(
+    plugin: RegisteredPlugin,
+    actor: ToolActor,
+    scopedServices?: ReadonlyMap<string, unknown>,
+    scopedUnavailable?: ReadonlyMap<string, string>,
+  ): PluginContext<unknown> {
+    const base = this.for(plugin)
+    const commands = this.createCommandsForActor(actor)
+    return {
+      ...base,
+      botAdmins: botAdminsOf(this.options.snapshot),
+      service: <T>(serviceName: string): T => {
+        if (!Object.hasOwn(plugin.manifest.depends ?? {}, serviceName)) {
+          throw new Error(`插件 ${plugin.manifest.name} 没有在 depends 中声明服务 ${serviceName}`)
+        }
+        if (serviceName === CORE_COMMANDS_SERVICE) return commands as T
+        if (scopedServices?.has(serviceName)) return scopedServices.get(serviceName) as T
+        if (scopedUnavailable?.has(serviceName)) {
+          throw new Error(`服务 ${serviceName} 不可用：${scopedUnavailable.get(serviceName)}`)
+        }
+        return base.service<T>(serviceName)
+      },
+    }
+  }
+
+  /** 解析当前工具调用下依赖 `core.commands` 的上游服务，确保它们拿到本次 invocation 的 actor 而非共享缓存实例。 */
+  private async resolveScopedServices(
+    plugin: RegisteredPlugin,
+    actor: ToolActor,
+  ): Promise<{ services: Map<string, unknown>; unavailable: Map<string, string> }> {
+    const services = new Map<string, unknown>()
+    const unavailable = new Map<string, string>()
+    const depends = plugin.manifest.depends ?? {}
+    for (const serviceName of this.closure(Object.keys(depends))) {
+      const providerName = providerFor(this.options.registry, this.options.snapshot, serviceName)
+      const depProvider = providerName ? this.options.registry.get(providerName) : undefined
+      if (!depProvider || !this.dependsOnCoreCommands(depProvider)) continue
+      try {
+        if (!(this.options.snapshot.plugins[providerName!]?.enabled ?? true)) {
+          throw new Error(`服务 ${serviceName} 的提供者 ${providerName} 未启用`)
+        }
+        const def = await depProvider.load()
+        const factory = def?.services?.[serviceName]
+        if (typeof factory !== 'function') {
+          throw new Error(`插件 ${depProvider.manifest.name} 未提供服务 ${serviceName}`)
+        }
+        await this.ensureProviderReady(depProvider, def!)
+        services.set(
+          serviceName,
+          await factory(this.forWithActor(depProvider, actor, services, unavailable)),
+        )
+      } catch (err) {
+        unavailable.set(serviceName, err instanceof Error ? err.message : String(err))
+        if (Object.hasOwn(depends, serviceName) && !isOptionalDependency(depends[serviceName])) {
+          throw err
+        }
+      }
+    }
+    return { services, unavailable }
+  }
+
+  private async prepareToolProvider(plugin: RegisteredPlugin, actor: ToolActor) {
     const seen = new Set<string>()
     const visit = async (current: RegisteredPlugin): Promise<void> => {
       if (seen.has(current.manifest.name)) return
@@ -120,12 +208,13 @@ export class ContextFactory {
       const def = await current.load()
       if (!def) throw new Error(`插件 ${current.manifest.name} 加载失败`)
       await ensureReady(current, def, this.options.env, this, createLogger('tools'), true)
-      await this.prepare(current)
+      await this.prepare(current, { skipActorScoped: true })
     }
     await visit(plugin)
     const def = await plugin.load()
     if (!def) throw new Error(`插件 ${plugin.manifest.name} 加载失败`)
-    return { def, ctx: this.for(plugin) }
+    const { services, unavailable } = await this.resolveScopedServices(plugin, actor)
+    return { def, ctx: this.forWithActor(plugin, actor, services, unavailable) }
   }
 
   for(plugin: RegisteredPlugin): PluginContext<unknown> {
@@ -185,13 +274,21 @@ export class ContextFactory {
    * 自己的必需依赖停用或加载失败时抛出可读错误；可选依赖、提供者的依赖不抛，调用时 ctx.service() 再如实报。
    * 没有提供者的不在这里报：安装时拦过了，真走到这一步（提供者被卸载）由 ctx.service() 报
    */
-  async prepare(plugin: RegisteredPlugin): Promise<PluginContext<unknown>> {
+  async prepare(
+    plugin: RegisteredPlugin,
+    options?: { skipActorScoped?: boolean },
+  ): Promise<PluginContext<unknown>> {
     const depends = plugin.manifest.depends ?? {}
     const self = plugin.manifest.name
     const entered = !this.preparing.has(self)
     if (entered) this.preparing.add(self)
     try {
       for (const service of this.closure(Object.keys(depends))) {
+        if (options?.skipActorScoped) {
+          const owner = providerFor(this.options.registry, this.options.snapshot, service)
+          const depProvider = owner ? this.options.registry.get(owner) : undefined
+          if (depProvider && this.dependsOnCoreCommands(depProvider)) continue
+        }
         // 只有当 service 正在解析且沿依赖图能回到当前插件时才跳过，打破环依赖死锁；
         // 无环的并发请求仍正常 await this.pending 里的任务，保证拿到完整初始化后的服务。
         if (this.inResolve.has(service) && this.reachesPlugin(service, self)) continue
@@ -289,11 +386,26 @@ export class ContextFactory {
     await task
   }
 
-  /** 普通服务与工具绑定共享实例；同名服务的不同提供者各自缓存。 */
+  /** 普通服务与工具绑定共享实例；同名服务的不同提供者各自缓存。依赖 `core.commands` 的工具服务按调用身份独立构造，避免串用旧 actor。 */
   private resolveProviderService(
     provider: RegisteredPlugin,
     serviceName: string,
+    actor?: ToolActor,
+    actorCtx?: PluginContext<unknown>,
   ): Promise<unknown> {
+    if (actor && this.dependsOnCoreCommands(provider)) {
+      return (async () => {
+        const def = await provider.load()
+        const factory = def?.services?.[serviceName]
+        if (typeof factory !== 'function') {
+          throw new Error(`插件 ${provider.manifest.name} 未提供服务 ${serviceName}`)
+        }
+        await this.ensureProviderReady(provider, def!)
+        if (actorCtx) return factory(actorCtx)
+        const { services, unavailable } = await this.resolveScopedServices(provider, actor)
+        return factory(this.forWithActor(provider, actor, services, unavailable))
+      })()
+    }
     const key = JSON.stringify([provider.manifest.name, serviceName])
     let task = this.providerServices.get(key)
     if (!task) {
