@@ -39,6 +39,11 @@ export function createCommandCatalog(options: CommandCatalogOptions): CoreComman
       const includeUnpermitted = listOptions?.includeUnpermitted === true
       const prefixes = effectiveCommandPrefixes(snapshot, options.commandPrefixes())
 
+      // 安全模式下 dispatcher 会跳过全部插件，目录须保持一致返回空列表
+      if (snapshot.safeMode) {
+        return { prefixes, plugins: [], commands: [] }
+      }
+
       const plugins: PluginCommandCatalog[] = []
       const commands: CommandCatalogEntry[] = []
 

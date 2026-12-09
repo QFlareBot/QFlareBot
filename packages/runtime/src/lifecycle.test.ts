@@ -6,7 +6,7 @@
 import type { Logger, PluginDefinition } from '@qqbot/sdk'
 import { beforeEach, describe, expect, it } from 'vitest'
 import type { ContextFactory } from './context.js'
-import { ensureReady, resetLifecycle } from './lifecycle.js'
+import { ensureReady, isLifecycleReady, lifecycleFailure, resetLifecycle } from './lifecycle.js'
 import type { RegisteredPlugin } from './registry.js'
 import { createKV } from './testing/mocks.js'
 import type { RuntimeEnv } from './types.js'
@@ -148,6 +148,39 @@ describe('ensureReady', () => {
     await ensureReady(registered('fast'), fast, env, contexts, logger)
     gate.resolve()
     await pending
+  })
+
+  it('onInstall / onBoot 在 strict 模式失败时不标记 ready，只有成功完成后才标记 ready', async () => {
+    const kv = createKV()
+    const env = { KV: kv } as unknown as RuntimeEnv
+    let shouldFail = true
+    const def = {
+      name: 'flaky',
+      hooks: {
+        onBoot: async () => {
+          if (shouldFail) throw new Error('启动依赖未就绪')
+        },
+      },
+    } as unknown as PluginDefinition<unknown>
+
+    await expect(ensureReady(registered('flaky'), def, env, contexts, logger, true)).rejects.toThrow(
+      '启动依赖未就绪',
+    )
+    expect(isLifecycleReady('flaky')).toBe(false)
+    expect(lifecycleFailure('flaky')).toContain('启动依赖未就绪')
+
+    // 同一 isolate 后续 strict 调用仍拒绝，且依然不标记 ready
+    await expect(ensureReady(registered('flaky'), def, env, contexts, logger, true)).rejects.toThrow(
+      '启动依赖未就绪',
+    )
+    expect(isLifecycleReady('flaky')).toBe(false)
+
+    // 新 isolate 成功后才标记 ready 并清空失败状态
+    shouldFail = false
+    resetLifecycle()
+    await ensureReady(registered('flaky'), def, env, contexts, logger, true)
+    expect(isLifecycleReady('flaky')).toBe(true)
+    expect(lifecycleFailure('flaky')).toBeUndefined()
   })
 })
 

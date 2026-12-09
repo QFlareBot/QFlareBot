@@ -3,8 +3,10 @@ import {
   CORE_COMMANDS_SERVICE,
   CORE_TOOLS_SERVICE,
   definePlugin,
+  extractManifest,
   type CommandCatalogSnapshot,
   type CoreCommandsService,
+  type Manifest,
   type PluginToolRegistry,
 } from '@qqbot/sdk'
 import { createMockSession, createRecordingApi } from '@qqbot/sdk/testing'
@@ -668,5 +670,502 @@ describe('core.commands 命令目录服务', () => {
     expect(svcAdmin).toEqual({ status: 'success', output: { names: ['ping', 'sign', 'mute', 'reboot'] } })
     expect(depMember).toEqual({ status: 'success', output: { names: ['ping'] } })
     expect(depAdmin).toEqual({ status: 'success', output: { names: ['ping', 'sign', 'mute', 'reboot'] } })
+  })
+
+  it('安全模式（safeMode: true）下 core.commands 返回空 plugins 与 commands，与事件分发保持一致', async () => {
+    const { registry, factory } = makeFactory({
+      snapshot: { revision: 1, plugins: {}, safeMode: true, commandPrefixes: ['!'] },
+    })
+    const svc = factory.for(registry.get('viewer')!).service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+
+    // 无事件 actor（如 HTTP 路由）及 includeUnpermitted: true 均须返回空目录
+    expect(svc.list()).toEqual({ prefixes: ['!'], plugins: [], commands: [] })
+    expect(svc.list({ includeUnpermitted: true })).toEqual({ prefixes: ['!'], plugins: [], commands: [] })
+
+    // 绑定 Bot 管理员会话也须返回空目录
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', isBotAdmin: true }))
+    expect(svc.list({ includeUnpermitted: true })).toEqual({ prefixes: ['!'], plugins: [], commands: [] })
+  })
+
+  it('工具提供者清单缺少 depends 字段时仍可正常准备并执行，不抛 TypeError', async () => {
+    const toolPlugin = definePlugin({
+      name: 'no-depends-tool',
+      version: '1.0.0',
+      tools: {
+        echo: {
+          description: '回显',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: () => ({ status: 'success', output: { ok: true } }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+    // 构造不含 depends 属性的旧格式/手工清单
+    const manifestWithoutDepends = {
+      ...extractManifest(toolPlugin),
+      depends: undefined,
+    } as unknown as Manifest
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([
+      consumer,
+      { manifest: manifestWithoutDepends, load: async () => ({ default: toolPlugin }) },
+    ])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: { revision: 1, plugins: {} },
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+    const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const [descriptor] = await tools.list(invocation)
+    const result = await tools.invoke(descriptor!.id, {}, {
+      invocation,
+      callId: 'no-deps-1',
+      expectedRevision: descriptor!.revision,
+    })
+    expect(result).toEqual({ status: 'success', output: { ok: true } })
+  })
+
+  it('refreshSnapshot 更新插件配置后，工具调用 forWithActor 的 ctx.config 反映最新快照而非陈旧缓存', async () => {
+    const configurable = definePlugin({
+      name: 'cfg-tool',
+      version: '1.0.0',
+      defaultConfig: { tag: 'default' },
+      tools: {
+        readCfg: {
+          description: '读取最新插件配置',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => ({
+            status: 'success',
+            output: {
+              tag: (ctx.config as { tag: string }).tag,
+              botAdmins: ctx.botAdmins,
+            },
+          }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([configurable, consumer])
+    let currentSnapshot: Snapshot = {
+      revision: 1,
+      plugins: { 'cfg-tool': { enabled: true, config: { tag: 'v1' } } },
+      admins: ['A1'],
+    }
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: currentSnapshot,
+      refreshSnapshot: async () => currentSnapshot,
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+
+    // 先缓存普通上下文（v1）
+    expect((factory.for(registry.get('cfg-tool')!).config as { tag: string }).tag).toBe('v1')
+
+    const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const [descriptor] = await tools.list(invocation)
+
+    // 快照刷新为 v2 后再调用工具：ctx.config 与 ctx.botAdmins 均须反映 v2
+    currentSnapshot = {
+      revision: 2,
+      plugins: { 'cfg-tool': { enabled: true, config: { tag: 'v2' } } },
+      admins: ['A2'],
+    }
+    const result = await tools.invoke(descriptor!.id, {}, {
+      invocation,
+      callId: 'cfg-v2',
+      expectedRevision: descriptor!.revision,
+    })
+    expect(result).toEqual({
+      status: 'success',
+      output: { tag: 'v2', botAdmins: ['A2'] },
+    })
+  })
+
+  it('prepareToolProvider 期间并发 refreshSnapshot 切换服务提供者时，Pass 1 与 Pass 2 保持一致不竞态报错', async () => {
+    const scopedProv = definePlugin({
+      name: 'prov-scoped',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*' },
+      services: {
+        shared: (ctx) => ({
+          from: 'scoped',
+          count: ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list().commands.length,
+        }),
+      },
+    })
+    const plainProv = definePlugin({
+      name: 'prov-plain',
+      version: '1.0.0',
+      services: {
+        shared: () => ({ from: 'plain', count: -1 }),
+      },
+    })
+    const toolHost = definePlugin({
+      name: 'tool-host',
+      version: '1.0.0',
+      depends: { shared: '*' },
+      tools: {
+        inspect: {
+          description: '读取依赖服务来源',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => ({
+            status: 'success',
+            output: ctx.service<{ from: string; count: number }>('shared'),
+          }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+
+    // 方向 1：Pass 1 看到 scopedProv（依赖 core.commands），加载中途快照切换为 plainProv（不依赖 core.commands）
+    {
+      resetLifecycle()
+      let currentSnapshot: Snapshot = {
+        revision: 1,
+        plugins: {},
+        serviceProviders: { shared: 'prov-scoped' },
+      }
+      let releaseLoad!: () => void
+      const loadGate = new Promise<void>((resolve) => {
+        releaseLoad = resolve
+      })
+      let loadEntered!: () => void
+      const enteredPromise = new Promise<void>((resolve) => {
+        loadEntered = resolve
+      })
+      const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+      const registry = new PluginRegistry([
+        alpha,
+        {
+          manifest: extractManifest(scopedProv),
+          load: async () => {
+            loadEntered()
+            await loadGate
+            return { default: scopedProv }
+          },
+        },
+        plainProv,
+        toolHost,
+        consumer,
+      ])
+      const factory = new ContextFactory({
+        env,
+        execCtx: createExecutionContext(),
+        registry,
+        snapshot: currentSnapshot,
+        refreshSnapshot: async () => currentSnapshot,
+        botId: 'test-bot',
+        api: createRecordingApi(),
+      })
+      factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+      const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+      const invocation = await tools.capture()
+      const [descriptor] = await tools.list(invocation)
+
+      // 启动第一次调用，在 Pass 1 等待 scopedProv.load() 时通过并发调用刷新快照切换到 plainProv
+      const firstCall = tools.invoke(descriptor!.id, {}, {
+        invocation,
+        callId: 'race-1',
+        expectedRevision: descriptor!.revision,
+      })
+      await enteredPromise
+      currentSnapshot = {
+        revision: 2,
+        plugins: {},
+        serviceProviders: { shared: 'prov-plain' },
+      }
+      const secondCall = tools.invoke(descriptor!.id, {}, {
+        invocation,
+        callId: 'race-2',
+        expectedRevision: descriptor!.revision,
+      })
+      releaseLoad()
+
+      const [r1, r2] = await Promise.all([firstCall, secondCall])
+      expect(r1).toEqual({ status: 'success', output: { from: 'scoped', count: 2 } })
+      expect(r2).toEqual({ status: 'success', output: { from: 'plain', count: -1 } })
+    }
+
+    // 方向 2：Pass 1 看到 plainProv，加载中途快照切换为 scopedProv
+    {
+      resetLifecycle()
+      let currentSnapshot: Snapshot = {
+        revision: 1,
+        plugins: {},
+        serviceProviders: { shared: 'prov-plain' },
+      }
+      let releaseLoad!: () => void
+      const loadGate = new Promise<void>((resolve) => {
+        releaseLoad = resolve
+      })
+      let loadEntered!: () => void
+      const enteredPromise = new Promise<void>((resolve) => {
+        loadEntered = resolve
+      })
+      const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+      const registry = new PluginRegistry([
+        alpha,
+        scopedProv,
+        {
+          manifest: extractManifest(plainProv),
+          load: async () => {
+            loadEntered()
+            await loadGate
+            return { default: plainProv }
+          },
+        },
+        toolHost,
+        consumer,
+      ])
+      const factory = new ContextFactory({
+        env,
+        execCtx: createExecutionContext(),
+        registry,
+        snapshot: currentSnapshot,
+        refreshSnapshot: async () => currentSnapshot,
+        botId: 'test-bot',
+        api: createRecordingApi(),
+      })
+      factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+      const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+      const invocation = await tools.capture()
+      const [descriptor] = await tools.list(invocation)
+
+      const firstCall = tools.invoke(descriptor!.id, {}, {
+        invocation,
+        callId: 'race-rev-1',
+        expectedRevision: descriptor!.revision,
+      })
+      await enteredPromise
+      currentSnapshot = {
+        revision: 2,
+        plugins: {},
+        serviceProviders: { shared: 'prov-scoped' },
+      }
+      const secondCall = tools.invoke(descriptor!.id, {}, {
+        invocation,
+        callId: 'race-rev-2',
+        expectedRevision: descriptor!.revision,
+      })
+      releaseLoad()
+
+      const [r1, r2] = await Promise.all([firstCall, secondCall])
+      expect(r1).toEqual({ status: 'success', output: { from: 'plain', count: -1 } })
+      expect(r2).toEqual({ status: 'success', output: { from: 'scoped', count: 2 } })
+    }
+  })
+
+  it('依赖成环且依赖 core.commands 的 service 绑定工具在单次调用内只实例化一次并共享同一实例', async () => {
+    let createdCount = 0
+    const cycleA = definePlugin({
+      name: 'cycle-a',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*', cycleB: '*' },
+      services: {
+        cycleA: (ctx) => {
+          createdCount += 1
+          const id = createdCount
+          const commands = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+          return {
+            id,
+            run: () => ({
+              selfId: id,
+              seenByB: ctx.service<{ getAId(): number }>('cycleB').getAId(),
+              names: commands.list().commands.map((c) => c.name),
+            }),
+          }
+        },
+      },
+      tools: {
+        run: {
+          description: '运行成环服务绑定工具',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          service: 'cycleA',
+          method: 'run',
+          mapInput: () => [],
+          mapOutput: (output) => ({ status: 'success', output }),
+        },
+      },
+    })
+    const cycleB = definePlugin({
+      name: 'cycle-b',
+      version: '1.0.0',
+      depends: { cycleA: '*' },
+      services: {
+        cycleB: (ctx) => {
+          const a = ctx.service<{ id: number }>('cycleA')
+          return { getAId: () => a.id }
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([alpha, mod, cycleA, cycleB, consumer])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: { revision: 1, plugins: {}, admins: ['U_ADMIN'] },
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+
+    // 1. 普通成员调用：cycleA 工厂仅构造一次，cycleB 与工具方法共享同一实例
+    factory.bindSession(
+      createMockSession({ scene: 'guild', targetId: 'CH1', userId: 'U_USER', isBotAdmin: false }),
+    )
+    const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const memberTicket = await tools.capture()
+    const descriptor = (await tools.describe('cycle-a.run'))!
+
+    const res1 = await tools.invoke(descriptor.id, {}, {
+      invocation: memberTicket,
+      callId: 'cycle-1',
+      expectedRevision: descriptor.revision,
+    })
+    expect(createdCount).toBe(1)
+    expect(res1).toEqual({
+      status: 'success',
+      output: { selfId: 1, seenByB: 1, names: ['ping'] },
+    })
+
+    // 2. 另一身份再次调用：重新构造独立实例（共 2 次），不串用旧 actor
+    factory.bindSession(
+      createMockSession({ scene: 'group', targetId: 'G1', userId: 'U_ADMIN', isBotAdmin: true }),
+    )
+    const adminTicket = await tools.capture()
+    const res2 = await tools.invoke(descriptor.id, {}, {
+      invocation: adminTicket,
+      callId: 'cycle-2',
+      expectedRevision: descriptor.revision,
+    })
+    expect(createdCount).toBe(2)
+    expect(res2).toEqual({
+      status: 'success',
+      output: { selfId: 2, seenByB: 2, names: ['ping', 'sign', 'mute', 'reboot'] },
+    })
+  })
+
+  it('可选依赖生命周期初始化失败时，工具调用绝不将其视为就绪或实例化服务工厂', async () => {
+    let optFactoryCalls = 0
+    const brokenOpt = definePlugin({
+      name: 'broken-opt',
+      version: '1.0.0',
+      hooks: {
+        onBoot() {
+          throw new Error('可选依赖建表失败')
+        },
+      },
+      services: {
+        optSvc: () => {
+          optFactoryCalls += 1
+          return { ok: true }
+        },
+      },
+    })
+    const toolWithOpt = definePlugin({
+      name: 'tool-with-opt',
+      version: '1.0.0',
+      depends: { optSvc: 'optional' },
+      hooks: {
+        onBoot(ctx) {
+          // 即使自身 onBoot 尝试读取该可选服务，也不能触发失败依赖的工厂实例化
+          try {
+            ctx.service('optSvc')
+          } catch {
+            // 预期不可用
+          }
+        },
+      },
+      tools: {
+        probe: {
+          description: '探测可选依赖状态',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => {
+            try {
+              ctx.service('optSvc')
+              return { status: 'success', output: { available: true } }
+            } catch (err) {
+              return {
+                status: 'success',
+                output: { available: false, reason: err instanceof Error ? err.message : String(err) },
+              }
+            }
+          },
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*' },
+    })
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([brokenOpt, toolWithOpt, consumer])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: { revision: 1, plugins: {} },
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+    const tools = factory.for(registry.get('agent')!).service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const [descriptor] = await tools.list(invocation)
+
+    const res = await tools.invoke(descriptor!.id, {}, {
+      invocation,
+      callId: 'broken-opt-1',
+      expectedRevision: descriptor!.revision,
+    })
+    expect(optFactoryCalls).toBe(0)
+    expect(res).toMatchObject({
+      status: 'success',
+      output: {
+        available: false,
+        reason: expect.stringContaining('可选依赖建表失败'),
+      },
+    })
   })
 })

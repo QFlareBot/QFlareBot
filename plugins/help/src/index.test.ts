@@ -741,4 +741,262 @@ describe('help 内置插件', () => {
     expect(sidReply).toContain('**会话信息**（sid）')
     expect(sidReply).not.toContain('其他插件中的同名指令')
   })
+
+  it('转义描述中的 Setext 标题与分隔线符号（--- / === / + / -），防止伪造标题或分隔线', async () => {
+    const setext = buildSnapshot([
+      {
+        plugin: 'dash-plugin',
+        displayName: '短横线助手',
+        description: '---',
+        commands: [
+          {
+            plugin: 'dash-plugin',
+            pluginDisplayName: '短横线助手',
+            name: 'sep',
+            aliases: [],
+            description: '=== 分隔线与 + 列表 - 条目',
+            bare: false,
+            permission: 'member',
+            permitted: true,
+          },
+        ],
+      },
+    ])
+
+    const detail = markdownOf(
+      (
+        await runCommand(help, 'helps', 'dash-plugin', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(setext) } },
+        })
+      ).replies[0],
+    )
+    const lines = detail.split('\n')
+    expect(lines.some((line) => /^\s*[-=]+\s*$/.test(line))).toBe(false)
+    expect(detail).toContain('\\-\\-\\-')
+    expect(detail).toContain('\\=\\=\\= 分隔线与 \\+ 列表 \\- 条目')
+  })
+
+  it('所有 /helps 渲染路径在极端多字节输入下严格满足 <= 1500 字节、合法 UTF-16、Markdown 闭合且不出现 1/1 页脚', async () => {
+    const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
+    const hasLoneSurrogate = (text: string) =>
+      /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)
+
+    /** 剥除合法配对的行内代码围栏，若存在未闭合反引号则断言失败 */
+    const stripBalancedInlineCode = (line: string): string => {
+      let out = ''
+      let i = 0
+      while (i < line.length) {
+        if (line[i] === '\\' && i + 1 < line.length) {
+          out += line.slice(i, i + 2)
+          i += 2
+          continue
+        }
+        if (line[i] === '`') {
+          let ticks = 0
+          while (i + ticks < line.length && line[i + ticks] === '`') ticks += 1
+          const fence = '`'.repeat(ticks)
+          let j = i + ticks
+          let closedAt = -1
+          while (j < line.length) {
+            if (line[j] === '`') {
+              let run = 0
+              while (j + run < line.length && line[j + run] === '`') run += 1
+              if (run === ticks) {
+                closedAt = j
+                break
+              }
+              j += run
+            } else {
+              j += 1
+            }
+          }
+          expect(closedAt, `未闭合的行内代码围栏 ${fence}：${line}`).toBeGreaterThan(-1)
+          i = closedAt + ticks
+          continue
+        }
+        out += line[i]
+        i += 1
+      }
+      return out
+    }
+
+    const assertRenderInvariants = (reply: OutgoingMessage | undefined, markdown: boolean) => {
+      expect(reply).toBeDefined()
+      const content = markdown ? markdownOf(reply) : (reply as string)
+      if (!markdown) expect(typeof reply).toBe('string')
+      expect(content.length).toBeGreaterThan(0)
+      expect(utf8Bytes(content)).toBeLessThanOrEqual(1500)
+      expect(hasLoneSurrogate(content)).toBe(false)
+      expect(content).not.toContain('第 1/1 页')
+
+      if (markdown) {
+        for (const line of content.split('\n')) {
+          expect(/^\s*[-=]+\s*$/.test(line)).toBe(false)
+          const outsideCode = stripBalancedInlineCode(line)
+          // 行尾不得存在未配对的悬挂反斜杠
+          const trailingSlashes = outsideCode.match(/\\+$/)?.[0].length ?? 0
+          expect(trailingSlashes % 2, `悬挂反斜杠：${line}`).toBe(0)
+          // 剥除转义字符后，** 粗体标记必须成对闭合
+          const unescaped = outsideCode.replace(/\\./g, '')
+          const boldMarkers = unescaped.match(/\*\*/g) ?? []
+          expect(boldMarkers.length % 2, `未闭合粗体标记：${line}`).toBe(0)
+        }
+      }
+      return content
+    }
+
+    const emoji64 = '🎉'.repeat(64)
+    const cjk200 = '测'.repeat(200)
+    const emoji240 = '🚀'.repeat(240)
+    const hugeAliases = Array.from({ length: 12 }, (_, i) => `${'别'.repeat(40)}${i}`)
+
+    // 1. 单指令超大插件详情（验证 P1-13：displayName / description 按 UTF-8 裁剪，不超 1500 字节，不出现 第 1/1 页）
+    const singleHugePlugin: PluginCommandCatalog = {
+      plugin: emoji64,
+      displayName: `${emoji64}${cjk200}*_~`,
+      description: `${emoji240}\n---\n${cjk200}`,
+      commands: [
+        {
+          plugin: emoji64,
+          pluginDisplayName: `${emoji64}${cjk200}*_~`,
+          name: `cmd-${cjk200}`,
+          aliases: hugeAliases,
+          description: `${cjk200}---===`,
+          usage: `/${cjk200} \`arg\``,
+          bare: true,
+          permission: 'bot_admin',
+          scenes: ['group', 'c2c'],
+          permitted: true,
+        },
+      ],
+    }
+
+    // 2. 带大量其他插件同名指令的极端插件详情（验证 P1-14：formatOtherCommandsSection 严守 maxBytes 预算）
+    const otherPlugins: PluginCommandCatalog[] = Array.from({ length: 16 }, (_, i) => ({
+      plugin: `other-${i}-${cjk200.slice(0, 60)}`,
+      displayName: `其他插件${i}-${emoji64}`,
+      description: `说明${cjk200}`,
+      commands: [
+        {
+          plugin: `other-${i}-${cjk200.slice(0, 60)}`,
+          pluginDisplayName: `其他插件${i}-${emoji64}`,
+          name: emoji64,
+          aliases: [`alias-${i}`],
+          description: `同名描述${i}-${emoji64}-${cjk200}`,
+          usage: `/${emoji64} ${cjk200}`,
+          bare: false,
+          permission: 'group_admin' as const,
+          permitted: true,
+        },
+      ],
+    }))
+
+    // 3. 多命令极端插件（触发多页详情 + 总览拆页）
+    const multiHugePlugin: PluginCommandCatalog = {
+      plugin: `mega-${emoji64}`,
+      displayName: `${cjk200}${emoji64}`,
+      description: `${cjk200}${emoji240}`,
+      commands: Array.from({ length: 6 }, (_, i) => ({
+        plugin: `mega-${emoji64}`,
+        pluginDisplayName: `${cjk200}${emoji64}`,
+        name: `op-${i}-${emoji64.slice(0, 20)}`,
+        aliases: hugeAliases.slice(0, 4),
+        description: `操作${i}-${cjk200}`,
+        usage: `/op-${i} ${cjk200}`,
+        bare: false,
+        permission: 'member' as const,
+        permitted: true,
+      })),
+    }
+
+    const extremeSingleOnly = buildSnapshot([singleHugePlugin])
+    const extremeWithOthers = buildSnapshot([singleHugePlugin, ...otherPlugins, multiHugePlugin])
+    const extremeHugePrefix = buildSnapshot([singleHugePlugin], ['前'.repeat(300)])
+
+    for (const scene of ['group', 'guild'] as const) {
+      const md = scene === 'group'
+
+      // (a) 单个超大插件详情：无 1/1 页脚，严格 <= 1500 字节
+      const singleDetail = await runCommand(help, 'helps', emoji64, {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeSingleOnly) } },
+      })
+      assertRenderInvariants(singleDetail.replies[0], md)
+
+      // (b) 单个超大插件详情 + 16 条其他插件同名指令（同时测首页、续页、越界页）
+      const withOthers1 = await runCommand(help, 'helps', emoji64, {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+      })
+      const withOthers1Text = assertRenderInvariants(withOthers1.replies[0], md)
+      const detailTotalMatch = /第 1\/(\d+) 页/.exec(withOthers1Text)
+      if (detailTotalMatch) {
+        const total = Number(detailTotalMatch[1])
+        expect(total).toBeGreaterThanOrEqual(2)
+        for (let p = 2; p <= total; p += 1) {
+          const next = await runCommand(help, 'helps', `${emoji64} ${p}`, {
+            session: { scene },
+            ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+          })
+          assertRenderInvariants(next.replies[0], md)
+        }
+        const oob = await runCommand(help, 'helps', `${emoji64} 99`, {
+          session: { scene },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+        })
+        assertRenderInvariants(oob.replies[0], md)
+      }
+
+      // (c) 总览分页（全量极端插件 + 越界页码）
+      const ov1 = await runCommand(help, 'helps', '', {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+      })
+      const ov1Text = assertRenderInvariants(ov1.replies[0], md)
+      const ovMatch = /第 1\/(\d+) 页/.exec(ov1Text)
+      expect(ovMatch).not.toBeNull()
+      const ovTotal = Number(ovMatch![1])
+      expect(ovTotal).toBeGreaterThanOrEqual(2)
+      for (let p = 2; p <= ovTotal; p += 1) {
+        const ovNext = await runCommand(help, 'helps', String(p), {
+          session: { scene },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+        })
+        assertRenderInvariants(ovNext.replies[0], md)
+      }
+      const ovOob = await runCommand(help, 'helps', '999', {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+      })
+      assertRenderInvariants(ovOob.replies[0], md)
+
+      // (d) 指令详情（16 条同名极端指令 & 单条超长指令）
+      const cmdDetails = await runCommand(help, 'helps', `/${emoji64}`, {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+      })
+      assertRenderInvariants(cmdDetails.replies[0], md)
+
+      const singleCmdDetail = await runCommand(help, 'helps', `/cmd-${cjk200}`, {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeSingleOnly) } },
+      })
+      assertRenderInvariants(singleCmdDetail.replies[0], md)
+
+      // (e) 未找到（超长 emoji、CJK、反引号、以及超长前缀）
+      for (const badQuery of [emoji240, cjk200, `${'`'.repeat(64)}bad`, 'a\n---\n===']) {
+        const nf = await runCommand(help, 'helps', badQuery, {
+          session: { scene },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeWithOthers) } },
+        })
+        assertRenderInvariants(nf.replies[0], md)
+      }
+      const nfHugePrefix = await runCommand(help, 'helps', emoji64, {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeHugePrefix) } },
+      })
+      assertRenderInvariants(nfHugePrefix.replies[0], md)
+    }
+  })
 })

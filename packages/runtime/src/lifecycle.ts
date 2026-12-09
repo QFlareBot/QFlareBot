@@ -39,9 +39,12 @@ export async function ensureReady(
   strict = false,
 ): Promise<void> {
   const { name } = plugin.manifest
-  if (!ready.has(name)) {
-    await runHooks(plugin, def, env, contexts, logger)
-    ready.add(name)
+  if (!ready.has(name) && !failed.has(name)) {
+    const error = await runHooks(plugin, def, env, contexts, logger, strict)
+    if (!error) {
+      failed.delete(name)
+      ready.add(name)
+    }
   }
   if (strict) {
     const error = failed.get(name)
@@ -55,9 +58,10 @@ async function runHooks(
   env: RuntimeEnv,
   contexts: ContextFactory,
   logger: Logger,
-): Promise<void> {
+  strict: boolean,
+): Promise<string | undefined> {
   const { name, version } = plugin.manifest
-  failed.delete(name)
+  let error: string | undefined
 
   if (def.hooks?.onInstall) {
     const marker = Keys.installed(name)
@@ -65,11 +69,14 @@ async function runHooks(
     // 没装过，或装过的是别的版本：都要跑一次。DDL 由插件写成幂等的
     if (!seen || seen !== version) {
       try {
-        await def.hooks.onInstall(await contexts.prepare(plugin))
+        await def.hooks.onInstall(
+          await (strict ? contexts.prepare(plugin, { strict: true }) : contexts.prepare(plugin)),
+        )
         await env.KV.put(marker, version)
         logger.info('插件初始化完成', { plugin: name, version, upgrade: Boolean(seen) })
       } catch (err) {
-        failed.set(name, `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`)
+        error = `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`
+        failed.set(name, error)
         logger.error('插件 onInstall 失败', { plugin: name, ...errorInfo(err) })
       }
     }
@@ -77,12 +84,27 @@ async function runHooks(
 
   if (def.hooks?.onBoot) {
     try {
-      await def.hooks.onBoot(await contexts.prepare(plugin))
+      await def.hooks.onBoot(
+        await (strict ? contexts.prepare(plugin, { strict: true }) : contexts.prepare(plugin)),
+      )
     } catch (err) {
-      failed.set(name, `插件 ${name} 启动失败：${err instanceof Error ? err.message : String(err)}`)
+      error ??= `插件 ${name} 启动失败：${err instanceof Error ? err.message : String(err)}`
+      failed.set(name, error)
       logger.error('插件 onBoot 失败', { plugin: name, ...errorInfo(err) })
     }
   }
+
+  return error
+}
+
+/** 返回该插件在本 isolate 内记录的生命周期失败原因（未失败或尚未执行为 undefined） */
+export function lifecycleFailure(name: string): string | undefined {
+  return failed.get(name)
+}
+
+/** 测试与诊断用：仅在 onInstall / onBoot 均成功完成后才为 true */
+export function isLifecycleReady(name: string): boolean {
+  return ready.has(name)
 }
 
 /** 测试用 */

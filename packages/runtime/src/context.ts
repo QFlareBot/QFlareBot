@@ -22,7 +22,7 @@ import { isOptionalDependency, providerFor } from './services.js'
 import { scopeSql, tablePrefix } from './sqlScope.js'
 import type { RuntimeEnv, Snapshot } from './types.js'
 import { ToolRegistryHost } from './toolRegistry.js'
-import { ensureReady } from './lifecycle.js'
+import { ensureReady, lifecycleFailure } from './lifecycle.js'
 
 export interface ContextFactoryOptions {
   env: RuntimeEnv
@@ -42,6 +42,14 @@ function isCoreService(name: string): boolean {
   return name === CORE_TOOLS_SERVICE || name === CORE_COMMANDS_SERVICE
 }
 
+interface InvocationScope {
+  snapshot: Snapshot
+  services: Map<string, unknown>
+  unavailable: Map<string, string>
+  /** 本次工具调用内的 (provider, service) 实例缓存，防止依赖成环时重复实例化 */
+  providerServices: Map<string, Promise<unknown>>
+}
+
 /**
  * 一次请求内为各插件构造上下文。
  * `ctx.service()` 是同步的，所以调用处理器前需先 `await prepare(plugin)` 解析其 depends 中的服务。
@@ -49,6 +57,7 @@ function isCoreService(name: string): boolean {
 export class ContextFactory {
   private readonly contexts = new Map<string, PluginContext<unknown>>()
   private readonly services = new Map<string, unknown>()
+  private readonly serviceOwners = new Map<string, string>()
   private readonly providerServices = new Map<string, Promise<unknown>>()
   private readonly pending = new Map<string, Promise<void>>()
   /** 正在解析的服务（单次请求内用于配合环检测打破 A ↔ B 自/互等死锁） */
@@ -61,6 +70,8 @@ export class ContextFactory {
   private readonly readyTasks = new Map<string, Promise<void>>()
   /** 解析失败的服务及原因：可选依赖吞掉了错误，插件调用 ctx.service() 时再如实报出来 */
   private readonly unavailable = new Map<string, string>()
+  /** 每个 per-invocation 工具上下文关联的服务作用域（不可被插件直接访问） */
+  private readonly invocationScopes = new WeakMap<PluginContext<unknown>, InvocationScope>()
   private actor?: ToolActor
   readonly tools: ToolRegistryHost
   readonly commands: CoreCommandsService
@@ -109,8 +120,21 @@ export class ContextFactory {
     })
   }
 
+  private resolvePluginConfig(plugin: RegisteredPlugin, snapshot: Snapshot): unknown {
+    const { name, defaultConfig, configSchema } = plugin.manifest
+    return (
+      withConfigDefaults(snapshot.plugins[name]?.config, defaultConfig, configSchema) ??
+      defaultConfig ??
+      {}
+    )
+  }
+
   /** 判断插件是否直接或经由所依赖的服务间接依赖 `core.commands`（用于按工具调用身份隔离服务实例）。 */
-  private dependsOnCoreCommands(plugin: RegisteredPlugin, visited = new Set<string>()): boolean {
+  private dependsOnCoreCommands(
+    plugin: RegisteredPlugin,
+    snapshot: Snapshot = this.options.snapshot,
+    visited = new Set<string>(),
+  ): boolean {
     const name = plugin.manifest.name
     if (visited.has(name)) return false
     visited.add(name)
@@ -118,107 +142,176 @@ export class ContextFactory {
     if (Object.hasOwn(depends, CORE_COMMANDS_SERVICE)) return true
     for (const serviceName of Object.keys(depends)) {
       if (isCoreService(serviceName)) continue
-      const providerName = providerFor(this.options.registry, this.options.snapshot, serviceName)
+      const providerName = providerFor(this.options.registry, snapshot, serviceName)
       const provider = providerName ? this.options.registry.get(providerName) : undefined
-      if (provider && this.dependsOnCoreCommands(provider, visited)) return true
+      if (provider && this.dependsOnCoreCommands(provider, snapshot, visited)) return true
     }
     return false
   }
 
-  /** 为工具调用构造轻量 per-invocation 上下文：透传已核验的 ticket.actor，不修改共享的 this.actor。 */
+  /** 为工具调用构造轻量 per-invocation 上下文：透传已核验的 ticket.actor，并按最新快照重算 botAdmins 与 config。 */
   private forWithActor(
     plugin: RegisteredPlugin,
     actor: ToolActor,
-    scopedServices?: ReadonlyMap<string, unknown>,
-    scopedUnavailable?: ReadonlyMap<string, string>,
+    scope?: InvocationScope,
   ): PluginContext<unknown> {
     const base = this.for(plugin)
+    const activeSnapshot = scope?.snapshot ?? this.options.snapshot
     const commands = this.createCommandsForActor(actor)
-    return {
+    const ctx: PluginContext<unknown> = {
       ...base,
-      botAdmins: botAdminsOf(this.options.snapshot),
+      botAdmins: botAdminsOf(activeSnapshot),
+      config: this.resolvePluginConfig(plugin, activeSnapshot),
       service: <T>(serviceName: string): T => {
         if (!Object.hasOwn(plugin.manifest.depends ?? {}, serviceName)) {
           throw new Error(`插件 ${plugin.manifest.name} 没有在 depends 中声明服务 ${serviceName}`)
         }
         if (serviceName === CORE_COMMANDS_SERVICE) return commands as T
-        if (scopedServices?.has(serviceName)) return scopedServices.get(serviceName) as T
-        if (scopedUnavailable?.has(serviceName)) {
-          throw new Error(`服务 ${serviceName} 不可用：${scopedUnavailable.get(serviceName)}`)
+        if (scope?.services.has(serviceName)) return scope.services.get(serviceName) as T
+        if (scope?.unavailable.has(serviceName)) {
+          throw new Error(`服务 ${serviceName} 不可用：${scope.unavailable.get(serviceName)}`)
         }
         return base.service<T>(serviceName)
       },
     }
+    if (scope) this.invocationScopes.set(ctx, scope)
+    return ctx
   }
 
-  /** 解析当前工具调用下依赖 `core.commands` 的上游服务，确保它们拿到本次 invocation 的 actor 而非共享缓存实例。 */
-  private async resolveScopedServices(
-    plugin: RegisteredPlugin,
+  private instantiateScopedService(
+    provider: RegisteredPlugin,
+    serviceName: string,
     actor: ToolActor,
-  ): Promise<{ services: Map<string, unknown>; unavailable: Map<string, string> }> {
-    const services = new Map<string, unknown>()
-    const unavailable = new Map<string, string>()
-    const depends = plugin.manifest.depends ?? {}
-    for (const serviceName of this.closure(Object.keys(depends))) {
-      const providerName = providerFor(this.options.registry, this.options.snapshot, serviceName)
-      const depProvider = providerName ? this.options.registry.get(providerName) : undefined
-      if (!depProvider || !this.dependsOnCoreCommands(depProvider)) continue
-      try {
-        if (!(this.options.snapshot.plugins[providerName!]?.enabled ?? true)) {
-          throw new Error(`服务 ${serviceName} 的提供者 ${providerName} 未启用`)
-        }
-        const def = await depProvider.load()
+    scope: InvocationScope,
+    actorCtx?: PluginContext<unknown>,
+  ): Promise<unknown> {
+    const key = JSON.stringify([provider.manifest.name, serviceName])
+    let task = scope.providerServices.get(key)
+    if (!task) {
+      task = (async () => {
+        const def = await provider.load()
         const factory = def?.services?.[serviceName]
         if (typeof factory !== 'function') {
-          throw new Error(`插件 ${depProvider.manifest.name} 未提供服务 ${serviceName}`)
+          throw new Error(`插件 ${provider.manifest.name} 未提供服务 ${serviceName}`)
         }
-        await this.ensureProviderReady(depProvider, def!)
-        services.set(
-          serviceName,
-          await factory(this.forWithActor(depProvider, actor, services, unavailable)),
-        )
+        await this.ensureProviderReady(provider, def!, true)
+        return factory(actorCtx ?? this.forWithActor(provider, actor, scope))
+      })()
+      task.catch(() => {
+        if (scope.providerServices.get(key) === task) scope.providerServices.delete(key)
+      })
+      scope.providerServices.set(key, task)
+    }
+    return task
+  }
+
+  /**
+   * 基于本次工具调用锁定的 snapshot 解析全部上游服务：
+   * - 依赖 `core.commands` 的服务按调用身份独立构造并缓存在本调用 scope 内（成环时不重复构造）；
+   * - 非 actor 依赖的普通服务复用 `(provider, service)` 共享实例并写入本调用 scope，避免 Pass 1 / Pass 2 快照切换竞争；
+   * - 生命周期失败的可选依赖记为不可用，绝不再实例化。
+   */
+  private async resolveInvocationScope(
+    plugin: RegisteredPlugin,
+    actor: ToolActor,
+    snapshot: Snapshot,
+    failedProviders: ReadonlyMap<string, string>,
+  ): Promise<InvocationScope> {
+    const scope: InvocationScope = {
+      snapshot,
+      services: new Map(),
+      unavailable: new Map(),
+      providerServices: new Map(),
+    }
+    const depends = plugin.manifest.depends ?? {}
+    for (const serviceName of this.closure(Object.keys(depends), snapshot)) {
+      const providerName = providerFor(this.options.registry, snapshot, serviceName)
+      const depProvider = providerName ? this.options.registry.get(providerName) : undefined
+      if (!depProvider) continue
+      try {
+        const failedReason = failedProviders.get(providerName!) ?? lifecycleFailure(providerName!)
+        if (failedReason) {
+          throw new Error(failedReason)
+        }
+        if (!(snapshot.plugins[providerName!]?.enabled ?? true)) {
+          throw new Error(`服务 ${serviceName} 的提供者 ${providerName} 未启用`)
+        }
+        if (this.dependsOnCoreCommands(depProvider, snapshot)) {
+          const instance = await this.instantiateScopedService(depProvider, serviceName, actor, scope)
+          scope.services.set(serviceName, instance)
+        } else {
+          const instance = await this.resolveProviderService(
+            depProvider,
+            serviceName,
+            undefined,
+            undefined,
+            true,
+          )
+          scope.services.set(serviceName, instance)
+        }
       } catch (err) {
-        unavailable.set(serviceName, err instanceof Error ? err.message : String(err))
+        scope.unavailable.set(serviceName, err instanceof Error ? err.message : String(err))
         if (Object.hasOwn(depends, serviceName) && !isOptionalDependency(depends[serviceName])) {
           throw err
         }
       }
     }
-    return { services, unavailable }
+    return scope
   }
 
   private async prepareToolProvider(plugin: RegisteredPlugin, actor: ToolActor) {
+    // 锁定本次调用的 snapshot，避免并发 refreshSnapshot() 导致 Pass 1 与 Pass 2 选出不同服务提供者
+    const snapshot = this.options.snapshot
     const seen = new Set<string>()
+    const failedProviders = new Map<string, string>()
+
     const visit = async (current: RegisteredPlugin): Promise<void> => {
-      if (seen.has(current.manifest.name)) return
-      seen.add(current.manifest.name)
-      if (this.options.snapshot.plugins[current.manifest.name]?.enabled === false)
-        throw new Error(`插件 ${current.manifest.name} 未启用`)
-      for (const [name, range] of Object.entries(current.manifest.depends)) {
-        if (isCoreService(name)) continue
-        try {
-          const owner = providerFor(this.options.registry, this.options.snapshot, name)
-          const dependency = owner ? this.options.registry.get(owner) : undefined
-          if (!dependency) throw new Error(`服务 ${name} 没有提供者`)
-          await visit(dependency)
-        } catch (error) {
-          if (!isOptionalDependency(range)) throw error
-        }
+      const name = current.manifest.name
+      if (seen.has(name)) {
+        const failure = failedProviders.get(name)
+        if (failure) throw new Error(failure)
+        return
       }
-      const def = await current.load()
-      if (!def) throw new Error(`插件 ${current.manifest.name} 加载失败`)
-      await ensureReady(current, def, this.options.env, this, createLogger('tools'), true)
-      await this.prepare(current, { skipActorScoped: true })
+      seen.add(name)
+      try {
+        if (snapshot.plugins[name]?.enabled === false) {
+          throw new Error(`插件 ${name} 未启用`)
+        }
+        for (const [depService, range] of Object.entries(current.manifest.depends ?? {})) {
+          if (isCoreService(depService)) continue
+          try {
+            const owner = providerFor(this.options.registry, snapshot, depService)
+            const dependency = owner ? this.options.registry.get(owner) : undefined
+            if (!dependency) throw new Error(`服务 ${depService} 没有提供者`)
+            await visit(dependency)
+          } catch (error) {
+            if (!isOptionalDependency(range)) throw error
+          }
+        }
+        const def = await current.load()
+        if (!def) throw new Error(`插件 ${name} 加载失败`)
+        await ensureReady(current, def, this.options.env, this, createLogger('tools'), true)
+        await this.prepare(current, {
+          skipActorScoped: true,
+          snapshot,
+          failedProviders,
+          strict: true,
+        })
+      } catch (error) {
+        failedProviders.set(name, error instanceof Error ? error.message : String(error))
+        throw error
+      }
     }
+
     await visit(plugin)
     const def = await plugin.load()
     if (!def) throw new Error(`插件 ${plugin.manifest.name} 加载失败`)
-    const { services, unavailable } = await this.resolveScopedServices(plugin, actor)
-    return { def, ctx: this.forWithActor(plugin, actor, services, unavailable) }
+    const scope = await this.resolveInvocationScope(plugin, actor, snapshot, failedProviders)
+    return { def, ctx: this.forWithActor(plugin, actor, scope) }
   }
 
   for(plugin: RegisteredPlugin): PluginContext<unknown> {
-    const { name, version, defaultConfig, configSchema } = plugin.manifest
+    const { name, version } = plugin.manifest
     const existing = this.contexts.get(name)
     if (existing) return existing
 
@@ -229,10 +322,7 @@ export class ContextFactory {
       botId: this.options.botId,
       ...(this.options.publicUrl ? { publicUrl: this.options.publicUrl } : {}),
       botAdmins: botAdminsOf(snapshot),
-      config:
-        withConfigDefaults(snapshot.plugins[name]?.config, defaultConfig, configSchema) ??
-        defaultConfig ??
-        {},
+      config: this.resolvePluginConfig(plugin, snapshot),
       logger: createLogger(`plugin:${name}`),
       kv: createScopedKV(env.KV, name),
       db: createScopedDB(env.DB, name),
@@ -276,24 +366,39 @@ export class ContextFactory {
    */
   async prepare(
     plugin: RegisteredPlugin,
-    options?: { skipActorScoped?: boolean },
+    options?: {
+      skipActorScoped?: boolean
+      snapshot?: Snapshot
+      failedProviders?: ReadonlyMap<string, string>
+      strict?: boolean
+    },
   ): Promise<PluginContext<unknown>> {
+    const snapshot = options?.snapshot ?? this.options.snapshot
+    const strict = options?.strict ?? false
     const depends = plugin.manifest.depends ?? {}
     const self = plugin.manifest.name
     const entered = !this.preparing.has(self)
     if (entered) this.preparing.add(self)
     try {
-      for (const service of this.closure(Object.keys(depends))) {
-        if (options?.skipActorScoped) {
-          const owner = providerFor(this.options.registry, this.options.snapshot, service)
-          const depProvider = owner ? this.options.registry.get(owner) : undefined
-          if (depProvider && this.dependsOnCoreCommands(depProvider)) continue
+      for (const service of this.closure(Object.keys(depends), snapshot)) {
+        const owner = providerFor(this.options.registry, snapshot, service)
+        const depProvider = owner ? this.options.registry.get(owner) : undefined
+        if (options?.skipActorScoped && depProvider && this.dependsOnCoreCommands(depProvider, snapshot)) {
+          continue
+        }
+        if (owner && options?.failedProviders?.has(owner)) {
+          const reason = options.failedProviders.get(owner)!
+          this.unavailable.set(service, reason)
+          if (Object.hasOwn(depends, service) && !isOptionalDependency(depends[service])) {
+            throw new Error(reason)
+          }
+          continue
         }
         // 只有当 service 正在解析且沿依赖图能回到当前插件时才跳过，打破环依赖死锁；
         // 无环的并发请求仍正常 await this.pending 里的任务，保证拿到完整初始化后的服务。
-        if (this.inResolve.has(service) && this.reachesPlugin(service, self)) continue
+        if (this.inResolve.has(service) && this.reachesPlugin(service, self, snapshot)) continue
         try {
-          await this.resolveService(service)
+          await this.resolveService(service, snapshot, strict)
         } catch (err) {
           if (Object.hasOwn(depends, service) && !isOptionalDependency(depends[service])) throw err
         }
@@ -305,8 +410,12 @@ export class ContextFactory {
   }
 
   /** 判断从 serviceName 沿提供者及其 depends 出发是否能到达 targetPlugin（即存在依赖环） */
-  private reachesPlugin(serviceName: string, targetPlugin: string): boolean {
-    const { registry, snapshot } = this.options
+  private reachesPlugin(
+    serviceName: string,
+    targetPlugin: string,
+    snapshot: Snapshot = this.options.snapshot,
+  ): boolean {
+    const { registry } = this.options
     const visited = new Set<string>()
     const walk = (service: string): boolean => {
       if (visited.has(service)) return false
@@ -326,8 +435,8 @@ export class ContextFactory {
    * 这些服务及其提供者（递归）依赖的服务，依赖在前：提供者的工厂里立即取依赖也拿得到。
    * 有环时不会卡住——每个服务只进一次，解析也不等别的服务（resolveService 只加载自己的提供者）
    */
-  private closure(services: string[]): string[] {
-    const { registry, snapshot } = this.options
+  private closure(services: string[], snapshot: Snapshot = this.options.snapshot): string[] {
+    const { registry } = this.options
     const order: string[] = []
     const seen = new Set<string>()
     const visit = (service: string) => {
@@ -342,19 +451,44 @@ export class ContextFactory {
     return order
   }
 
-  private resolveService(serviceName: string): Promise<void> {
-    if (this.services.has(serviceName)) return Promise.resolve()
-    let task = this.pending.get(serviceName)
+  private resolveService(
+    serviceName: string,
+    snapshot: Snapshot = this.options.snapshot,
+    strict = false,
+  ): Promise<void> {
+    const providerName = providerFor(this.options.registry, snapshot, serviceName)
+    if (!providerName) return Promise.resolve()
+    const provider = this.options.registry.get(providerName)
+    if (!provider) return Promise.resolve()
+
+    const enabled = snapshot.plugins[providerName]?.enabled ?? true
+    if (
+      enabled &&
+      this.services.has(serviceName) &&
+      this.serviceOwners.get(serviceName) === providerName &&
+      (!strict || !lifecycleFailure(providerName))
+    ) {
+      return Promise.resolve()
+    }
+    const pendingKey = JSON.stringify([providerName, serviceName, strict])
+    let task = this.pending.get(pendingKey)
     if (task) return task
 
     this.inResolve.add(serviceName)
     task = (async () => {
-      const providerName = providerFor(this.options.registry, this.options.snapshot, serviceName)!
-      const provider = this.options.registry.get(providerName)!
-      if (!(this.options.snapshot.plugins[providerName]?.enabled ?? true)) {
+      if (!enabled) {
         throw new Error(`服务 ${serviceName} 的提供者 ${providerName} 未启用`)
       }
-      this.services.set(serviceName, await this.resolveProviderService(provider, serviceName))
+      const instance = await this.resolveProviderService(
+        provider,
+        serviceName,
+        undefined,
+        undefined,
+        strict,
+      )
+      this.services.set(serviceName, instance)
+      this.serviceOwners.set(serviceName, providerName)
+      this.unavailable.delete(serviceName)
     })()
       .catch((err: unknown) => {
         this.unavailable.set(serviceName, err instanceof Error ? err.message : String(err))
@@ -362,18 +496,29 @@ export class ContextFactory {
       })
       .finally(() => {
         this.inResolve.delete(serviceName)
+        if (this.pending.get(pendingKey) === task) this.pending.delete(pendingKey)
       })
-    this.pending.set(serviceName, task)
+    this.pending.set(pendingKey, task)
     return task
   }
 
-  private async ensureProviderReady(provider: RegisteredPlugin, def: PluginDefinition<unknown>): Promise<void> {
+  private async ensureProviderReady(
+    provider: RegisteredPlugin,
+    def: PluginDefinition<unknown>,
+    strict = false,
+  ): Promise<void> {
     const name = provider.manifest.name
-    if (this.inEnsureReady.has(name) || this.preparing.has(name)) return
+    if (this.inEnsureReady.has(name) || this.preparing.has(name)) {
+      if (strict) {
+        const failure = lifecycleFailure(name)
+        if (failure) throw new Error(failure)
+      }
+      return
+    }
     let task = this.readyTasks.get(name)
     if (!task) {
       this.inEnsureReady.add(name)
-      task = ensureReady(provider, def, this.options.env, this, createLogger('runtime'))
+      task = ensureReady(provider, def, this.options.env, this, createLogger('runtime'), strict)
         .catch((err: unknown) => {
           this.readyTasks.delete(name)
           throw err
@@ -384,6 +529,10 @@ export class ContextFactory {
       this.readyTasks.set(name, task)
     }
     await task
+    if (strict) {
+      const failure = lifecycleFailure(name)
+      if (failure) throw new Error(failure)
+    }
   }
 
   /** 普通服务与工具绑定共享实例；同名服务的不同提供者各自缓存。依赖 `core.commands` 的工具服务按调用身份独立构造，避免串用旧 actor。 */
@@ -392,21 +541,36 @@ export class ContextFactory {
     serviceName: string,
     actor?: ToolActor,
     actorCtx?: PluginContext<unknown>,
+    strict = false,
   ): Promise<unknown> {
-    if (actor && this.dependsOnCoreCommands(provider)) {
+    const scope = actorCtx ? this.invocationScopes.get(actorCtx) : undefined
+    const snapshot = scope?.snapshot ?? this.options.snapshot
+    if (actor && this.dependsOnCoreCommands(provider, snapshot)) {
+      if (scope) {
+        return this.instantiateScopedService(provider, serviceName, actor, scope, actorCtx)
+      }
       return (async () => {
         const def = await provider.load()
         const factory = def?.services?.[serviceName]
         if (typeof factory !== 'function') {
           throw new Error(`插件 ${provider.manifest.name} 未提供服务 ${serviceName}`)
         }
-        await this.ensureProviderReady(provider, def!)
+        await this.ensureProviderReady(provider, def!, true)
         if (actorCtx) return factory(actorCtx)
-        const { services, unavailable } = await this.resolveScopedServices(provider, actor)
-        return factory(this.forWithActor(provider, actor, services, unavailable))
+        const fallbackScope = await this.resolveInvocationScope(
+          provider,
+          actor,
+          snapshot,
+          new Map(),
+        )
+        return this.instantiateScopedService(provider, serviceName, actor, fallbackScope)
       })()
     }
     const key = JSON.stringify([provider.manifest.name, serviceName])
+    if (strict) {
+      const failure = lifecycleFailure(provider.manifest.name)
+      if (failure) return Promise.reject(new Error(failure))
+    }
     let task = this.providerServices.get(key)
     if (!task) {
       task = (async () => {
@@ -417,9 +581,12 @@ export class ContextFactory {
         }
         // 冷启动时 HTTP 路由与 Cron 直接调 ctx.service()，不会经过事件分发器的 providers 预热；
         // 在创建服务实例前先跑提供者的 onInstall / onBoot，避免首次访问撞 no such table。
-        await this.ensureProviderReady(provider, def!)
+        await this.ensureProviderReady(provider, def!, strict)
         return factory(this.for(provider))
       })()
+      task.catch(() => {
+        if (this.providerServices.get(key) === task) this.providerServices.delete(key)
+      })
       this.providerServices.set(key, task)
     }
     return task

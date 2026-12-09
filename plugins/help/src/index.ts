@@ -35,6 +35,13 @@ const OVERVIEW_DESC_MAX_CHARS = 60
 const DETAIL_DESC_MAX_CHARS = 240
 const DETAIL_USAGE_MAX_CHARS = 120
 const NOT_FOUND_QUERY_MAX_CHARS = 64
+const OVERVIEW_HEADING_MAX_BYTES = 240
+const OVERVIEW_HINT_MAX_BYTES = 180
+const OVERVIEW_FOOTER_MAX_BYTES = 360
+const DETAIL_HEADING_MAX_BYTES = 200
+const DETAIL_DESC_MAX_BYTES = 480
+const DETAIL_FOOTER_MAX_BYTES = 360
+const PLUGIN_LABEL_MAX_BYTES = 200
 
 const encoder = new TextEncoder()
 const byteLength = (text: string): number => encoder.encode(text).length
@@ -67,10 +74,11 @@ function fitFormattedText(
   maxBytes: number,
   format: (text: string) => string,
 ): string {
+  if (maxBytes <= 0) return ''
   if (byteLength(format(raw)) <= maxBytes) return raw
   const chars = Array.from(raw)
   let lo = 0
-  let hi = chars.length
+  let hi = chars.length - 1
   let best = ''
   while (lo <= hi) {
     const mid = (lo + hi) >> 1
@@ -85,8 +93,8 @@ function fitFormattedText(
   return best
 }
 
-/** 插件名、描述、用户输入都可能带 markdown 符号 */
-const escapeMarkdown = (text: string): string => text.replace(/[\\`*_~[\]()#>|<]/g, '\\$&')
+/** 插件名、描述、用户输入都可能带 markdown 符号（含 Setext 标题 / 分隔线 / 列表符号 - + =） */
+const escapeMarkdown = (text: string): string => text.replace(/[\\`*_~[\]()#>|<+=-]/g, '\\$&')
 
 /** 安全的行内代码包裹，折叠换行并兼容内容里本身出现反引号的情况 */
 function inlineCode(text: string): string {
@@ -251,25 +259,63 @@ function pluginLabel(plugin: string, displayName: string, markdown: boolean): st
   return safeDisplay !== safePlugin ? `${formattedDisplay}（${formattedPlugin}）` : formattedDisplay
 }
 
+function formatPluginLabel(
+  plugin: string,
+  displayName: string,
+  markdown: boolean,
+  maxBytes: number,
+): string {
+  const full = pluginLabel(plugin, displayName, markdown)
+  if (byteLength(full) <= maxBytes) return full
+  const safeDisplay = normalizeSingleLine(displayName)
+  const fitted = fitFormattedText(safeDisplay, maxBytes, (s) => pluginLabel(s, s, markdown))
+  if (!fitted) return ''
+  const candidate = pluginLabel(fitted, fitted, markdown)
+  return byteLength(candidate) <= maxBytes ? candidate : ''
+}
+
+function formatBoundedHeading(
+  plugin: PluginCommandCatalog,
+  continuation: boolean,
+  maxBytes: number,
+  build: (displayName: string, pluginId: string, suffix: string) => string,
+): string {
+  const suffix = continuation ? '（续）' : ''
+  const safePlugin = normalizeSingleLine(plugin.plugin)
+  const safeDisplay = normalizeSingleLine(plugin.displayName)
+  const full = build(safeDisplay, safePlugin, suffix)
+  if (byteLength(full) <= maxBytes) return full
+  const fittedDisplay = fitFormattedText(safeDisplay, maxBytes, (s) => build(s, s, suffix))
+  if (!fittedDisplay) return ''
+  const candidate = build(fittedDisplay, fittedDisplay, suffix)
+  return byteLength(candidate) <= maxBytes ? candidate : ''
+}
+
 function formatOverviewHeading(
   plugin: PluginCommandCatalog,
   markdown: boolean,
   continuation: boolean,
   maxBytes: number,
 ): string {
-  const suffix = continuation ? '（续）' : ''
-  const build = (displayName: string, pluginId: string) =>
+  return formatBoundedHeading(plugin, continuation, maxBytes, (displayName, pluginId, suffix) =>
     markdown
       ? `${pluginHeading(pluginId, displayName, true)}${suffix}`
-      : `【${pluginHeading(pluginId, displayName, false)}${suffix}】`
-  const safePlugin = normalizeSingleLine(plugin.plugin)
-  const safeDisplay = normalizeSingleLine(plugin.displayName)
-  const full = build(safeDisplay, safePlugin)
-  if (byteLength(full) <= maxBytes) return full
-  const fittedDisplay = fitFormattedText(safeDisplay, Math.max(24, maxBytes - 16), (s) =>
-    build(s, s),
+      : `【${pluginHeading(pluginId, displayName, false)}${suffix}】`,
   )
-  return build(fittedDisplay, fittedDisplay)
+}
+
+function formatDetailHeading(
+  plugin: PluginCommandCatalog,
+  markdown: boolean,
+  continuation: boolean,
+  maxBytes: number,
+): string {
+  return formatBoundedHeading(
+    plugin,
+    continuation,
+    maxBytes,
+    (displayName, pluginId, suffix) => `${pluginHeading(pluginId, displayName, markdown)}${suffix}`,
+  )
 }
 
 function formatOverviewCommandLine(
@@ -278,6 +324,7 @@ function formatOverviewCommandLine(
   markdown: boolean,
   maxBytes: number,
 ): string {
+  if (maxBytes <= 0) return ''
   const fullName = `${prefix}${normalizeSingleLine(cmd.name)}`
   const badge = PERMISSION_BADGE[cmd.permission]
   const badgePart = badge ? ` ${badge}` : ''
@@ -294,26 +341,37 @@ function formatOverviewCommandLine(
   if (byteLength(line) <= maxBytes) return line
 
   if (rawDesc) {
-    const baseNoDesc = build(fullName, '')
-    const avail = maxBytes - byteLength(baseNoDesc) - byteLength(' — ')
-    if (avail > 6) {
-      const fittedDesc = fitFormattedText(rawDesc, avail, formatDesc)
+    const fittedDesc = fitFormattedText(rawDesc, maxBytes, (descStr) => build(fullName, descStr))
+    if (fittedDesc) {
       line = build(fullName, fittedDesc)
       if (byteLength(line) <= maxBytes) return line
     }
-    line = baseNoDesc
+    line = build(fullName, '')
     if (byteLength(line) <= maxBytes) return line
   }
 
-  const wrapperBytes = byteLength(build('', ''))
-  const nameAvail = Math.max(8, maxBytes - wrapperBytes)
-  const fittedName = fitFormattedText(fullName, nameAvail, formatName)
-  return build(fittedName, '')
+  const fittedName = fitFormattedText(fullName, maxBytes, (nameStr) => build(nameStr, ''))
+  if (fittedName) {
+    line = build(fittedName, '')
+    if (byteLength(line) <= maxBytes) return line
+  }
+
+  const bareBuild = (nameStr: string) => `- ${formatName(nameStr)}`
+  const fittedBare = fitFormattedText(fullName, maxBytes, bareBuild)
+  if (fittedBare) {
+    line = bareBuild(fittedBare)
+    if (byteLength(line) <= maxBytes) return line
+  }
+
+  return ''
 }
 
 function overviewHint(prefix: string, markdown: boolean): string {
   const hintCmd = `${prefix}helps <插件名或指令名>`
-  return markdown ? `发送 ${inlineCode(hintCmd)} 查看详细用法` : `发送 ${hintCmd} 查看详细用法`
+  const full = markdown
+    ? `发送 ${inlineCode(hintCmd)} 查看详细用法`
+    : `发送 ${hintCmd} 查看详细用法`
+  return byteLength(full) <= OVERVIEW_HINT_MAX_BYTES ? full : ''
 }
 
 function overviewPageFooter(
@@ -327,7 +385,10 @@ function overviewPageFooter(
   const nav = markdown
     ? `（第 ${page}/${totalPages} 页，发送 ${inlineCode(targetCmd)} ${action}）`
     : `（第 ${page}/${totalPages} 页，发送 ${targetCmd} ${action}）`
-  return `${nav}\n${overviewHint(prefix, markdown)}`
+  const hint = overviewHint(prefix, markdown)
+  const full = hint ? `${nav}\n${hint}` : nav
+  if (byteLength(full) <= OVERVIEW_FOOTER_MAX_BYTES) return full
+  return `（第 ${page}/${totalPages} 页）`
 }
 
 function buildOverviewPages(
@@ -339,21 +400,28 @@ function buildOverviewPages(
 
   const header = markdown ? '**可用指令**' : '可用指令'
   const singleFooter = overviewHint(prefix, markdown)
+  const singleFooterReserve = singleFooter ? byteLength(singleFooter) + 2 : 0
   const singleBodyBudget = Math.max(
-    200,
-    MAX_MESSAGE_BYTES - byteLength(header) - byteLength(singleFooter) - 4,
+    0,
+    MAX_MESSAGE_BYTES - byteLength(header) - singleFooterReserve - 2,
   )
 
   const singleSections: string[] = []
   let fitsSingle = true
   for (const plugin of plugins) {
-    const heading = formatOverviewHeading(plugin, markdown, false, Math.floor(singleBodyBudget / 2))
-    const lines = [heading]
-    const maxLineBytes = Math.max(80, singleBodyBudget - byteLength(heading) - 1)
+    const heading = formatOverviewHeading(
+      plugin,
+      markdown,
+      false,
+      Math.min(OVERVIEW_HEADING_MAX_BYTES, Math.floor(singleBodyBudget / 2)),
+    )
+    const lines = heading ? [heading] : []
+    const maxLineBytes = Math.max(0, singleBodyBudget - byteLength(heading) - (heading ? 1 : 0))
     for (const cmd of plugin.commands) {
-      lines.push(formatOverviewCommandLine(cmd, prefix, markdown, maxLineBytes))
+      const line = formatOverviewCommandLine(cmd, prefix, markdown, maxLineBytes)
+      if (line) lines.push(line)
     }
-    singleSections.push(lines.join('\n'))
+    if (lines.length > 0) singleSections.push(lines.join('\n'))
     if (byteLength(singleSections.join('\n\n')) > singleBodyBudget) {
       fitsSingle = false
       break
@@ -361,7 +429,8 @@ function buildOverviewPages(
   }
 
   if (fitsSingle) {
-    const singlePage = [header, ...singleSections, singleFooter].join('\n\n')
+    const parts = [header, ...singleSections, ...(singleFooter ? [singleFooter] : [])]
+    const singlePage = parts.join('\n\n')
     if (byteLength(singlePage) <= MAX_MESSAGE_BYTES) {
       return [singlePage]
     }
@@ -371,7 +440,7 @@ function buildOverviewPages(
     byteLength(overviewPageFooter(9998, 9999, prefix, markdown)),
     byteLength(overviewPageFooter(9999, 9999, prefix, markdown)),
   )
-  const bodyBudget = Math.max(200, MAX_MESSAGE_BYTES - byteLength(header) - maxFooterBytes - 4)
+  const bodyBudget = Math.max(0, MAX_MESSAGE_BYTES - byteLength(header) - maxFooterBytes - 4)
 
   const pageBodies: string[][] = []
   let currentPage: string[] = []
@@ -392,17 +461,17 @@ function buildOverviewPages(
   }
 
   for (const plugin of plugins) {
-    const headingLimit = Math.floor(bodyBudget / 2)
+    const headingLimit = Math.min(OVERVIEW_HEADING_MAX_BYTES, Math.floor(bodyBudget / 2))
     const heading = formatOverviewHeading(plugin, markdown, false, headingLimit)
     const contHeading = formatOverviewHeading(plugin, markdown, true, headingLimit)
-    const maxLineBytes = Math.max(
-      80,
-      bodyBudget - Math.max(byteLength(heading), byteLength(contHeading)) - 1,
-    )
-    const cmdLines = plugin.commands.map((cmd) =>
-      formatOverviewCommandLine(cmd, prefix, markdown, maxLineBytes),
-    )
-    const wholeSection = [heading, ...cmdLines].join('\n')
+    const maxHeadingBytes = Math.max(byteLength(heading), byteLength(contHeading))
+    const maxLineBytes = Math.max(0, bodyBudget - maxHeadingBytes - (maxHeadingBytes > 0 ? 1 : 0))
+    const cmdLines = plugin.commands
+      .map((cmd) => formatOverviewCommandLine(cmd, prefix, markdown, maxLineBytes))
+      .filter(Boolean)
+    const wholeLines = [...(heading ? [heading] : []), ...cmdLines]
+    if (wholeLines.length === 0) continue
+    const wholeSection = wholeLines.join('\n')
     const wholeBytes = byteLength(wholeSection)
     const sepBytes = currentPage.length > 0 ? 2 : 0
 
@@ -423,15 +492,16 @@ function buildOverviewPages(
     while (idx < cmdLines.length) {
       const secHeading = continuation ? contHeading : heading
       const headingBytes = byteLength(secHeading)
+      const headingOverhead = secHeading ? headingBytes + 1 : 0
       const firstLineBytes = byteLength(cmdLines[idx]!)
       const activeSep = currentPage.length > 0 ? 2 : 0
-      if (currentPage.length > 0 && currentBytes + activeSep + headingBytes + 1 + firstLineBytes > bodyBudget) {
+      if (currentPage.length > 0 && currentBytes + activeSep + headingOverhead + firstLineBytes > bodyBudget) {
         flushPage()
       }
 
       const startSep = currentPage.length > 0 ? 2 : 0
-      const chunkLines = [secHeading, cmdLines[idx]!]
-      let chunkBytes = headingBytes + 1 + firstLineBytes
+      const chunkLines = secHeading ? [secHeading, cmdLines[idx]!] : [cmdLines[idx]!]
+      let chunkBytes = headingOverhead + firstLineBytes
       idx += 1
 
       while (idx < cmdLines.length) {
@@ -454,6 +524,12 @@ function buildOverviewPages(
   flushPage()
 
   const totalPages = pageBodies.length
+  if (totalPages === 0) return [header]
+  if (totalPages === 1) {
+    const withHint = [header, ...pageBodies[0]!, ...(singleFooter ? [singleFooter] : [])].join('\n\n')
+    if (byteLength(withHint) <= MAX_MESSAGE_BYTES) return [withHint]
+    return [[header, ...pageBodies[0]!].join('\n\n')]
+  }
   return pageBodies.map((sections, index) =>
     [header, ...sections, overviewPageFooter(index + 1, totalPages, prefix, markdown)].join('\n\n'),
   )
@@ -482,10 +558,11 @@ function renderOverviewPage(
   }
 
   const firstPageCmd = `${prefix}helps 1`
+  const msg = markdown
+    ? `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${inlineCode(firstPageCmd)} 查看首页。`
+    : `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${firstPageCmd} 查看首页。`
   return reply(
-    markdown
-      ? `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${inlineCode(firstPageCmd)} 查看首页。`
-      : `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${firstPageCmd} 查看首页。`,
+    byteLength(msg) <= MAX_MESSAGE_BYTES ? msg : `页码 ${page} 超出范围（共 ${pages.length} 页）。`,
     markdown,
   )
 }
@@ -505,7 +582,15 @@ function renderCommandMetaLines(
   const lines: string[] = []
   const bullet = markdown ? '- ' : '  '
   if (options.includePlugin) {
-    lines.push(`${bullet}所属插件：${pluginLabel(cmd.plugin, cmd.pluginDisplayName, markdown)}`)
+    const ownerLabel = formatPluginLabel(
+      cmd.plugin,
+      cmd.pluginDisplayName,
+      markdown,
+      PLUGIN_LABEL_MAX_BYTES,
+    )
+    if (ownerLabel) {
+      lines.push(`${bullet}所属插件：${ownerLabel}`)
+    }
   }
   const desc = options.includeDescription
     ? cleanText(cmd.description, options.descMaxChars ?? DETAIL_DESC_MAX_CHARS)
@@ -607,6 +692,9 @@ function formatCommandDetailBlock(
   block = build(OVERVIEW_DESC_MAX_CHARS, 60, 3)
   if (byteLength(block) <= maxBytes) return block
 
+  block = build(30, 0, 0)
+  if (byteLength(block) <= maxBytes) return block
+
   return formatOverviewCommandLine(cmd, prefix, markdown, maxBytes)
 }
 
@@ -618,50 +706,106 @@ function formatOtherCommandsSection(
   maxBytes: number,
 ): string {
   const heading = markdown ? '**其他插件中的同名指令**' : '【其他插件中的同名指令】'
-  const safeQuery = truncateChars(normalizeSingleLine(query), NOT_FOUND_QUERY_MAX_CHARS)
-  const detailCmd = prefix ? `${prefix}helps ${prefix}${safeQuery}` : ''
-  const hint = detailCmd
-    ? markdown
+  const headingBytes = byteLength(heading)
+  if (maxBytes < headingBytes) return ''
+
+  const rawQuery = truncateChars(normalizeSingleLine(query), NOT_FOUND_QUERY_MAX_CHARS)
+  const buildHint = (q: string) => {
+    const detailCmd = `${prefix}helps ${prefix}${q}`
+    return markdown
       ? `发送 ${inlineCode(detailCmd)} 查看指令详情`
       : `发送 ${detailCmd} 查看指令详情`
-    : ''
+  }
+
+  let hint = ''
+  if (prefix && rawQuery) {
+    const availAfterHeading = maxBytes - headingBytes - 1
+    // 预留大部分预算给命令列表与省略提示，防止超长查询挤占条目空间
+    const hintCap = Math.min(availAfterHeading, Math.max(0, Math.floor(availAfterHeading * 0.45)))
+    if (byteLength(buildHint(rawQuery)) <= hintCap) {
+      hint = buildHint(rawQuery)
+    } else {
+      const fittedQuery = fitFormattedText(rawQuery, hintCap, buildHint)
+      if (fittedQuery) {
+        const candidateHint = buildHint(fittedQuery)
+        if (byteLength(candidateHint) <= hintCap) {
+          hint = candidateHint
+        }
+      }
+    }
+  }
 
   const lines = [heading]
-  const hintReserve = hint ? 1 + byteLength(hint) : 0
-  const omitReserve = 1 + byteLength(`… 其余 ${otherCommands.length} 条同名指令已省略`)
-  const lineBudget = Math.max(80, maxBytes - byteLength(heading) - hintReserve - 1)
-  const firstLineBudget = Math.max(
-    60,
-    maxBytes - byteLength(heading) - hintReserve - (otherCommands.length > 1 ? omitReserve : 0) - 1,
-  )
+  let currentBytes = headingBytes
+  let hintReserve = hint ? 1 + byteLength(hint) : 0
+  const omitTextOf = (omittedCount: number) => `… 其余 ${omittedCount} 条同名指令已省略`
 
   let shown = 0
-  for (const cmd of otherCommands) {
+  for (let i = 0; i < otherCommands.length; i += 1) {
+    const cmd = otherCommands[i]!
+    const remainingAfter = otherCommands.length - (i + 1)
+    const extraReserve = remainingAfter > 0 ? 1 + byteLength(omitTextOf(remainingAfter)) : 0
+
     const full = `${prefix}${normalizeSingleLine(cmd.name)}`
     const formattedName = markdown ? inlineCode(full) : full
     const badge = PERMISSION_BADGE[cmd.permission]
-    const owner = pluginLabel(cmd.plugin, cmd.pluginDisplayName, markdown)
+    const owner = formatPluginLabel(cmd.plugin, cmd.pluginDisplayName, markdown, PLUGIN_LABEL_MAX_BYTES)
+    const ownerPart = owner ? ` · ${owner}` : ''
     const rawDesc = cleanText(cmd.description, OVERVIEW_DESC_MAX_CHARS)
     const desc = rawDesc ? ` — ${markdown ? escapeMarkdown(rawDesc) : rawDesc}` : ''
-    const rawLine = `- ${formattedName}${badge ? ` ${badge}` : ''} · ${owner}${desc}`
-    const currentBudget = shown === 0 ? firstLineBudget : lineBudget
-    const line =
-      byteLength(rawLine) <= currentBudget
-        ? rawLine
-        : formatOverviewCommandLine(cmd, prefix, markdown, currentBudget)
+    const rawLine = `- ${formattedName}${badge ? ` ${badge}` : ''}${ownerPart}${desc}`
 
-    const remainingAfter = otherCommands.length - (shown + 1)
-    const extraReserve = remainingAfter > 0 ? omitReserve : 0
-    const candidate = [...lines, line].join('\n')
-    if (shown > 0 && byteLength(candidate) + hintReserve + extraReserve > maxBytes) {
-      lines.push(`… 其余 ${otherCommands.length - shown} 条同名指令已省略`)
+    const formatCandidate = (cap: number) =>
+      cap <= 0
+        ? ''
+        : byteLength(rawLine) <= cap
+          ? rawLine
+          : formatOverviewCommandLine(cmd, prefix, markdown, cap)
+
+    const availForLine = maxBytes - currentBytes - 1 - hintReserve - extraReserve
+    let line = formatCandidate(
+      shown === 0 ? availForLine : Math.max(0, maxBytes - headingBytes - 1 - hintReserve),
+    )
+
+    // 首条指令在保留末尾提示行时放不下：优先舍弃提示行，尽量保证至少展示一条同名指令
+    if (
+      shown === 0 &&
+      hint &&
+      (!line || currentBytes + 1 + byteLength(line) + hintReserve + extraReserve > maxBytes)
+    ) {
+      hint = ''
+      hintReserve = 0
+      line = formatCandidate(maxBytes - currentBytes - 1 - extraReserve)
+    }
+
+    if (!line) break
+    const nextBytes = currentBytes + 1 + byteLength(line)
+    if (nextBytes + hintReserve + extraReserve > maxBytes) {
       break
     }
     lines.push(line)
+    currentBytes = nextBytes
     shown += 1
   }
 
-  if (hint) lines.push(hint)
+  const omitted = otherCommands.length - shown
+  if (omitted > 0) {
+    const omitLine = shown > 0 ? omitTextOf(omitted) : `… 共 ${omitted} 条同名指令已省略`
+    const omitBytes = 1 + byteLength(omitLine)
+    if (currentBytes + omitBytes + hintReserve <= maxBytes) {
+      lines.push(omitLine)
+      currentBytes += omitBytes
+    } else if (hint && currentBytes + omitBytes <= maxBytes) {
+      hint = ''
+      hintReserve = 0
+      lines.push(omitLine)
+      currentBytes += omitBytes
+    }
+  }
+
+  if (hint && currentBytes + 1 + byteLength(hint) <= maxBytes) {
+    lines.push(hint)
+  }
   return lines.join('\n')
 }
 
@@ -675,9 +819,11 @@ function pluginDetailFooter(
   const safePlugin = normalizeSingleLine(pluginId)
   const targetCmd = `${prefix}helps ${safePlugin} ${page < totalPages ? page + 1 : 1}`
   const action = page < totalPages ? '查看下一页' : '返回首页'
-  return markdown
+  const full = markdown
     ? `（第 ${page}/${totalPages} 页，发送 ${inlineCode(targetCmd)} ${action}）`
     : `（第 ${page}/${totalPages} 页，发送 ${targetCmd} ${action}）`
+  if (byteLength(full) <= DETAIL_FOOTER_MAX_BYTES) return full
+  return `（第 ${page}/${totalPages} 页）`
 }
 
 function buildPluginDetailPages(
@@ -687,37 +833,60 @@ function buildPluginDetailPages(
   otherCommands: readonly CommandCatalogEntry[],
   query: string,
 ): string[] {
-  const heading = pluginHeading(plugin.plugin, plugin.displayName, markdown)
-  const headerLines = [heading]
-  const pluginDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
-  if (pluginDesc) {
-    headerLines.push(markdown ? escapeMarkdown(pluginDesc) : pluginDesc)
-  }
-  const firstHeader = headerLines.join('\n')
-  const contHeader = `${heading}（续）`
-
+  const heading = formatDetailHeading(plugin, markdown, false, DETAIL_HEADING_MAX_BYTES)
+  const contHeader = formatDetailHeading(plugin, markdown, true, DETAIL_HEADING_MAX_BYTES)
   const maxFooterBytes = Math.max(
     byteLength(pluginDetailFooter(plugin.plugin, 9998, 9999, prefix, markdown)),
     byteLength(pluginDetailFooter(plugin.plugin, 9999, 9999, prefix, markdown)),
   )
+
+  const headerLines = heading ? [heading] : []
+  const rawPluginDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
+  if (rawPluginDesc) {
+    const descMaxBytes = Math.min(
+      DETAIL_DESC_MAX_BYTES,
+      Math.max(0, MAX_MESSAGE_BYTES - byteLength(heading) - maxFooterBytes - 400),
+    )
+    const formatDesc = (text: string) => (markdown ? escapeMarkdown(text) : text)
+    const fittedDesc = fitFormattedText(rawPluginDesc, descMaxBytes, formatDesc)
+    if (fittedDesc) {
+      headerLines.push(formatDesc(fittedDesc))
+    }
+  }
+  const firstHeader = headerLines.join('\n')
+
+  const singlePageBodyBudget = Math.max(
+    0,
+    MAX_MESSAGE_BYTES - byteLength(firstHeader) - (firstHeader ? 2 : 0),
+  )
   const firstBodyBudget = Math.max(
-    200,
-    MAX_MESSAGE_BYTES - byteLength(firstHeader) - maxFooterBytes - 4,
+    0,
+    MAX_MESSAGE_BYTES - byteLength(firstHeader) - maxFooterBytes - (firstHeader ? 4 : 2),
   )
   const contBodyBudget = Math.max(
-    200,
-    MAX_MESSAGE_BYTES - byteLength(contHeader) - maxFooterBytes - 4,
+    0,
+    MAX_MESSAGE_BYTES - byteLength(contHeader) - maxFooterBytes - (contHeader ? 4 : 2),
   )
-  const blockBudget = Math.min(firstBodyBudget, contBodyBudget)
+  const expectedSections = plugin.commands.length + (otherCommands.length > 0 ? 1 : 0)
+  const sectionBudget =
+    expectedSections <= 1 ? singlePageBodyBudget : Math.min(firstBodyBudget, contBodyBudget)
 
-  const sections = plugin.commands.map((cmd) =>
-    formatPluginCommandBlock(cmd, prefix, markdown, blockBudget),
-  )
+  const sections = plugin.commands
+    .map((cmd) => formatPluginCommandBlock(cmd, prefix, markdown, sectionBudget))
+    .filter(Boolean)
   if (otherCommands.length > 0) {
-    sections.push(formatOtherCommandsSection(otherCommands, query, prefix, markdown, blockBudget))
+    const otherSection = formatOtherCommandsSection(
+      otherCommands,
+      query,
+      prefix,
+      markdown,
+      sectionBudget,
+    )
+    if (otherSection) sections.push(otherSection)
   }
 
-  const singlePage = [firstHeader, ...sections].join('\n\n')
+  const singleParts = [...(firstHeader ? [firstHeader] : []), ...sections]
+  const singlePage = singleParts.join('\n\n')
   if (byteLength(singlePage) <= MAX_MESSAGE_BYTES) {
     return [singlePage]
   }
@@ -742,10 +911,18 @@ function buildPluginDetailPages(
   if (current.length > 0) pageBodies.push(current)
 
   const totalPages = pageBodies.length
+  if (totalPages <= 1) {
+    // 单页绝不附加「第 1/1 页」页脚；极端情况下单块已按 singlePageBodyBudget 裁剪
+    const onlyBody = pageBodies[0] ?? []
+    const fallback = [...(firstHeader ? [firstHeader] : []), ...onlyBody].join('\n\n')
+    if (byteLength(fallback) <= MAX_MESSAGE_BYTES) return [fallback]
+    return [firstHeader]
+  }
+
   return pageBodies.map((body, index) => {
     const pageHeader = index === 0 ? firstHeader : contHeader
     const footer = pluginDetailFooter(plugin.plugin, index + 1, totalPages, prefix, markdown)
-    return [pageHeader, ...body, footer].join('\n\n')
+    return [...(pageHeader ? [pageHeader] : []), ...body, footer].join('\n\n')
   })
 }
 
@@ -769,10 +946,11 @@ function renderPluginDetailPage(
 
   const safePlugin = normalizeSingleLine(plugin.plugin)
   const firstPageCmd = `${prefix}helps ${safePlugin} 1`
+  const msg = markdown
+    ? `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${inlineCode(firstPageCmd)} 查看首页。`
+    : `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${firstPageCmd} 查看首页。`
   return reply(
-    markdown
-      ? `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${inlineCode(firstPageCmd)} 查看首页。`
-      : `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${firstPageCmd} 查看首页。`,
+    byteLength(msg) <= MAX_MESSAGE_BYTES ? msg : `页码 ${page} 超出范围（共 ${pages.length} 页）。`,
     markdown,
   )
 }
@@ -803,6 +981,7 @@ function renderCommandDetails(
         ? formatCommandDetailBlock(commands[i]!, prefix, markdown, MAX_MESSAGE_BYTES - reserve)
         : blocks[i]!
     const sep = kept.length > 0 ? 2 : 0
+    if (!block) continue
     if (kept.length > 0 && usedBytes + sep + byteLength(block) + reserve > MAX_MESSAGE_BYTES) {
       break
     }
@@ -818,16 +997,37 @@ function renderCommandDetails(
 }
 
 function renderNotFound(query: string, prefix: string, markdown: boolean): OutgoingMessage {
-  const safeQuery = truncateChars(normalizeSingleLine(query), NOT_FOUND_QUERY_MAX_CHARS)
+  const rawQuery = truncateChars(normalizeSingleLine(query), NOT_FOUND_QUERY_MAX_CHARS)
   const helpsCmd = `${prefix}helps`
-  if (markdown) {
-    return reply(
-      `未找到与 ${inlineCode(safeQuery)} 匹配的插件或指令，发送 ${inlineCode(helpsCmd)} 查看全部可用指令。`,
-      true,
-    )
+  const buildWithHelps = (q: string) =>
+    markdown
+      ? `未找到与 ${inlineCode(q)} 匹配的插件或指令，发送 ${inlineCode(helpsCmd)} 查看全部可用指令。`
+      : `未找到与「${q}」匹配的插件或指令，发送 ${helpsCmd} 查看全部可用指令。`
+
+  const full = buildWithHelps(rawQuery)
+  if (byteLength(full) <= MAX_MESSAGE_BYTES) {
+    return reply(full, markdown)
   }
-  return reply(
-    `未找到与「${safeQuery}」匹配的插件或指令，发送 ${helpsCmd} 查看全部可用指令。`,
-    false,
-  )
+
+  const fitted = fitFormattedText(rawQuery, MAX_MESSAGE_BYTES, buildWithHelps)
+  if (fitted) {
+    const candidate = buildWithHelps(fitted)
+    if (byteLength(candidate) <= MAX_MESSAGE_BYTES) {
+      return reply(candidate, markdown)
+    }
+  }
+
+  const buildShort = (q: string) =>
+    markdown
+      ? `未找到与 ${inlineCode(q)} 匹配的插件或指令。`
+      : `未找到与「${q}」匹配的插件或指令。`
+  const fittedShort = fitFormattedText(rawQuery, MAX_MESSAGE_BYTES, buildShort)
+  if (fittedShort) {
+    const shortMsg = buildShort(fittedShort)
+    if (byteLength(shortMsg) <= MAX_MESSAGE_BYTES) {
+      return reply(shortMsg, markdown)
+    }
+  }
+
+  return reply('未找到匹配的插件或指令。', markdown)
 }
