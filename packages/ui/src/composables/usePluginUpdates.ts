@@ -1,9 +1,8 @@
 /**
  * 插件页的检查更新：可以一键查全部，勾选之后只构建一次。
- * 新版本新增了 Durable Object 类的，要先往仓库补 migrations，交给「添加插件 → 仓库链接」的预检。
+ * 新版本新增了 Durable Object 类的不再拦截，但默认不自动勾选，让用户先看到风险提示再勾选或单独点更新。
  */
 import { computed, ref } from 'vue'
-import { useRouter } from 'vue-router'
 import { api, describeBuild } from '../api/client.js'
 import type { PluginInfo } from '../api/types.js'
 import { writeBatch } from '../lib/batchInstall.js'
@@ -18,14 +17,13 @@ export interface AvailableUpdate {
   sha: string
   source: string
   newPermissions: string[]
-  /** 新增了 DO 类：要先改仓库，不能直接勾上更新，走仓库链接的预检 */
+  /** 新版本新增的 DO 类：提醒会随主模块求值且无版本预览地址，默认不自动勾选 */
   newDurableObjects: string[]
 }
 
 export function usePluginUpdates(build: BuildState) {
   const { plugins } = useStatus()
   const { push } = useToast()
-  const router = useRouter()
 
   const available = ref<Record<string, AvailableUpdate>>({})
   const checkedLatest = ref<Record<string, boolean>>({})
@@ -150,11 +148,6 @@ export function usePluginUpdates(build: BuildState) {
   async function updateOne(p: PluginInfo) {
     const u = available.value[p.name]
     if (!u) return
-    // 新增了 DO 类：得先改仓库，交给仓库链接的预检，把要补的 migrations 摆出来
-    if (u.newDurableObjects.length) {
-      void router.push({ path: '/market', query: { tab: 'repo', source: u.source } })
-      return
-    }
     updating.value = p.name
     try {
       const res = await api.installPlugin(u.source)

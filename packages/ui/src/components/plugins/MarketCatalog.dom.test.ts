@@ -20,8 +20,9 @@ const STATUS_FIXTURE: Status = {
   bot: null,
   webhookPath: '/webhook',
   bindings: { kv: true, d1: true, r2: false },
-  snapshot: { revision: 1, safeMode: false },
+  snapshot: { revision: 1, safeMode: false, logContent: false },
   stats: null,
+  services: [],
   plugins: [],
 }
 

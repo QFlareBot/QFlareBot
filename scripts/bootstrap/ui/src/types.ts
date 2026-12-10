@@ -9,8 +9,8 @@ export interface Completion {
   triggerConfigured: boolean
   triggerError: string | null
   buildsTokenWritten: boolean
-  /** 这次没给、Worker 上本来就有构建 token：沿用（旧服务端没有这个字段） */
-  buildsTokenKept?: boolean
+  /** 这次没给、Worker 上本来就有构建 token：沿用 */
+  buildsTokenKept: boolean
   closesAt: number
 }
 
@@ -86,10 +86,10 @@ export interface DeployResult {
   resources: { kv: ResourceView | null; d1: ResourceView | null; r2: ResourceView | null }
   warnings: string[]
   /** 部署之前 Worker 就在：这是一次重跑 */
-  redeployed?: boolean
-  adminTokenKept?: boolean
+  redeployed: boolean
+  adminTokenKept: boolean
   /** Worker 上本来就有构建 token */
-  buildsTokenExisting?: boolean
+  buildsTokenExisting: boolean
 }
 
 export interface Progress {

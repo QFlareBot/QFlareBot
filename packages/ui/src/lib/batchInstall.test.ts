@@ -33,13 +33,13 @@ describe('writeBatch', () => {
     const { api, calls } = fakeApi({ 'git:a': {}, 'git:w': {} })
     const res = await writeBatch(
       [
-        { name: 'a', source: 'git:a', acknowledgeDurableObjects: true },
+        { name: 'a', source: 'git:a' },
         { name: 'w', source: 'git:w' },
       ],
       api,
     )
     expect(res).toEqual({ done: ['a', 'w'], failed: [], warnings: ['w：新增权限 r2'], build: { ok: true } })
-    expect(calls.map((c) => c.opts)).toEqual([{ build: false, acknowledgeDurableObjects: true }, { build: false }])
+    expect(calls.map((c) => c.opts)).toEqual([{ build: false }, { build: false }])
     expect(api.builds).toBe(1)
   })
 

@@ -55,7 +55,6 @@ async function confirmInstall() {
   try {
     // 构建由安装端点就地触发，这里不再补发一次——补发只能覆盖面板这一条路径，curl / 脚本装完照样什么都不会发生
     // DO 插件不再需要人工补 migrations：投影器会自动以声明式 exports 声明。
-    // acknowledgeDurableObjects 已废弃，这里不再传。
     const result = await api.installPlugin(p.plugin.source)
     const label = `${result.plugin.name}@${result.plugin.version}`
     const { text, level } = describeBuild(`已${result.previous ? '升级' : '安装'} ${label}`, result.build)

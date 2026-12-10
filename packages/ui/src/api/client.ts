@@ -46,10 +46,7 @@ export class ApiError extends Error {
   }
 }
 
-/** 插件声明了 Durable Object，需要先往仓库 wrangler.jsonc 补 migrations 再确认安装 */
-export const DO_MIGRATION_REQUIRED = 'durable_objects_migration_required'
-
-/** depends 的服务没人提供；批量安装时提供者可能就在同一批里（老版本 Worker 不带这个 code） */
+/** depends 的服务没人提供；批量写入时提供者可能就在同一批里 */
 export const DEPENDENCIES_MISSING = 'dependencies_missing'
 
 let memoryToken: string | null = null
@@ -149,11 +146,10 @@ export const api = {
   createUrlLink: (body: Record<string, unknown>) => request<{ ok: boolean; status: number; data: unknown }>('POST', '/qq/url-link', body),
   qqMenu: () => request<{ ok: boolean; status: number; data: unknown }>('GET', '/qq/menu'),
   saveQQMenu: (body: unknown) => request<{ ok: boolean; status: number; data: unknown }>('PUT', '/qq/menu', body),
-  /** build: false 只写清单不构建（批量更新时逐个写，最后调一次 triggerBuild） */
-  installPlugin: (source: string, opts: { acknowledgeDurableObjects?: boolean; build?: boolean } = {}) =>
+  /** build: false 只写清单不构建（批量安装或更新时逐个写，最后调一次 triggerBuild） */
+  installPlugin: (source: string, opts: { build?: boolean } = {}) =>
     request<InstallPluginResult>('POST', '/manifest/plugins', {
       source,
-      ...(opts.acknowledgeDurableObjects ? { acknowledgeDurableObjects: true } : {}),
       ...(opts.build === false ? { build: false } : {}),
     }),
   /** 只预检不写：清单摘要、权限、警告与 DO 提示 */
@@ -179,7 +175,7 @@ export const api = {
   uninstallPlugin: (name: string, purge = false) =>
     request<UninstallResult>('DELETE', `/manifest/plugins/${encodeURIComponent(name)}${purge ? '?purge=true' : ''}`),
   storage: () => request<StorageReport>('GET', '/storage'),
-  /** 一次只删一批；*Remaining 大于 0 就是没删完，再调一次（老版本 Worker 没有这几个字段，一次删完） */
+  /** 一次只删一批；*Remaining 大于 0 就是没删完，再调一次 */
   purgeOrphan: (name: string) =>
     request<{
       ok: true
@@ -187,11 +183,11 @@ export const api = {
       kvKeys: number
       tables: string[]
       r2Objects: number
-      kvRemaining?: number
-      r2Remaining?: number
-      tablesRemaining?: number
+      kvRemaining: number
+      r2Remaining: number
+      tablesRemaining: number
       /** 表前缀与别的插件重合、故意没删的表 */
-      skippedTables?: string[]
+      skippedTables: string[]
     }>('DELETE', `/storage/orphans/${encodeURIComponent(name)}`),
 }
 

@@ -11,7 +11,7 @@ export function createOverviewLogReader(read: (limit: number, before?: number, s
   let lastFullAt = 0
 
   return async function load(automatic = false): Promise<LogsResult> {
-    const since = automatic && previous?.queriedUntil && Date.now() - lastFullAt < FULL_REFRESH_MS
+    const since = automatic && previous && Date.now() - lastFullAt < FULL_REFRESH_MS
       ? previous.queriedUntil - OVERLAP_MS
       : undefined
     const result = await read(LIMIT, undefined, since)
@@ -19,8 +19,8 @@ export function createOverviewLogReader(read: (limit: number, before?: number, s
       previous = undefined
       return result
     }
-    // 旧服务端忽略 since，返回的已经是完整列表。只在服务端明确确认查询范围时合并。
-    if (!previous || since === undefined || result.queriedSince !== since || result.queriedUntil === undefined) {
+    // since 超出服务端 1 小时增量窗口（如时钟偏差）时，服务端会回退为完整查询并省略 queriedSince，直接替换。
+    if (!previous || since === undefined || result.queriedSince !== since) {
       previous = result
       lastFullAt = Date.now()
       return result

@@ -27,7 +27,7 @@ export interface PluginInfo {
   /** null 即所有群都生效 */
   groups: GroupScope | null
   config: unknown
-  /** 插件的 defaultConfig（密钥换成占位）；老运行时没有这个字段 */
+  /** 插件的 defaultConfig（密钥换成占位；未声明时为 null） */
   defaultConfig?: unknown
   configSchema: JsonSchema | null
   permissions: string[]
@@ -82,15 +82,14 @@ export interface Status {
   ok: true
   runtime: string
   projection: string | null
-  /** name 是保存凭证时拉到的机器人昵称；没拉到或老运行时为空 / 缺省 */
+  /** name 是保存凭证时拉到的机器人昵称；没拉到时为空 / 缺省 */
   bot: { appId: string; source: 'secret' | 'kv'; name?: string } | null
   webhookPath: string
   bindings: { kv: boolean; d1: boolean; r2: boolean }
-  /** logContent：老运行时没有这个字段 */
-  snapshot: { revision: number; safeMode: boolean; logContent?: boolean }
+  snapshot: { revision: number; safeMode: boolean; logContent: boolean }
   /** 来自 Workers Logs；没配构建 token 或缺日志权限时为 null。sampled：平台抽样后的估算值 */
   stats: { total: number; last24h: number; errors24h: number; sampled?: boolean } | null
-  /** 有人提供的服务；老运行时没有这个字段 */
+  /** 有人提供的服务 */
   services?: ServiceInfo[]
   plugins: PluginInfo[]
 }
@@ -134,8 +133,8 @@ export type LogsResult =
       available: true
       events: Array<EventRecord & { sampled?: true }>
       sampled: boolean
-      /** 老服务端省略查询边界。queriedSince 只出现在增量结果中。 */
-      queriedUntil?: number
+      /** queriedUntil 恒返回；queriedSince 仅在服务端执行增量查询（since 落在最近 1 小时内）时返回 */
+      queriedUntil: number
       queriedSince?: number
     }
   | { ok: true; available: false; reason: 'no-token' | 'no-permission' | 'error'; message: string; events: EventRecord[] }
@@ -210,7 +209,7 @@ export type BuildOutcome = { buildUuid: string } | { error: string } | { skipped
 export interface InstallPluginResult {
   ok: true
   plugin: { name: string; version: string; source: string }
-  previous?: { version: string; source?: string }
+  previous?: { version: string; source: string }
   hash: string
   install: InstallRecord
   build: BuildOutcome
@@ -239,11 +238,11 @@ export interface InstallPreview {
   previous?: { version: string; source: string }
   manifest: ManifestSummary
   /** 插件的第三方依赖（包名 → 版本范围）：构建时按插件仓库的 lockfile 安装、打进插件自己的 plugin.js */
-  dependencies?: Record<string, string>
+  dependencies: Record<string, string>
   warnings: string[]
-  /** 批量预检时，当前部署与 D1 清单都未提供的必需服务；旧服务端成功预检时省略。 */
+  /** 仅 batchPreview: true 时返回：当前部署与 D1 清单都未提供的必需服务 */
   missingDependencies?: string[]
-  /** 新增 DO 类的说明；只有旧服务端会要求确认后带 acknowledgeDurableObjects 安装。 */
+  /** 新增 DO 类的运行与部署说明（仅提醒，不拦截安装；required 恒为 false） */
   durableObjects: { required: boolean; message: string } | null
 }
 
@@ -255,11 +254,11 @@ export interface CheckUpdateResult {
   latestSha: string
   latestVersion: string | null
   upToDate: boolean
-  latestSource?: string
+  latestSource: string
   /** 新版本新增的权限 */
-  newPermissions?: string[]
-  /** 新版本新增的 DO 类：要先改仓库，不能直接批量更新 */
-  newDurableObjects?: string[]
+  newPermissions: string[]
+  /** 新版本新增的 DO 类：仅风险提示（默认不自动勾选），不拦截安装或批量更新 */
+  newDurableObjects: string[]
 }
 
 /** 账本里某个插件最近的一条记录 */

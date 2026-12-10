@@ -8,13 +8,11 @@ export interface BatchEntry {
   name: string
   /** git:owner/repo@sha[#子目录] */
   source: string
-  /** 预检时确认过已补好 DO migrations */
-  acknowledgeDurableObjects?: boolean
 }
 
 /** 用到的那两个管理 API；面板里直接传 api，测试里传假的 */
 export interface BatchApi {
-  installPlugin(source: string, opts: { build: false; acknowledgeDurableObjects?: boolean }): Promise<{ warnings?: string[] }>
+  installPlugin(source: string, opts: { build: false }): Promise<{ warnings?: string[] }>
   triggerBuild(): Promise<unknown>
 }
 
@@ -51,10 +49,7 @@ export async function writeBatch(entries: readonly BatchEntry[], api: BatchApi):
     let progressed = false
     for (const entry of pending) {
       try {
-        const res = await api.installPlugin(entry.source, {
-          build: false,
-          ...(entry.acknowledgeDurableObjects ? { acknowledgeDurableObjects: true } : {}),
-        })
+        const res = await api.installPlugin(entry.source, { build: false })
         done.push(entry.name)
         progressed = true
         for (const w of res.warnings ?? []) warnings.push(`${entry.name}：${w}`)

@@ -7,10 +7,10 @@ const now = 2_000_000_000_000
 function event(id: string, ts: number, sampled = false): EventRecord & { sampled?: true } {
   return { id, ts, event: '', scene: '', user_id: '', target_id: '', content: '', matched: '[]', errors: '[]', outbox: 0, failed: 0, ...(sampled ? { sampled: true } : {}) }
 }
-function logs(events: ReturnType<typeof event>[], queriedUntil?: number, queriedSince?: number): LogsResult {
+function logs(events: ReturnType<typeof event>[], queriedUntil: number, queriedSince?: number): LogsResult {
   return {
     ok: true, available: true, events, sampled: events.some((e) => e.sampled),
-    ...(queriedUntil !== undefined ? { queriedUntil } : {}), ...(queriedSince !== undefined ? { queriedSince } : {}),
+    queriedUntil, ...(queriedSince !== undefined ? { queriedSince } : {}),
   }
 }
 
@@ -65,14 +65,16 @@ describe('概览日志自动刷新', () => {
     expect(read.mock.calls.map((c) => c[2])).toEqual([undefined, undefined, undefined])
   })
 
-  it('服务端忽略 since 时按完整响应替换，后续兼容旧服务端', async () => {
+  it('since 超出增量窗口而服务端回退为完整响应时直接替换，并按新边界继续增量刷新', async () => {
+    vi.useFakeTimers().setSystemTime(now)
     const read = vi.fn()
       .mockResolvedValueOnce(logs([event('initial', now)], now))
-      .mockResolvedValue(logs([event('replacement', now + 1)]))
+      .mockResolvedValueOnce(logs([event('replacement', now + 1)], now + 30_000))
+      .mockResolvedValueOnce(logs([], now + 60_000, now - 30_000))
     const load = createOverviewLogReader(read)
     await load()
     expect((await load(true)).events.map((e) => e.id)).toEqual(['replacement'])
     await load(true)
-    expect(read.mock.calls.map((c) => c[2])).toEqual([undefined, now - 60_000, undefined])
+    expect(read.mock.calls.map((c) => c[2])).toEqual([undefined, now - 60_000, now - 30_000])
   })
 })

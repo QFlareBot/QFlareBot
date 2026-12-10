@@ -39,7 +39,7 @@ const summary = computed(() => {
         v-if="update"
         type="checkbox"
         :checked="updates.selected.value.has(p.name)"
-        :disabled="!!update.newDurableObjects.length || updates.updatingBatch.value"
+        :disabled="updates.updatingBatch.value"
         :aria-label="`选中 ${p.displayName} 的更新`"
         @change="updates.toggleSelected(p.name, ($event.target as HTMLInputElement).checked)"
       />
@@ -63,7 +63,7 @@ const summary = computed(() => {
         <p class="mt-0.5 truncate text-xs text-fg-muted">{{ p.error ?? p.description ?? summary }}</p>
         <p v-if="update?.newPermissions.length" class="text-xs text-warning">新版本新增权限：{{ update.newPermissions.join('、') }}</p>
         <p v-if="update?.newDurableObjects.length" class="text-xs text-warning">
-          新版本新增 Durable Object 类（{{ update.newDurableObjects.join('、') }}），要先往仓库补 migrations，不能批量更新
+          新版本新增 Durable Object 类（{{ update.newDurableObjects.join('、') }}）：会随主模块求值且无版本预览地址；默认模板自动声明，旧版 migrations 模板需同步维护迁移
         </p>
       </div>
       <span class="hidden shrink-0 text-xs text-fg-muted lg:block">{{ summary }}</span>
@@ -76,7 +76,7 @@ const summary = computed(() => {
       :disabled="updates.updatingBatch.value"
       @click="updates.updateOne(p)"
     >
-      {{ update.newDurableObjects.length ? '预检升级' : '更新' }}
+      更新
     </QButton>
     <QButton v-else-if="updates.canCheck(p)" size="sm" variant="ghost" :loading="updates.checking.value === p.name" @click="updates.checkOne(p)">
       {{ updates.checkedLatest.value[p.name] ? '已是最新' : '检查更新' }}

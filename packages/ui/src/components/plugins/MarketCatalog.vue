@@ -34,20 +34,7 @@ const installed = computed(() => {
   for (const m of managed.value?.plugins ?? []) if (!map.has(m.name)) map.set(m.name, { source: m.source, pending: true })
   return map
 })
-/** 已经有人提供的服务（线上 + 已写入清单待上线）：旧服务端批量预检排顺序时用 */
-const available = computed(() => {
-  const set = new Set<string>()
-  for (const p of plugins.value) {
-    set.add(p.name)
-    for (const s of p.services) set.add(s)
-  }
-  for (const m of managed.value?.plugins ?? []) {
-    set.add(m.name)
-    for (const s of m.manifest?.services ?? []) set.add(s)
-  }
-  return set
-})
-const install = useCatalogInstall(available)
+const install = useCatalogInstall()
 
 /** 装着同名插件、但来源不是目录里这个仓库（也可能只是仓库改过名） */
 function installedFrom(p: CatalogPlugin): string | null {
