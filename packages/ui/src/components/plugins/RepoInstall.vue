@@ -6,7 +6,7 @@
  * 会自动产出声明式 `exports`（与生产部署的 metadata.exports 同一模型），
  * 装/升/卸全程自动。DO 的代价（会随主模块求值、且没有版本预览地址）作为提醒展示，不拦。
  */
-import { onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { api, describeBuild } from '../../api/client.js'
 import type { InstallPreview } from '../../api/types.js'
@@ -31,26 +31,40 @@ const sourceInput = ref(props.initialSource ?? '')
 const previewing = ref(false)
 const installing = ref(false)
 const preview = ref<InstallPreview | null>(null)
+let previewSeq = 0
+
+function clearPreview() {
+  if (installing.value) return
+  previewSeq++
+  previewing.value = false
+  preview.value = null
+}
 
 async function startPreview() {
   const raw = sourceInput.value.trim()
-  if (!raw || previewing.value) return
+  if (!raw || installing.value) return
+  const seq = ++previewSeq
   previewing.value = true
   preview.value = null
   try {
     const { source, notice } = await resolveSource(raw)
+    if (seq !== previewSeq || installing.value) return
     const result = await api.previewInstall(source)
+    if (seq !== previewSeq || installing.value) return
     preview.value = notice ? { ...result, warnings: [...result.warnings, notice] } : result
   } catch (e) {
+    if (seq !== previewSeq || installing.value) return
     push((e as Error).message, 'error')
   } finally {
-    previewing.value = false
+    if (seq === previewSeq) previewing.value = false
   }
 }
 
 async function confirmInstall() {
   const p = preview.value
   if (!p || installing.value) return
+  previewSeq++
+  previewing.value = false
   installing.value = true
   try {
     // 构建由安装端点就地触发，这里不再补发一次——补发只能覆盖面板这一条路径，curl / 脚本装完照样什么都不会发生
@@ -71,6 +85,9 @@ async function confirmInstall() {
 onMounted(() => {
   if (props.initialSource) void startPreview()
 })
+onBeforeUnmount(() => {
+  previewSeq++
+})
 </script>
 
 <template>
@@ -85,10 +102,11 @@ onMounted(() => {
               mono
               class="min-w-0 flex-1 basis-64"
               placeholder="https://github.com/owner/qflarebot-plugin-foo"
+              :disabled="installing"
               :described-by="describedBy"
-              @update:model-value="preview = null"
+              @update:model-value="clearPreview"
             />
-            <QButton type="submit" variant="primary" :loading="previewing" :disabled="!sourceInput.trim()">预检</QButton>
+            <QButton type="submit" variant="primary" :loading="previewing" :disabled="installing || !sourceInput.trim()">预检</QButton>
           </div>
         </template>
       </QField>
@@ -106,7 +124,7 @@ onMounted(() => {
           <QButton variant="primary" :loading="installing" @click="confirmInstall">
             {{ preview.previous ? '确认升级并构建' : '确认安装并构建' }}
           </QButton>
-          <QButton variant="ghost" :disabled="installing" @click="preview = null">取消</QButton>
+          <QButton variant="ghost" :disabled="installing" @click="clearPreview">取消</QButton>
         </div>
       </div>
     </QCollapse>

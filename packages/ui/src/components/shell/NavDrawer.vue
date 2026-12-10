@@ -22,7 +22,7 @@ watch(open, async (v) => {
   if (v) {
     opener = document.activeElement as HTMLElement | null
     await nextTick()
-    if (panel.value) focusFirst(panel.value)
+    if (open.value && panel.value) focusFirst(panel.value)
   } else if (opener?.isConnected) {
     opener.focus({ preventScroll: true })
     opener = null
@@ -44,7 +44,8 @@ function onKeydown(e: KeyboardEvent) {
           role="dialog"
           aria-modal="true"
           aria-label="导航"
-          class="qb-drawer absolute top-[calc(env(safe-area-inset-top)+0.5rem)] bottom-[calc(env(safe-area-inset-bottom)+0.5rem)] left-[max(0.5rem,env(safe-area-inset-left))] w-[min(18rem,calc(100vw-4rem))] overflow-hidden rounded-[18px] border border-card-border bg-surface-muted shadow-overlay"
+          tabindex="-1"
+          class="qb-drawer absolute top-[calc(env(safe-area-inset-top)+0.5rem)] bottom-[calc(env(safe-area-inset-bottom)+0.5rem)] left-[max(0.5rem,env(safe-area-inset-left))] w-[min(18rem,calc(100vw-4rem))] overflow-hidden rounded-[18px] border border-card-border bg-surface-muted shadow-overlay outline-none"
         >
           <slot />
         </div>

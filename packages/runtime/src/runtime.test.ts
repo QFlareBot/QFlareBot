@@ -492,6 +492,38 @@ describe('admin', () => {
     })
   })
 
+  it('PATCH 插件 priority 必须是整数：小数或非数字返回 400 且不写快照', async () => {
+    const { echo } = makePlugins()
+    const runtime = createRuntime({ plugins: [echo] })
+    const env = createEnv()
+    const headers = { authorization: 'Bearer admin-token', 'content-type': 'application/json' }
+
+    for (const bad of [2.5, -0.1, '10', null, true]) {
+      const res = await runtime.fetch!(
+        new Request(`${BASE}/admin/plugins/echo`, { method: 'PATCH', headers, body: JSON.stringify({ priority: bad }) }),
+        env,
+        createExecutionContext(),
+      )
+      expect(res.status).toBe(400)
+      expect(await res.json()).toMatchObject({ ok: false, error: expect.stringContaining('priority') })
+    }
+
+    const before = await runtime.fetch!(
+      new Request(`${BASE}/admin/status`, { headers: { authorization: 'Bearer admin-token' } }),
+      env,
+      createExecutionContext(),
+    )
+    expect(await before.json()).toMatchObject({ snapshot: { revision: 0 }, plugins: [{ name: 'echo', priority: 0 }] })
+
+    const ok = await runtime.fetch!(
+      new Request(`${BASE}/admin/plugins/echo`, { method: 'PATCH', headers, body: JSON.stringify({ priority: -5 }) }),
+      env,
+      createExecutionContext(),
+    )
+    expect(ok.status).toBe(200)
+    expect(await ok.json()).toMatchObject({ ok: true, revision: 1, state: { priority: -5 } })
+  })
+
   describe('按群生效范围', () => {
     const headers = { authorization: 'Bearer admin-token', 'content-type': 'application/json' }
     const patch = (runtime: ReturnType<typeof createRuntime>, env: ReturnType<typeof createEnv>, groups: unknown) =>

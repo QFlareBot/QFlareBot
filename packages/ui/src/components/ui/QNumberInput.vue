@@ -74,16 +74,22 @@ function onInput(t: string) {
 }
 
 /** 文本框里是合法数字就从它加减，否则从外面的值、再不然从 fallback */
-function current(): number | undefined {
+const current = computed<number | undefined>(() => {
   const parsed = parseNumber(text.value)
   return parsed.ok ? parsed.value : props.modelValue
-}
-const atMin = computed(() => props.min !== undefined && props.modelValue !== undefined && props.modelValue <= props.min)
-const atMax = computed(() => props.max !== undefined && props.modelValue !== undefined && props.modelValue >= props.max)
+})
+const atMin = computed(() => {
+  if (props.min === undefined || current.value === undefined) return false
+  return current.value <= (props.integer ? Math.ceil(props.min) : props.min)
+})
+const atMax = computed(() => {
+  if (props.max === undefined || current.value === undefined) return false
+  return current.value >= (props.integer ? Math.floor(props.max) : props.max)
+})
 
 function bump(dir: 1 | -1): boolean {
   if (props.disabled || (dir < 0 ? atMin.value : atMax.value)) return false
-  const from = current() ?? stepBase(props.fallback, rules.value)
+  const from = current.value ?? stepBase(props.fallback, rules.value)
   const next = stepNumber(from, dir * props.step, rules.value)
   text.value = format(next)
   send(next)

@@ -2,6 +2,7 @@
 
 const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+const AUTOFOCUSABLE = `${FOCUSABLE}, area[href], [tabindex], [contenteditable]:not([contenteditable="false"])`
 
 function readStyle(el: HTMLElement): { style: Pick<CSSStyleDeclaration, 'display' | 'visibility'> | undefined; computed: boolean } {
   const view = el.ownerDocument?.defaultView
@@ -37,15 +38,39 @@ function isVisible(el: HTMLElement, root: HTMLElement): boolean {
   return hasComputed ? true : el.offsetParent !== null || el.style?.position === 'fixed'
 }
 
-function focusables(root: HTMLElement): HTMLElement[] {
-  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((el) => isVisible(el, root) || el === document.activeElement)
+function isNativeDisabled(el: HTMLElement): boolean {
+  return (el as HTMLButtonElement).disabled === true || Boolean(el.hasAttribute?.('disabled')) || Boolean(el.matches?.(':disabled'))
 }
 
-/** 优先带 data-autofocus 的元素，没有就第一个能聚焦的 */
+function isDisabled(el: HTMLElement): boolean {
+  return isNativeDisabled(el) || el.getAttribute?.('aria-disabled') === 'true'
+}
+
+function canAutofocus(el: HTMLElement, root: HTMLElement): boolean {
+  if (isDisabled(el) || !isVisible(el, root)) return false
+  if (typeof HTMLElement !== 'undefined' && el instanceof HTMLElement) return el.matches(AUTOFOCUSABLE)
+  return true
+}
+
+function focusables(root: HTMLElement): HTMLElement[] {
+  return [...root.querySelectorAll<HTMLElement>(FOCUSABLE)].filter(
+    (el) => !isNativeDisabled(el) && (isVisible(el, root) || el === document.activeElement),
+  )
+}
+
+/** 优先带 data-autofocus 且可聚焦的元素，没有就第一个能聚焦的，再兜底到容器本身 */
 export function focusFirst(root: HTMLElement): void {
-  const auto = root.querySelector<HTMLElement>('[data-autofocus]')
-  const target = (auto && isVisible(auto, root) ? auto : null) ?? focusables(root)[0] ?? root
-  target.focus({ preventScroll: true })
+  const auto = root.querySelector<HTMLElement>('[data-autofocus]:not(:disabled):not([aria-disabled="true"])')
+  const candidates = [auto && canAutofocus(auto, root) ? auto : null, ...focusables(root), root]
+  const realDom = typeof HTMLElement !== 'undefined' && root instanceof HTMLElement
+  const prev = realDom ? document.activeElement : null
+  const tried = new Set<HTMLElement>()
+  for (const el of candidates) {
+    if (!el || tried.has(el)) continue
+    tried.add(el)
+    el.focus({ preventScroll: true })
+    if (!realDom || el.contains(document.activeElement) || (document.activeElement !== prev && root.contains(document.activeElement))) return
+  }
 }
 
 /** 在 keydown 里调用：Tab / Shift+Tab 到头时绕回另一端 */

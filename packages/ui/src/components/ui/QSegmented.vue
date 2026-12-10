@@ -14,6 +14,7 @@ const root = ref<HTMLElement | null>(null)
 const indicator = ref<{ x: number; w: number } | null>(null)
 const animate = ref(false)
 let observer: ResizeObserver | null = null
+let pendingFocusValue: string | null = null
 
 const selected = () => root.value?.querySelector<HTMLElement>('[aria-selected="true"]')
 
@@ -22,14 +23,19 @@ function measure() {
   indicator.value = el ? { x: el.offsetLeft, w: el.offsetWidth } : null
 }
 
-// 窄屏上选项横向滚动时，把新选中的那一项滚进来
+// 窄屏上选项横向滚动时，把新选中的那一项滚进来；键盘切标签等新值真正落定再移焦点（兼容路由异步更新）
 watch(
   () => props.modelValue,
-  () =>
+  (val) => {
+    const shouldFocus = pendingFocusValue === val
+    pendingFocusValue = null
     void nextTick(() => {
       measure()
-      selected()?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
-    }),
+      const el = selected()
+      el?.scrollIntoView?.({ block: 'nearest', inline: 'nearest', behavior: 'smooth' })
+      if (shouldFocus) el?.focus()
+    })
+  },
 )
 onMounted(() => {
   measure()
@@ -41,19 +47,44 @@ onMounted(() => {
 })
 onBeforeUnmount(() => observer?.disconnect())
 
+function select(value: string) {
+  pendingFocusValue = null
+  emit('update:modelValue', value)
+}
+
+function onFocusout(e: FocusEvent) {
+  if (!root.value?.contains(e.relatedTarget as Node | null)) pendingFocusValue = null
+}
+
 function onKeydown(e: KeyboardEvent) {
-  if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+  if (!props.options.length) return
+  let nextIdx: number
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    const i = props.options.findIndex((o) => o.value === props.modelValue)
+    const base = i < 0 ? 0 : i
+    nextIdx = (base + (e.key === 'ArrowRight' ? 1 : -1) + props.options.length) % props.options.length
+  } else if (e.key === 'Home') {
+    nextIdx = 0
+  } else if (e.key === 'End') {
+    nextIdx = props.options.length - 1
+  } else {
+    return
+  }
   e.preventDefault()
-  const i = props.options.findIndex((o) => o.value === props.modelValue)
-  const next = props.options[(i + (e.key === 'ArrowRight' ? 1 : -1) + props.options.length) % props.options.length]!
+  const next = props.options[nextIdx]!
+  if (next.value === props.modelValue) {
+    pendingFocusValue = null
+    selected()?.focus()
+    return
+  }
+  pendingFocusValue = next.value
   emit('update:modelValue', next.value)
-  void nextTick(() => root.value?.querySelector<HTMLElement>('[aria-selected="true"]')?.focus())
 }
 </script>
 
 <template>
   <div class="-mx-1 overflow-x-auto px-1 pb-1 [scrollbar-width:none]">
-    <div ref="root" role="tablist" :aria-label="label" class="relative inline-flex gap-0.5 rounded-full bg-surface-muted p-1" @keydown="onKeydown">
+    <div ref="root" role="tablist" :aria-label="label" class="relative inline-flex gap-0.5 rounded-full bg-surface-muted p-1" @keydown="onKeydown" @focusout="onFocusout">
       <span
         v-if="indicator"
         class="pointer-events-none absolute top-1 bottom-1 left-0 rounded-full bg-surface shadow-[0_1px_2px_rgb(0_0_0/0.06),0_2px_8px_-2px_rgb(0_0_0/0.08)]"
@@ -70,7 +101,7 @@ function onKeydown(e: KeyboardEvent) {
         :tabindex="modelValue === o.value ? 0 : -1"
         class="relative flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 text-sm whitespace-nowrap transition-colors duration-(--qb-duration) pointer-coarse:h-11 pointer-coarse:min-w-11"
         :class="modelValue === o.value ? 'font-medium text-fg' : 'text-fg-muted hover:text-fg'"
-        @click="emit('update:modelValue', o.value)"
+        @click="select(o.value)"
       >
         <component :is="o.icon" v-if="o.icon" class="size-4" aria-hidden="true" />
         {{ o.label }}

@@ -10,6 +10,7 @@ const error = ref<string | null>(null)
 const loading = ref(false)
 const updatedAt = ref(0)
 let inflight: Promise<void> | null = null
+let queued: { gen: number; promise: Promise<void>; resolve: () => void } | null = null
 let generation = 0
 
 /** 登出或 401 时清掉全局快照，防止重新登录前短时间内闪现旧会话数据或在途请求回写 */
@@ -20,13 +21,17 @@ export function resetStatus(): void {
   loading.value = false
   updatedAt.value = 0
   inflight = null
+  if (queued) {
+    const q = queued
+    queued = null
+    q.resolve()
+  }
 }
 
-async function refresh(): Promise<void> {
-  if (inflight) return inflight
+function runFetch(): Promise<void> {
   const myGen = generation
   loading.value = true
-  let req: Promise<void>
+  let req!: Promise<void>
   req = api
     .status()
     .then((s) => {
@@ -40,13 +45,30 @@ async function refresh(): Promise<void> {
       error.value = e.message
     })
     .finally(() => {
-      if (inflight === req) {
-        loading.value = false
+      if (inflight !== req) return
+      if (queued && queued.gen === generation) {
+        const q = queued
+        queued = null
+        // 同步交接 inflight，既确保写操作后的刷新不被在途旧请求吞掉，也不留并发空窗
+        void runFetch().then(q.resolve)
+      } else {
         inflight = null
+        loading.value = false
       }
     })
   inflight = req
   return req
+}
+
+function refresh(): Promise<void> {
+  if (!inflight) return runFetch()
+  if (queued) return queued.promise
+  let resolve!: () => void
+  const promise = new Promise<void>((r) => {
+    resolve = r
+  })
+  queued = { gen: generation, promise, resolve }
+  return promise
 }
 
 /**

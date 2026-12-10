@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { reactive, ref } from 'vue'
 import type { JsonSchema } from '../api/types.js'
 import {
   blankValue,
@@ -214,6 +215,30 @@ describe('新加一项的初始值', () => {
     expect(blankValue({ type: 'number' })).toBeUndefined()
     expect(blankValue({ type: 'number', default: 5 })).toBe(5)
   })
+
+  it('Vue ref / reactive 包裹的 schema 含嵌套对象和数组默认值时，不会抛 DataCloneError 且返回独立深拷贝', () => {
+    const schemaRef = ref<JsonSchema>({
+      type: 'object',
+      properties: {
+        tags: { type: 'array', default: ['a', 'b'] },
+        meta: { type: 'object', default: { nested: { count: 1 }, list: [{ id: 'x' }] } },
+      },
+    })
+    const fromRef = initialValue(schemaRef.value) as { tags: string[]; meta: { nested: { count: number }; list: Array<{ id: string }> } }
+    expect(fromRef).toEqual({ tags: ['a', 'b'], meta: { nested: { count: 1 }, list: [{ id: 'x' }] } })
+    fromRef.tags.push('c')
+    fromRef.meta.nested.count = 99
+    fromRef.meta.list[0]!.id = 'y'
+    expect(schemaRef.value.properties!.tags!.default).toEqual(['a', 'b'])
+    expect(schemaRef.value.properties!.meta!.default).toEqual({ nested: { count: 1 }, list: [{ id: 'x' }] })
+
+    const innerReactive = reactive({ items: reactive([{ k: 1 }]) })
+    const reactiveSchema = reactive<JsonSchema>({ type: 'object', default: { sub: innerReactive } })
+    const fromBlank = blankValue(reactiveSchema) as { sub: { items: Array<{ k: number }> } }
+    expect(fromBlank).toEqual({ sub: { items: [{ k: 1 }] } })
+    fromBlank.sub.items[0]!.k = 42
+    expect(innerReactive.items[0]!.k).toBe(1)
+  })
 })
 
 describe('映射（键值对）', () => {
@@ -249,12 +274,15 @@ describe('映射（键值对）', () => {
     expect(Object.getPrototypeOf(value)).toBe(Object.prototype)
   })
 
-  it('值的 schema：给了就用；true 时按字符串编辑，已有的非字符串值退回 JSON', () => {
+  it('值的 schema：给了就用；true 时按字符串编辑，已有的非字符串值退回 JSON，keepJson=true 时清空也保持 JSON', () => {
     const vs: JsonSchema = { type: 'number' }
     expect(mapValueSchema({ additionalProperties: vs }, 'x')).toBe(vs)
+    expect(mapValueSchema({ additionalProperties: vs }, undefined, true)).toBe(vs)
     expect(mapValueSchema({ additionalProperties: true }, 'x')).toEqual({ type: 'string' })
     expect(mapValueSchema({ additionalProperties: true }, undefined)).toEqual({ type: 'string' })
     expect(fieldKind(mapValueSchema({ additionalProperties: true }, 3))).toBe('json')
+    expect(fieldKind(mapValueSchema({ additionalProperties: true }, undefined, true))).toBe('json')
+    expect(fieldKind(mapValueSchema({ additionalProperties: true }, 'x', true))).toBe('json')
   })
 })
 

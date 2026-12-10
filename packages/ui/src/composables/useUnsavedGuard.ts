@@ -8,6 +8,16 @@ import { onBeforeRouteLeave, onBeforeRouteUpdate } from 'vue-router'
 import { useConfirm } from './useConfirm.js'
 
 const KEY: InjectionKey<Set<() => boolean>> = Symbol('unsaved')
+const activeChecks = new Set<Set<() => boolean>>()
+let bypassDepth = 0
+
+const LEAVE_CONFIRM = {
+  title: '有修改还没保存',
+  message: '离开后这些修改会丢掉。',
+  confirmText: '不保存，离开',
+  cancelText: '留下',
+  danger: true,
+} as const
 
 export interface WatchQueryConfig {
   key: string
@@ -28,12 +38,13 @@ export function provideUnsavedGuard(ownCheck?: () => boolean, options?: UnsavedG
 export function provideUnsavedGuard(ownCheck?: () => boolean, options?: UnsavedGuardOptions): void {
   const checks = new Set<() => boolean>(ownCheck ? [ownCheck] : [])
   provide(KEY, checks)
+  activeChecks.add(checks)
   const confirm = useConfirm()
   const dirty = () => [...checks].some((c) => c())
 
   async function guard(): Promise<boolean> {
-    if (!dirty()) return true
-    const ok = await confirm({ title: '有修改还没保存', message: '离开后这些修改会丢掉。', confirmText: '不保存，离开', cancelText: '留下', danger: true })
+    if (bypassDepth > 0 || !dirty()) return true
+    const ok = await confirm(LEAVE_CONFIRM)
     return !!ok
   }
   onBeforeRouteLeave(guard)
@@ -55,7 +66,30 @@ export function provideUnsavedGuard(ownCheck?: () => boolean, options?: UnsavedG
     e.returnValue = ''
   }
   onMounted(() => window.addEventListener('beforeunload', onBeforeUnload))
-  onBeforeUnmount(() => window.removeEventListener('beforeunload', onBeforeUnload))
+  onBeforeUnmount(() => {
+    activeChecks.delete(checks)
+    window.removeEventListener('beforeunload', onBeforeUnload)
+  })
+}
+
+/** 离开前主动确认未保存修改（用于退出登录等需在清空登录态前拦截的场景） */
+export async function confirmUnsavedLeave(): Promise<boolean> {
+  if (bypassDepth > 0) return true
+  const anyDirty = [...activeChecks].some((checks) => [...checks].some((c) => c()))
+  if (!anyDirty) return true
+  const confirm = useConfirm()
+  const ok = await confirm(LEAVE_CONFIRM)
+  return !!ok
+}
+
+/** 在回调期间跳过未保存拦截（用于 401 强制跳转登录页或已确认的退出登录） */
+export async function bypassUnsavedGuard<T>(fn: () => Promise<T> | T): Promise<T> {
+  bypassDepth += 1
+  try {
+    return await fn()
+  } finally {
+    bypassDepth -= 1
+  }
 }
 
 /** 卡片里调：dirty 返回 true 表示有没保存的修改。不在守卫下面（别的页面复用这张卡片）时什么也不做 */

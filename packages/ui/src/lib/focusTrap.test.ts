@@ -8,6 +8,7 @@ interface StubElOptions {
   parentElement?: HTMLElement | null
   hidden?: boolean
   inert?: boolean
+  disabled?: boolean
   attrs?: Record<string, string>
   computed?: { display?: string; visibility?: string; position?: string }
 }
@@ -15,12 +16,16 @@ interface StubElOptions {
 function makeEl(focusFn: ReturnType<typeof vi.fn> | StubElOptions = vi.fn(), position = 0) {
   const opts: StubElOptions = typeof focusFn === 'function' ? { focus: focusFn, position } : focusFn
   const attrs = opts.attrs ?? {}
+  const disabled = opts.disabled ?? 'disabled' in attrs
   return {
     offsetParent: 'offsetParent' in opts ? opts.offsetParent : {},
     parentElement: opts.parentElement ?? null,
     hidden: opts.hidden ?? false,
     inert: opts.inert ?? false,
-    hasAttribute: (name: string) => name in attrs,
+    disabled,
+    hasAttribute: (name: string) => (name === 'disabled' ? disabled : name in attrs),
+    getAttribute: (name: string) => attrs[name] ?? null,
+    matches: (sel: string) => (sel.includes(':disabled') ? disabled : false),
     focus: opts.focus ?? vi.fn(),
     compareDocumentPosition: vi.fn(() => opts.position ?? 0),
     __computed: opts.computed,
@@ -181,5 +186,40 @@ describe('trapTab', () => {
     const back = makeEvent(true)
     trapTab(back.event, root)
     expect(overrideFocus).toHaveBeenCalledTimes(1)
+  })
+
+  it('data-autofocus 落在 disabled 或 aria-disabled="true" 元素上时回退到下一个可用控件或容器', () => {
+    const disabledFocus = vi.fn()
+    const ariaDisabledFocus = vi.fn()
+    const cancelFocus = vi.fn()
+    const rootFocus = vi.fn()
+
+    const root = makeEl({ focus: rootFocus, computed: { display: 'block', visibility: 'visible' } })
+    const disabledBtn = makeEl({ focus: disabledFocus, disabled: true, parentElement: root })
+    const ariaDisabledLink = makeEl({ focus: ariaDisabledFocus, attrs: { 'aria-disabled': 'true' }, parentElement: root })
+    const cancelBtn = makeEl({ focus: cancelFocus, parentElement: root })
+
+    vi.stubGlobal('Node', { DOCUMENT_POSITION_PRECEDING: 2 })
+    vi.stubGlobal('document', { activeElement: null })
+
+    // disabled 的 data-autofocus 回退到取消按钮
+    Object.assign(root, {
+      querySelector: () => disabledBtn,
+      querySelectorAll: () => [disabledBtn, cancelBtn],
+      contains: (el: unknown) => el === disabledBtn || el === cancelBtn || el === root,
+    })
+    focusFirst(root)
+    expect(disabledFocus).not.toHaveBeenCalled()
+    expect(cancelFocus).toHaveBeenCalledTimes(1)
+
+    // aria-disabled="true" 的 data-autofocus 且没有可用控件时回退到容器本身
+    Object.assign(root, {
+      querySelector: () => ariaDisabledLink,
+      querySelectorAll: () => [disabledBtn],
+      contains: (el: unknown) => el === ariaDisabledLink || el === disabledBtn || el === root,
+    })
+    focusFirst(root)
+    expect(ariaDisabledFocus).not.toHaveBeenCalled()
+    expect(rootFocus).toHaveBeenCalledTimes(1)
   })
 })

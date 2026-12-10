@@ -39,19 +39,32 @@ function decimals(n: number): number {
   return s.split('.')[1]?.length ?? 0
 }
 
-/** 加减一步并夹在范围里；按两边的小数位取整，免得 0.1 + 0.2 显示成 0.30000000000000004 */
+/** 加减一步并夹在范围里；整数模式从小数草稿步进时对齐到邻近整数，浮点模式按两边的小数位取整，免得 0.1 + 0.2 显示成 0.30000000000000004 */
 export function stepNumber(value: number, delta: number, rules: NumberRules = {}): number {
-  const places = Math.min(10, Math.max(decimals(value), decimals(delta)))
-  let next = Number((value + delta).toFixed(places))
-  if (rules.min !== undefined) next = Math.max(rules.min, next)
-  if (rules.max !== undefined) next = Math.min(rules.max, next)
+  let next: number
+  if (rules.integer) {
+    const step = delta === 0 ? 0 : Math.max(1, Math.round(Math.abs(delta)))
+    next = delta > 0 ? Math.floor(value) + step : delta < 0 ? Math.ceil(value) - step : Math.round(value)
+  } else {
+    const places = Math.min(10, Math.max(decimals(value), decimals(delta)))
+    next = Number((value + delta).toFixed(places))
+  }
+  const min = rules.min !== undefined && rules.integer ? Math.ceil(rules.min) : rules.min
+  const max = rules.max !== undefined && rules.integer ? Math.floor(rules.max) : rules.max
+  if (min !== undefined) next = Math.max(min, next)
+  if (max !== undefined) next = Math.min(max, next)
+  if (next === 0) next = 0
   return next
 }
 
 /** 空着的时候按加减从哪个数开始：有默认值用默认值，没有用 0，都夹在范围里 */
 export function stepBase(fallback: number | undefined, rules: NumberRules = {}): number {
   let base = fallback ?? 0
-  if (rules.min !== undefined) base = Math.max(rules.min, base)
-  if (rules.max !== undefined) base = Math.min(rules.max, base)
+  if (rules.integer) base = Math.round(base)
+  const min = rules.min !== undefined && rules.integer ? Math.ceil(rules.min) : rules.min
+  const max = rules.max !== undefined && rules.integer ? Math.floor(rules.max) : rules.max
+  if (min !== undefined) base = Math.max(min, base)
+  if (max !== undefined) base = Math.min(max, base)
+  if (base === 0) base = 0
   return base
 }

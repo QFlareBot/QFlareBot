@@ -237,6 +237,9 @@ export async function handlePatchPlugin(name: string, request: Request, scope: R
   }
   const groups = 'groups' in patch ? normalizeGroups(patch.groups) : null
   if (groups === undefined) return error('groups 格式错误：应为 null 或 { mode: "allow" | "deny", ids: string[] }', 400)
+  if ('priority' in patch && (typeof patch.priority !== 'number' || !Number.isInteger(patch.priority))) {
+    return error('priority 格式错误：应为整数', 400)
+  }
   const state: PluginState = { enabled: true, ...current.plugins[name] }
   if (typeof patch.enabled === 'boolean') state.enabled = patch.enabled
   if ('config' in patch) state.config = patch.config

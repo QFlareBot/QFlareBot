@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { provideUnsavedGuard } from './useUnsavedGuard.js'
+import { bypassUnsavedGuard, confirmUnsavedLeave, provideUnsavedGuard } from './useUnsavedGuard.js'
 
 const hooks = vi.hoisted(() => ({
   mounted: [] as Array<() => void>,
@@ -24,6 +24,7 @@ beforeEach(() => {
   vi.stubGlobal('window', new EventTarget())
 })
 afterEach(() => {
+  hooks.unmounted.forEach((fn) => fn())
   vi.unstubAllGlobals()
 })
 
@@ -101,5 +102,57 @@ describe('页面自身草稿守卫', () => {
     dirty = true
     hooks.unmounted.forEach((fn) => fn())
     expect(unload()).toBe(false)
+  })
+
+  it('confirmUnsavedLeave 在干净或无守卫时直接放行，有未保存修改时弹一次确认并在卸载后失效', async () => {
+    expect(await confirmUnsavedLeave()).toBe(true)
+    expect(hooks.confirm).not.toHaveBeenCalled()
+
+    let dirty = false
+    provideUnsavedGuard(() => dirty)
+    expect(await confirmUnsavedLeave()).toBe(true)
+    expect(hooks.confirm).not.toHaveBeenCalled()
+
+    dirty = true
+    hooks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+    expect(await confirmUnsavedLeave()).toBe(false)
+    expect(await confirmUnsavedLeave()).toBe(true)
+    expect(hooks.confirm).toHaveBeenCalledTimes(2)
+
+    hooks.unmounted.forEach((fn) => fn())
+    expect(await confirmUnsavedLeave()).toBe(true)
+    expect(hooks.confirm).toHaveBeenCalledTimes(2)
+  })
+
+  it('bypassUnsavedGuard 在回调期间跳过拦截，支持嵌套并在抛错后恢复拦截', async () => {
+    provideUnsavedGuard(() => true, { watchQuery: 'section' })
+    const leave = hooks.leave.mock.calls[0]![0]
+    const update = hooks.update.mock.calls[0]![0]
+    hooks.confirm.mockResolvedValue(false)
+
+    await bypassUnsavedGuard(async () => {
+      expect(await leave()).toBe(true)
+      expect(await update({ path: '/settings', query: { section: 'runtime' } }, { path: '/settings', query: { section: 'bot' } })).toBe(true)
+      expect(await confirmUnsavedLeave()).toBe(true)
+      await bypassUnsavedGuard(async () => {
+        expect(await leave()).toBe(true)
+      })
+      // 内层结束后外层仍在生效
+      expect(await leave()).toBe(true)
+    })
+    expect(hooks.confirm).not.toHaveBeenCalled()
+
+    // 离开 bypass 后恢复拦截
+    expect(await leave()).toBe(false)
+    expect(hooks.confirm).toHaveBeenCalledTimes(1)
+
+    // 回调抛错时也必须恢复拦截
+    await expect(
+      bypassUnsavedGuard(async () => {
+        throw new Error('nav failed')
+      }),
+    ).rejects.toThrow('nav failed')
+    expect(await leave()).toBe(false)
+    expect(hooks.confirm).toHaveBeenCalledTimes(2)
   })
 })

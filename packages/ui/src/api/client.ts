@@ -54,16 +54,21 @@ let memoryToken: string | null = null
 export const session = {
   get: (): string | null => {
     try {
-      return localStorage.getItem(SESSION_KEY)
+      return localStorage.getItem(SESSION_KEY) ?? memoryToken
     } catch {
       return memoryToken
     }
   },
   set: (token: string): void => {
-    memoryToken = token
     try {
       localStorage.setItem(SESSION_KEY, token)
-    } catch {}
+      memoryToken = null
+    } catch {
+      memoryToken = token
+      try {
+        localStorage.removeItem(SESSION_KEY)
+      } catch {}
+    }
   },
   clear: (): void => {
     memoryToken = null
@@ -74,15 +79,15 @@ export const session = {
 }
 
 let onUnauthorized: (() => void) | null = null
-export function setUnauthorizedHandler(handler: () => void): void {
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorized = handler
 }
 
 /** keepalive：页面关闭时发出的请求也要送达（sendBeacon 带不了 authorization 头） */
 async function request<T>(method: string, path: string, body?: unknown, init: { keepalive?: boolean } = {}): Promise<T> {
   const headers: Record<string, string> = {}
-  const token = session.get()
-  if (token) headers.authorization = `Bearer ${token}`
+  const sentToken = session.get()
+  if (sentToken) headers.authorization = `Bearer ${sentToken}`
   if (body !== undefined) headers['content-type'] = 'application/json'
 
   const res = await fetch(`/admin${path}`, {
@@ -92,7 +97,7 @@ async function request<T>(method: string, path: string, body?: unknown, init: { 
     ...(init.keepalive ? { keepalive: true } : {}),
   })
   const data = (await res.json().catch(() => ({}))) as { ok?: boolean; error?: string; fields?: FieldError[]; code?: string }
-  if (res.status === 401 && path !== '/login') {
+  if (res.status === 401 && path !== '/login' && session.get() === sentToken) {
     session.clear()
     onUnauthorized?.()
   }

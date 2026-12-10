@@ -45,16 +45,24 @@ const publicUrlError = computed(() => (publicUrlTouched.value && normalized.valu
 
 async function savePrefixes() {
   if (!loaded.value) return
-  const list = prefixes.value.split(/\s+/).filter(Boolean)
-  if (await save({ commandPrefixes: list })) prefixes.value = savedPrefixes.value = list.join(' ')
+  const draft = prefixes.value
+  const list = draft.split(/\s+/).filter(Boolean)
+  const next = list.join(' ')
+  if (await save({ commandPrefixes: list })) {
+    savedPrefixes.value = next
+    if (prefixes.value === draft) prefixes.value = next
+  }
 }
 
 async function savePublicUrl() {
   if (!loaded.value) return
   publicUrlTouched.value = true
-  if (normalized.value === null) return
-  if (await save({ publicUrl: normalized.value || null })) {
-    publicUrl.value = savedPublicUrl.value = normalized.value
+  const draft = publicUrl.value
+  const next = normalized.value
+  if (next === null) return
+  if (await save({ publicUrl: next || null })) {
+    savedPublicUrl.value = next
+    if (publicUrl.value === draft) publicUrl.value = next
     publicUrlTouched.value = false
   }
 }

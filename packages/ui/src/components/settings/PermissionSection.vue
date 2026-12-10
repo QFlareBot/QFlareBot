@@ -48,10 +48,13 @@ function undo() {
 
 async function submit() {
   if (!loaded.value) return
-  const nextReply = denyReply.value.trim()
-  if (await save({ admins: admins.value, permissionDeniedReply: nextReply || undefined })) {
-    savedAdmins.value = [...admins.value]
-    denyReply.value = savedDenyReply.value = nextReply
+  const nextAdmins = [...admins.value]
+  const draftReply = denyReply.value
+  const nextReply = draftReply.trim()
+  if (await save({ admins: nextAdmins, permissionDeniedReply: nextReply || undefined })) {
+    savedAdmins.value = nextAdmins
+    savedDenyReply.value = nextReply
+    if (denyReply.value === draftReply) denyReply.value = nextReply
   }
 }
 </script>

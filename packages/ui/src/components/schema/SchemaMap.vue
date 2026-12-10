@@ -20,9 +20,12 @@ interface Row {
   key: string
   value: unknown
   seed?: unknown
+  /** additionalProperties: true 时，非字符串行锁定为 JSON 文本框，避免清空草稿时翻回 string 卸载输入框 */
+  json?: boolean
 }
+const isNonString = (v: unknown) => v !== undefined && typeof v !== 'string'
 let seq = 0
-const toRows = (v: unknown): Row[] => Object.entries(asRecord(v)).map(([key, value]) => ({ id: ++seq, key, value }))
+const toRows = (v: unknown): Row[] => Object.entries(asRecord(v)).map(([key, value]) => ({ id: ++seq, key, value, json: isNonString(value) }))
 
 const rows = ref<Row[]>(toRows(props.modelValue))
 let sent: unknown = toRaw(props.modelValue)
@@ -45,14 +48,14 @@ function sync() {
   emit('update:modelValue', result.value.value)
 }
 
-const valueSchema = (r: Row) => mapValueSchema(props.schema, r.value)
+const valueSchema = (r: Row) => mapValueSchema(props.schema, r.value, r.json)
 const rowId = (r: Row) => `${props.id}-r${r.id}`
 /** 值是单个输入框时和键并排放；是一组（对象、列表、多行）时放到键下面，整行套一张卡片 */
 const inline = (r: Row) => ['string', 'number', 'boolean', 'enum', 'const', 'secret'].includes(fieldKind(valueSchema(r)))
 
 async function add() {
   const seed = blankValue(mapValueSchema(props.schema, undefined))
-  const row: Row = { id: ++seq, key: '', value: seed, seed }
+  const row: Row = { id: ++seq, key: '', value: seed, seed, json: isNonString(seed) }
   rows.value.push(row)
   await nextTick()
   document.getElementById(`${rowId(row)}-key`)?.focus()
@@ -63,6 +66,7 @@ function remove(i: number) {
 }
 function update(r: Row, patch: Partial<Pick<Row, 'key' | 'value'>>) {
   Object.assign(r, patch)
+  if ('value' in patch && isNonString(patch.value)) r.json = true
   sync()
 }
 </script>
@@ -87,7 +91,7 @@ function update(r: Row, patch: Partial<Pick<Row, 'key' | 'value'>>) {
               :schema="valueSchema(r)"
               :model-value="r.value"
               :path="r.key.trim() ? joinPath(path, r.key.trim()) : path"
-              :id="rowId(r)"
+              :id="`${rowId(r)}-val`"
               :label="`${r.key.trim() || `第 ${i + 1} 项`} 的值`"
               :errors="errors"
               @update:model-value="update(r, { value: $event })"

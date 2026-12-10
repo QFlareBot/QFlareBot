@@ -6,6 +6,7 @@ import { useRouter } from 'vue-router'
 import { useAuth } from '../../composables/useAuth.js'
 import { useStatus } from '../../composables/useStatus.js'
 import { themeToggleLabel, useTheme } from '../../composables/useTheme.js'
+import { bypassUnsavedGuard, confirmUnsavedLeave } from '../../composables/useUnsavedGuard.js'
 import BrandMark from '../BrandMark.vue'
 import FrameworkVersionButton from './FrameworkVersionButton.vue'
 import NavList from './NavList.vue'
@@ -27,10 +28,19 @@ const bot = computed(() =>
       : { dot: 'bg-warning', label: '尚未配置机器人', title: undefined },
 )
 
-function onLogout() {
-  logout()
+let loggingOut = false
+async function onLogout() {
+  if (loggingOut) return
+  loggingOut = true
   emit('navigate')
-  void router.replace('/login')
+  try {
+    if (!(await confirmUnsavedLeave())) return
+    if (router.currentRoute.value.path === '/login') return
+    logout()
+    await bypassUnsavedGuard(() => router.replace('/login'))
+  } finally {
+    loggingOut = false
+  }
 }
 
 const iconButton =

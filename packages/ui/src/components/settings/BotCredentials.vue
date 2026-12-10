@@ -21,7 +21,7 @@ const error = ref('')
 const saving = ref(false)
 const fromSecret = computed(() => status.value?.bot?.source === 'secret')
 const savedAppId = computed(() => status.value?.bot?.appId ?? '')
-const dirty = computed(() => !fromSecret.value && (secret.value.trim() !== '' || appId.value.trim() !== savedAppId.value))
+const dirty = computed(() => !!status.value && !fromSecret.value && (secret.value.trim() !== '' || appId.value.trim() !== savedAppId.value))
 trackUnsaved(() => dirty.value)
 
 // 切换、扫码新建之后当前机器人变了：没在填新凭证就跟着换

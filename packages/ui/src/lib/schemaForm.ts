@@ -2,6 +2,7 @@
  * SchemaForm 里不依赖 Vue 的那部分：字段怎么渲染（kind）、路径、不可变更新、下拉取值映射、
  * JSON 文本框解析、映射（键值对）的校验、密钥占位。拆出来是为了能单测。
  */
+import { toRaw } from 'vue'
 import type { JsonSchema } from '../api/types.js'
 
 /** 与运行时校验同一个比较（configSchema.ts 用 Array.prototype.includes，即 SameValueZero） */
@@ -90,9 +91,10 @@ export const isGroupKind = (k: FieldKind) => k === 'object' || k === 'object[]' 
  * 映射里「值」的 schema。additionalProperties: true 时按字符串编辑；
  * 但已有的值不是字符串的，退回 JSON，免得存一次就把数字、对象改成了字符串。
  */
-export function mapValueSchema(s: JsonSchema, value: unknown): JsonSchema {
+export function mapValueSchema(s: JsonSchema, value: unknown, keepJson = false): JsonSchema {
   const extra = s.additionalProperties
   if (extra && typeof extra === 'object') return extra
+  if (keepJson) return {}
   return value === undefined || typeof value === 'string' ? { type: 'string' } : {}
 }
 
@@ -175,10 +177,23 @@ export function removeAt<T>(list: readonly T[], index: number): T[] {
   return list.filter((_, i) => i !== index)
 }
 
+/** 递归剥掉 Vue 响应式代理：configSchema 存在 ref 里时 default 可能是 Proxy，直接 structuredClone 会抛 DataCloneError */
+function unwrapRaw(value: unknown): unknown {
+  const raw = toRaw(value)
+  if (Array.isArray(raw)) return raw.map(unwrapRaw)
+  if (raw && typeof raw === 'object') {
+    const proto = Object.getPrototypeOf(raw)
+    if (proto === Object.prototype || proto === null) {
+      return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, unwrapRaw(v)]))
+    }
+  }
+  return raw
+}
+
 /** 新加一项的初始值：带上 schema 里声明的默认值，免得界面上显示的是默认值、存进去却是空 */
 export function initialValue(s: JsonSchema | undefined): unknown {
   if (!s) return undefined
-  if (s.default !== undefined) return structuredClone(s.default)
+  if (s.default !== undefined) return structuredClone(unwrapRaw(s.default))
   if (!isObjectSchema(s) || !s.properties) return undefined
   const out: Record<string, unknown> = {}
   for (const [key, child] of Object.entries(s.properties)) {

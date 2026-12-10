@@ -49,9 +49,10 @@ function sync() {
 }
 
 async function focusRow(i: number) {
+  const row = rows.value[Math.max(0, Math.min(i, rows.value.length - 1))]
+  if (!row) return
   await nextTick()
-  const inputs = root.value?.querySelectorAll<HTMLInputElement>('input')
-  const el = inputs?.[Math.max(0, Math.min(i, inputs.length - 1))]
+  const el = root.value?.querySelector<HTMLInputElement>(`[data-row-key="${row.key}"] input`)
   el?.focus()
   el?.setSelectionRange(el.value.length, el.value.length)
 }
@@ -94,7 +95,7 @@ function onPaste(e: ClipboardEvent, i: number) {
 <template>
   <div ref="root" class="flex flex-col gap-2 pointer-coarse:gap-3">
     <TransitionGroup name="list" tag="div" class="flex flex-col gap-2 pointer-coarse:gap-3">
-      <div v-for="(r, i) in rows" :key="r.key" class="flex items-center gap-1.5 pointer-coarse:gap-2">
+      <div v-for="(r, i) in rows" :key="r.key" :data-row-key="r.key" class="flex items-center gap-1.5 pointer-coarse:gap-2">
         <QInput
           v-model="r.value"
           :id="i === 0 ? id : undefined"
