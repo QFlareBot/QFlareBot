@@ -11,7 +11,9 @@
  */
 
 /** 这些关键字之后的标识符是表名 */
-const TABLE_KEYWORDS = new Set(['FROM', 'JOIN', 'INTO', 'UPDATE', 'TABLE'])
+const TABLE_KEYWORDS = new Set(['FROM', 'JOIN', 'INTO', 'UPDATE', 'TABLE', 'REFERENCES'])
+/** SQLite 内置只读 JSON 表值函数：在只读 FROM/JOIN 表位带 `(` 调用时不访问其他表（`pragma_*` 一律不放行） */
+const JSON_TABLE_FUNCTIONS = new Set(['JSON_EACH', 'JSON_TREE'])
 /**
  * 这些关键字之后是同一命名空间下的索引 / 视图 / 触发器名——但只在 DDL 里算：VIEW、TRIGGER 在 SQLite 里
  * 还能当列名用（`SELECT view FROM {t}`），所以只认紧跟在 SCHEMA_LEADS 后面的
@@ -73,23 +75,25 @@ interface ScopeFrame {
   owner: string
   /** 当前层是否正处于 FROM 后的表清单，遇到 WHERE/GROUP/.../)/; 结束 */
   inFrom: boolean
-  /** 当前层的 FROM 表清单是否允许 CTE（只有 SELECT 的只读 FROM 才为 true） */
+  /** 当前层的 FROM 表清单是否允许 CTE 与内置 JSON 表值函数（仅 SELECT 与 UPDATE ... FROM 的只读 FROM 为 true） */
   fromAllowCte: boolean
   /** 刚进入表位置的 `(`（如 `FROM (`），用来区分 `(SELECT ...)` 与 `({a}, {b})` */
   afterFromParen: boolean
   /** 当前层是否处于 SELECT 只读子句 */
   inSelect: boolean
+  /** 当前层是否处于 UPDATE 语句（用于放行 `UPDATE {t} SET ... FROM cte` 的只读 FROM/JOIN） */
+  inUpdate: boolean
 }
 
 interface Stmt {
   /** 上一个有意义的词是表关键字，下一个标识符应当是表名 */
   expectTable: boolean
-  /** 当前期待的表位是否允许 CTE（仅 SELECT 的 FROM / JOIN / 逗号连接为 true，DML/DDL 写目标一律为 false） */
+  /** 当前期待的表位是否允许 CTE 与内置 JSON 表值函数（仅只读 FROM / JOIN / 逗号连接为 true，DML/DDL 写目标一律为 false） */
   allowCte: boolean
   /** CREATE INDEX/TRIGGER 里 `ON` 后面跟的是表名；普通 `JOIN ... ON` 后面是连接条件 */
   onMeansTable: boolean
   sawColumn: boolean
-  /** 本语句内定义的 CTE 名（小写）。只在 SELECT 只读表位放行，写目标绝不豁免 */
+  /** 本语句内定义的 CTE 名（小写）。只在只读 FROM/JOIN 表位放行，写目标绝不豁免 */
   cte: Set<string>
   /** 最近几个记号，用来回看上下文 */
   recent: Token[]
@@ -103,6 +107,7 @@ const newFrame = (owner = ''): ScopeFrame => ({
   fromAllowCte: false,
   afterFromParen: false,
   inSelect: false,
+  inUpdate: false,
 })
 
 const newStmt = (): Stmt => ({
@@ -124,6 +129,26 @@ function isDistinctFrom(recent: Token[]): boolean {
   const n = recent.length
   if (recent[n - 1]?.up !== 'DISTINCT') return false
   return recent[n - 2]?.up === 'IS' || (recent[n - 2]?.up === 'NOT' && recent[n - 3]?.up === 'IS')
+}
+
+/** 跳过空白与注释，返回从 pos 起的下一个有效字符（到末尾返回 ''） */
+function nextSignificantChar(sql: string, pos: number): string {
+  let k = pos
+  while (k < sql.length) {
+    const ch = sql[k]!
+    if (/\s/.test(ch)) {
+      k++
+    } else if (ch === '-' && sql[k + 1] === '-') {
+      const nl = sql.indexOf('\n', k + 2)
+      k = nl < 0 ? sql.length : nl + 1
+    } else if (ch === '/' && sql[k + 1] === '*') {
+      const close = sql.indexOf('*/', k + 2)
+      k = close < 0 ? sql.length : close + 2
+    } else {
+      return ch
+    }
+  }
+  return ''
 }
 
 /**
@@ -193,6 +218,9 @@ export function scopeSql(sql: string, prefix: string): string {
       if (close < 0) fail('SQL 里的 { 没有配对的 }')
       const inner = sql.slice(i + 1, close)
       if (!PLACEHOLDER_NAME.test(inner)) fail(`表名占位 {${inner}} 不合法，只能是字母、数字和下划线`)
+      if (stmt.expectTable && nextSignificantChar(sql, close + 1) === '.') {
+        fail(`不允许带库名限定 {${inner}}.…`)
+      }
       out += prefix + inner
       i = close + 1
       frame().afterFromParen = false
@@ -211,6 +239,14 @@ export function scopeSql(sql: string, prefix: string): string {
       const prev = stmt.recent[stmt.recent.length - 1]
       const cur = frame()
 
+      // 非表位置里紧跟在 `.` 后面的标识符是列名/成员名（如 `t.update`、`t.from`、`t.attach`），不是 SQL 关键字
+      if (prev?.up === '.' && !stmt.expectTable) {
+        out += raw
+        i = j
+        push({ raw, up: '', name: true })
+        continue
+      }
+
       if (BANNED.has(up)) throw new Error(`插件 SQL 不允许使用 ${up}`)
 
       if (cur.afterFromParen) {
@@ -220,6 +256,7 @@ export function scopeSql(sql: string, prefix: string): string {
           cur.inFrom = false
           cur.fromAllowCte = false
           cur.inSelect = up === 'SELECT'
+          cur.inUpdate = false
           stmt.expectTable = false
           stmt.allowCte = false
           out += raw
@@ -230,22 +267,29 @@ export function scopeSql(sql: string, prefix: string): string {
       }
 
       if (stmt.expectTable && !NOISE.has(up)) {
+        const nextChar = nextSignificantChar(sql, j)
+        const isSchemaQualified = nextChar === '.'
         // `UPDATE OR ABORT|FAIL|IGNORE|REPLACE|ROLLBACK {t}`：仅在紧跟 UPDATE 之后放行冲突策略词
         if (
-          (up === 'OR' && prev?.up === 'UPDATE') ||
-          (UPDATE_CONFLICT_ACTIONS.has(up) &&
-            prev?.up === 'OR' &&
-            stmt.recent[stmt.recent.length - 2]?.up === 'UPDATE')
+          !isSchemaQualified &&
+          ((up === 'OR' && prev?.up === 'UPDATE') ||
+            (UPDATE_CONFLICT_ACTIONS.has(up) &&
+              prev?.up === 'OR' &&
+              stmt.recent[stmt.recent.length - 2]?.up === 'UPDATE'))
         ) {
           // 保持 expectTable = true（allowCte = false），继续等待真实表名
         } else {
-          // 表位置上的裸标识符：要么是占位符展开的，要么是插件自己前缀下的
-          // （`ctx.db.table()` 拼出来的旧写法），要么是 SELECT 只读表位置上的 CTE
-          if (
-            !raw.toLowerCase().startsWith(lowerPrefix) &&
-            !(stmt.allowCte && stmt.cte.has(raw.toLowerCase()))
-          ) {
+          // 表位置上的裸标识符：要么是插件自己前缀下的（`ctx.db.table()` 旧写法），
+          // 要么是只读 FROM/JOIN 里的 CTE，要么是带 `(` 调用的内置 JSON 表值函数；
+          // 无论哪一种，后面紧跟 `.` 都是 `schema.table` 库名限定，必须拒绝
+          const isOwnTable = raw.toLowerCase().startsWith(lowerPrefix)
+          const isReadCte = stmt.allowCte && stmt.cte.has(raw.toLowerCase())
+          const isJsonTableFn = stmt.allowCte && JSON_TABLE_FUNCTIONS.has(up) && nextChar === '('
+          if (!isOwnTable && !isReadCte && !isJsonTableFn) {
             fail(`SQL 里出现了不属于本插件的表名 ${raw}`)
+          }
+          if (isSchemaQualified) {
+            fail(`不允许带库名限定 ${raw}.…`)
           }
           stmt.expectTable = false
           stmt.allowCte = false
@@ -254,12 +298,16 @@ export function scopeSql(sql: string, prefix: string): string {
         if (up === 'UPDATE' && UPDATE_NOT_STATEMENT.has(prev?.up ?? '')) {
           stmt.expectTable = false
           stmt.allowCte = false
-        } else if (up === 'FROM' && isDistinctFrom(stmt.recent)) {
+        } else if (
+          up === 'FROM' &&
+          (isDistinctFrom(stmt.recent) ||
+            (stmt.frames.length > 1 && !cur.inSelect && cur.owner !== '' && prev?.up !== 'DELETE'))
+        ) {
           stmt.expectTable = false
           stmt.allowCte = false
         } else {
-          const isReadFrom = up === 'FROM' && prev?.up !== 'DELETE' && cur.inSelect
-          const isReadJoin = up === 'JOIN' && cur.inSelect
+          const isReadFrom = up === 'FROM' && prev?.up !== 'DELETE' && (cur.inSelect || cur.inUpdate)
+          const isReadJoin = up === 'JOIN' && (cur.inSelect || cur.fromAllowCte)
           stmt.expectTable = true
           stmt.allowCte = isReadFrom || isReadJoin
           if (up === 'FROM') {
@@ -268,6 +316,7 @@ export function scopeSql(sql: string, prefix: string): string {
           }
           if (up === 'UPDATE') {
             cur.inSelect = false
+            cur.inUpdate = true
             cur.inFrom = false
             cur.fromAllowCte = false
           }
@@ -293,8 +342,10 @@ export function scopeSql(sql: string, prefix: string): string {
       } else if (!NOISE.has(up)) {
         if (up === 'SELECT') {
           cur.inSelect = true
+          cur.inUpdate = false
         } else if (NON_SELECT_STARTS.has(up)) {
           cur.inSelect = false
+          cur.inUpdate = false
           cur.inFrom = false
           cur.fromAllowCte = false
         }
