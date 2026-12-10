@@ -1,6 +1,7 @@
-import { computed, onScopeDispose, ref } from 'vue'
+import { computed, ref } from 'vue'
 import { api } from '../api/client.js'
 import type { PluginInfo, Status } from '../api/types.js'
+import { usePoller } from './usePoller.js'
 
 const VISIBILITY_COOLDOWN_MS = 5000
 
@@ -54,18 +55,11 @@ async function refresh(): Promise<void> {
  */
 export function useStatus(options: { pollMs?: number } = {}) {
   if (options.pollMs) {
-    const visible = () => document.visibilityState === 'visible'
-    const timer = setInterval(() => {
-      if (visible()) void refresh()
-    }, options.pollMs)
-    const onVisibility = () => {
-      if (visible() && Date.now() - updatedAt.value > VISIBILITY_COOLDOWN_MS) void refresh()
-    }
-    document.addEventListener('visibilitychange', onVisibility)
-    onScopeDispose(() => {
-      clearInterval(timer)
-      document.removeEventListener('visibilitychange', onVisibility)
-    })
+    usePoller(refresh, {
+      intervalMs: options.pollMs,
+      pauseWhenHidden: true,
+      onVisible: () => Date.now() - updatedAt.value > VISIBILITY_COOLDOWN_MS,
+    }).start()
   }
   if (!status.value && !inflight) void refresh()
 

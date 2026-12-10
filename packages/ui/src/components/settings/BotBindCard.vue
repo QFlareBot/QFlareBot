@@ -1,9 +1,10 @@
 <script setup lang="ts">
 /** 扫码创建机器人（协议同 AstrBot）：手机 QQ 扫码即新建机器人，凭证由 Worker 解密验证后直接保存 */
 import { QrCode } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { renderSVG } from 'uqr'
 import { api } from '../../api/client.js'
+import { usePoller } from '../../composables/usePoller.js'
 import { useStatus } from '../../composables/useStatus.js'
 import { useToast } from '../../composables/useToast.js'
 import QButton from '../ui/QButton.vue'
@@ -23,92 +24,61 @@ const origin = location.origin
 const onWorkersDev = location.hostname.endsWith('.workers.dev')
 const fromSecret = computed(() => status.value?.bot?.source === 'secret')
 
-let timer: ReturnType<typeof setTimeout> | undefined
 let disposed = false
-/** 每次重新获取或卸载递增；所有 await 之后都核对，防止在途请求重新武装定时器 */
+/** 每次重新获取或卸载递增；所有 await 之后都核对，防止在途请求回写状态或重启轮询 */
 let gen = 0
-let activePoll: (() => Promise<void>) | null = null
+let task: { taskId: string; key: string } | null = null
 
-const visible = () => document.visibilityState === 'visible'
+const poller = usePoller(
+  async () => {
+    const current = task
+    const myGen = gen
+    if (disposed || !current) return false
+    try {
+      const res = await api.pollBotBind(current.taskId, current.key)
+      if (disposed || myGen !== gen) return false
+      if (res.status === 'pending') return true
+      task = null
+      state.value = res.status
+      if (res.status === 'created') {
+        await refresh()
+        if (disposed || myGen !== gen) return false
+        emit('created')
+        push('机器人已创建，凭证已保存并验证通过', 'success')
+      }
+      return false
+    } catch (e) {
+      if (disposed || myGen !== gen) return false
+      task = null
+      state.value = 'error'
+      error.value = (e as Error).message
+      return false
+    }
+  },
+  { intervalMs: 2000, pauseWhenHidden: true, onVisible: 'immediate' },
+)
 
-function clearTimer() {
-  clearTimeout(timer)
-  timer = undefined
-}
-
-function stop() {
-  gen += 1
-  activePoll = null
-  clearTimer()
-}
-
-function schedule(myGen: number, poll: () => Promise<void>) {
-  clearTimer()
-  if (disposed || myGen !== gen || !visible()) return
-  timer = setTimeout(() => {
-    timer = undefined
-    void poll()
-  }, 2000)
-}
-
-function onVisibility() {
-  if (disposed || !activePoll) return
-  if (!visible()) {
-    clearTimer()
-  } else if (timer === undefined) {
-    // 回到前台立刻查一次，扫码刚完成能马上反映出来
-    void activePoll()
-  }
-}
-
-onMounted(() => document.addEventListener('visibilitychange', onVisibility))
 onBeforeUnmount(() => {
   disposed = true
-  stop()
-  document.removeEventListener('visibilitychange', onVisibility)
+  gen += 1
+  task = null
+  poller.stop()
 })
 
 async function start() {
-  stop()
-  const myGen = gen
+  poller.stop()
+  task = null
+  const myGen = ++gen
   state.value = 'starting'
   error.value = ''
   qr.value = ''
   try {
-    const task = await api.startBotBind()
+    const next = await api.startBotBind()
     if (disposed || myGen !== gen) return
-    qr.value = renderSVG(task.qrUrl, { border: 1 })
+    qr.value = renderSVG(next.qrUrl, { border: 1 })
     state.value = 'pending'
-    let inFlight = false
-    const poll = async () => {
-      if (disposed || myGen !== gen || inFlight || !visible()) return
-      inFlight = true
-      try {
-        const res = await api.pollBotBind(task.taskId, task.key)
-        if (disposed || myGen !== gen) return
-        if (res.status === 'pending') {
-          schedule(myGen, poll)
-          return
-        }
-        activePoll = null
-        state.value = res.status
-        if (res.status === 'created') {
-          await refresh()
-          if (disposed || myGen !== gen) return
-          emit('created')
-          push('机器人已创建，凭证已保存并验证通过', 'success')
-        }
-      } catch (e) {
-        if (disposed || myGen !== gen) return
-        activePoll = null
-        state.value = 'error'
-        error.value = (e as Error).message
-      } finally {
-        inFlight = false
-      }
-    }
-    activePoll = poll
-    schedule(myGen, poll)
+    task = { taskId: next.taskId, key: next.key }
+    poller.start()
   } catch (e) {
     if (disposed || myGen !== gen) return
     state.value = 'error'

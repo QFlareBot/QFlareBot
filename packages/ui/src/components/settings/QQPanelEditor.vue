@@ -26,10 +26,12 @@ import {
   type SavedPanel,
   type SavedPanelItem,
 } from '../../lib/qqPanel.js'
+import { parseJsonDraft } from '../../lib/schemaForm.js'
 import QBadge from '../ui/QBadge.vue'
 import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
 import QCollapse from '../ui/QCollapse.vue'
+import QField from '../ui/QField.vue'
 import QSegmented from '../ui/QSegmented.vue'
 import QTextarea from '../ui/QTextarea.vue'
 import PanelCommandList from './PanelCommandList.vue'
@@ -113,24 +115,29 @@ const problems = computed(() => {
 
 const busy = ref(false)
 const result = ref<{ ok: boolean; text: string } | null>(null)
+let scopeSeq = 0
 
 /** fromList：按列表发送的才存回去；直接编辑请求体发的不知道对应哪些命令，不存 */
-async function send(body: unknown, fromList = true) {
+async function send(body: unknown, fromList = true, rawText?: string) {
   const currentScope = scope.value
+  const myScopeSeq = scopeSeq
+  const myRawSeq = rawSeq
   const snapshot = fromList ? toSaved(items.value) : null
   busy.value = true
   result.value = null
   try {
     const res = await api.sendQQPanels(body)
     const id = (res.data as { panel_id?: unknown } | null)?.panel_id
-    result.value = res.ok
-      ? { ok: true, text: `已创建${id ? `（面板 ${String(id)}）` : ''}。手机 QQ 里重新进一次会话就能看到` }
-      : { ok: false, text: explainPlatformError(res.status, res.data) }
+    if (myScopeSeq === scopeSeq) {
+      result.value = res.ok
+        ? { ok: true, text: `已创建${id ? `（面板 ${String(id)}）` : ''}。手机 QQ 里重新进一次会话就能看到` }
+        : { ok: false, text: explainPlatformError(res.status, res.data) }
+    }
     push(res.ok ? '指令面板已创建' : '创建失败', res.ok ? 'success' : 'error')
     if (res.ok && snapshot) {
-      if (scope.value === currentScope) touched.value = false
+      if (myScopeSeq === scopeSeq) touched.value = false
       const stored = await api.saveQQPanel(currentScope, snapshot).catch(() => null)
-      if (scope.value === currentScope) {
+      if (myScopeSeq === scopeSeq) {
         persist.value = stored?.persist ?? persist.value
         if (stored?.sentAt) saved.value = { items: snapshot, sentAt: stored.sentAt }
         for (const i of items.value) i.isNew = false
@@ -138,10 +145,10 @@ async function send(body: unknown, fromList = true) {
         removed.value = []
       }
     }
-    if (res.ok && !fromList) rawSnapshot.value = rawBody.value
-    if (res.ok && scope.value === currentScope) void loadPanels()
+    if (res.ok && !fromList && myScopeSeq === scopeSeq && myRawSeq === rawSeq && rawText !== undefined) rawSnapshot.value = rawText
+    if (res.ok && myScopeSeq === scopeSeq) void loadPanels()
   } catch (e) {
-    result.value = { ok: false, text: (e as Error).message }
+    if (myScopeSeq === scopeSeq) result.value = { ok: false, text: (e as Error).message }
   } finally {
     busy.value = false
   }
@@ -169,10 +176,13 @@ async function loadPanels() {
   }
 }
 watch(scope, () => {
+  scopeSeq += 1
+  result.value = null
   panelsSeq += 1
   panelsBusy.value = false
   panels.value = null
   panelsError.value = ''
+  rawSeq += 1
   rawOpen.value = false
   rawBody.value = ''
   rawSnapshot.value = ''
@@ -195,16 +205,24 @@ async function removePanel(p: PanelSummary) {
   await loadPanels()
 }
 
-/** 高级：直接编辑请求体。展开时按当前勾选生成一份 */
+const rawOpen = ref(false)
 const rawBody = ref('')
 const rawSnapshot = ref('')
-const rawOpen = ref(false)
+let rawSeq = 0
+const rawParsed = computed(() => parseJsonDraft(rawBody.value))
+const rawError = computed(() => (!rawParsed.value.ok ? rawParsed.value.error : ''))
+const dirty = computed(() => touched.value || (rawOpen.value && rawBody.value !== rawSnapshot.value))
+trackUnsaved(() => dirty.value)
+
 function toggleRaw() {
+  rawSeq += 1
   rawOpen.value = !rawOpen.value
   if (rawOpen.value) rawBody.value = rawSnapshot.value = JSON.stringify(panelBody(scope.value, items.value), null, 2)
 }
-const dirty = computed(() => touched.value || (rawOpen.value && rawBody.value !== rawSnapshot.value))
-trackUnsaved(() => dirty.value)
+
+function sendRaw() {
+  if (rawBody.value.trim() && rawParsed.value.ok) void send(rawParsed.value.value, false, rawBody.value)
+}
 
 async function switchScope(next: string) {
   if (next === scope.value) return
@@ -219,16 +237,6 @@ async function switchScope(next: string) {
     if (!ok) return
   }
   scope.value = next
-}
-function sendRaw() {
-  let body: unknown
-  try {
-    body = JSON.parse(rawBody.value)
-  } catch {
-    result.value = { ok: false, text: '请求体不是合法的 JSON' }
-    return
-  }
-  void send(body, false)
 }
 </script>
 
@@ -295,8 +303,14 @@ function sendRaw() {
         </button>
         <QCollapse id="panel-raw-box" :open="rawOpen">
           <div class="flex flex-col gap-2 pt-3">
-            <QTextarea id="panel-raw" v-model="rawBody" mono :rows="10" aria-label="请求体 JSON" />
-            <div><QButton :loading="busy" :disabled="!rawBody.trim()" @click="sendRaw">按这份请求体发送</QButton></div>
+            <QField id="panel-raw" label="请求体 JSON" :error="rawError">
+              <template #default="{ describedBy, invalid }">
+                <QTextarea id="panel-raw" v-model="rawBody" mono :rows="10" :described-by="describedBy" :invalid="invalid" />
+              </template>
+            </QField>
+            <div>
+              <QButton :loading="busy" :disabled="!rawBody.trim() || !!rawError" @click="sendRaw">按这份请求体发送</QButton>
+            </div>
           </div>
         </QCollapse>
       </div>

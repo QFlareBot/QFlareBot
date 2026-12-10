@@ -6,6 +6,7 @@ import { computed, onMounted, onScopeDispose, ref, watch } from 'vue'
 import { api } from '../api/client.js'
 import type { InstallRecord, ManagedPlugin, ManagedPluginsResult, PluginInfo } from '../api/types.js'
 import { pendingChanges } from '../lib/pendingChanges.js'
+import { usePoller } from './usePoller.js'
 import { useStatus } from './useStatus.js'
 import { useToast } from './useToast.js'
 
@@ -71,60 +72,29 @@ export function useBuildState() {
   // —— 有构建在跑就串行轮询到结束，结束时刷新插件列表（线上换了版本）；同步凭证异常时停掉自动轮询 ——
   const building = computed(() => !!managed.value?.building || builds.value.some((b) => b.status === 'building'))
   const shouldPoll = computed(() => building.value && !buildsSyncError.value)
-  const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
-  let timer: ReturnType<typeof setTimeout> | null = null
-  let polling = false
-
-  function clearTimer() {
-    if (timer !== null) {
-      clearTimeout(timer)
-      timer = null
-    }
-  }
-
-  function schedulePoll() {
-    clearTimer()
-    if (disposed || !shouldPoll.value || !visible() || polling) return
-    timer = setTimeout(() => {
-      timer = null
-      void pollTick()
-    }, BUILD_POLL_MS)
-  }
 
   /** 拉构建记录会顺带向 Cloudflare 同步状态，所以先拉它、再看对照表；完成后才排下一次，防止请求重叠 */
-  async function pollTick() {
-    if (disposed || polling || !shouldPoll.value || !visible()) return
-    polling = true
-    clearTimer()
-    try {
+  const poller = usePoller(
+    async () => {
+      if (disposed || !shouldPoll.value) return false
       await refreshBuilds(true)
-      if (disposed) return
+      if (disposed) return false
       await refreshManaged()
-    } finally {
-      polling = false
-      schedulePoll()
-    }
-  }
-
-  function onVisibility() {
-    if (disposed) return
-    if (!visible()) clearTimer()
-    else if (shouldPoll.value) void pollTick()
-  }
+      return !disposed && shouldPoll.value
+    },
+    { intervalMs: BUILD_POLL_MS, pauseWhenHidden: true, onVisible: 'immediate' },
+  )
 
   watch(building, (on, was) => {
     if (was && !on && !disposed) void refresh()
   })
   watch(shouldPoll, (on) => {
-    if (on) schedulePoll()
-    else clearTimer()
+    if (on) poller.start()
+    else poller.stop()
   })
-  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisibility)
   onMounted(() => void refreshManaged())
   onScopeDispose(() => {
     disposed = true
-    clearTimer()
-    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisibility)
   })
 
   // —— 重新构建：重试失败的构建 ——

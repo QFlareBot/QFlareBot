@@ -64,7 +64,8 @@ watch(
 // 窗口必须在点击里同步打开，等拿到令牌再 open 会被浏览器当成弹窗拦掉
 async function openInNewWindow() {
   const path = pagePath.value
-  if (!path || !plugin.value) return
+  const pluginName = plugin.value?.name
+  if (!path || !pluginName) return
   const win = window.open('', '_blank')
   if (!win) {
     push('浏览器拦截了新窗口', 'error')
@@ -72,7 +73,8 @@ async function openInNewWindow() {
   }
   win.opener = null
   try {
-    win.location.href = withToken(path, (await api.bridgeToken(plugin.value.name)).token)
+    const url = withToken(path, (await api.bridgeToken(pluginName)).token)
+    if (!win.closed) win.location.replace(url)
   } catch (e) {
     win.close()
     push(`无法打开插件页面：${(e as Error).message}`, 'error')

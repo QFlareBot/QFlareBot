@@ -11,6 +11,8 @@ import QCard from '../components/ui/QCard.vue'
 import QEmpty from '../components/ui/QEmpty.vue'
 import QSkeleton from '../components/ui/QSkeleton.vue'
 import { useConfirm } from '../composables/useConfirm.js'
+import { useCopy } from '../composables/useCopy.js'
+import { usePoller } from '../composables/usePoller.js'
 import { useStatus } from '../composables/useStatus.js'
 import { useToast } from '../composables/useToast.js'
 import { createOverviewLogReader } from '../lib/overviewLogs.js'
@@ -42,15 +44,12 @@ const events = computed(() => (live.value ? liveEvents.value : (logs.value?.even
 const LOG_POLL_MS = 30_000
 const LIVE_POLL_MS = 3_000
 const LIVE_RENEW_MS = 30_000
-const visible = () => document.visibilityState === 'visible'
 
 const logsLoading = ref(false)
 const readLogs = createOverviewLogReader(api.logs)
 let disposed = false
-let logTimer: ReturnType<typeof setTimeout> | undefined
-let liveTimer: ReturnType<typeof setTimeout> | undefined
-let liveRenewTimer: ReturnType<typeof setTimeout> | undefined
 let liveFetching = false
+let liveGen = 0
 let lastLogsError = ''
 let lastLiveError = ''
 
@@ -59,52 +58,21 @@ function logsUnavailablePermanently(): boolean {
   return logs.value?.available === false && logs.value.reason !== 'error'
 }
 
-function clearLogTimer() {
-  clearTimeout(logTimer)
-  logTimer = undefined
-}
-
-function clearLiveTimers() {
-  clearTimeout(liveTimer)
-  liveTimer = undefined
-  clearTimeout(liveRenewTimer)
-  liveRenewTimer = undefined
-}
-
-function scheduleLogPoll() {
-  clearLogTimer()
-  if (disposed || live.value || !visible() || logsUnavailablePermanently()) return
-  logTimer = setTimeout(async () => {
-    logTimer = undefined
-    if (disposed || live.value || !visible() || logsUnavailablePermanently()) return
+const logPoller = usePoller(
+  async () => {
+    if (live.value || logsUnavailablePermanently()) return false
     await loadLogs(true)
-    scheduleLogPoll()
-  }, LOG_POLL_MS)
-}
-
-function scheduleLivePoll() {
-  clearTimeout(liveTimer)
-  liveTimer = undefined
-  if (disposed || !live.value || !visible()) return
-  liveTimer = setTimeout(async () => {
-    liveTimer = undefined
-    if (disposed || !live.value || !visible()) return
-    await loadLive(true)
-    scheduleLivePoll()
-  }, LIVE_POLL_MS)
-}
-
-function scheduleLiveRenew() {
-  clearTimeout(liveRenewTimer)
-  liveRenewTimer = undefined
-  if (disposed || !live.value || !visible()) return
-  liveRenewTimer = setTimeout(async () => {
-    liveRenewTimer = undefined
-    if (disposed || !live.value || !visible()) return
+    return !live.value && !logsUnavailablePermanently()
+  },
+  { intervalMs: LOG_POLL_MS, pauseWhenHidden: true, onVisible: 'schedule' },
+)
+const livePoller = usePoller(() => loadLive(true), { intervalMs: LIVE_POLL_MS })
+const liveRenewPoller = usePoller(
+  async () => {
     await api.live(true).catch(() => {})
-    scheduleLiveRenew()
-  }, LIVE_RENEW_MS)
-}
+  },
+  { intervalMs: LIVE_RENEW_MS },
+)
 
 async function loadLogs(automatic = false) {
   if (disposed || logsLoading.value) return
@@ -125,7 +93,11 @@ async function loadLogs(automatic = false) {
   } finally {
     if (!disposed) {
       logsLoading.value = false
-      if (!automatic && !live.value) scheduleLogPoll()
+      if (!automatic && !live.value) {
+        if (logsUnavailablePermanently()) logPoller.stop()
+        else if (logPoller.running) logPoller.reset()
+        else logPoller.start()
+      }
     }
   }
 }
@@ -153,81 +125,94 @@ function loadEvents() {
 }
 
 async function startLive() {
+  const myGen = ++liveGen
   liveBusy.value = true
   try {
     await api.live(true)
-    if (disposed) {
+    if (disposed || myGen !== liveGen) {
+      if (disposed || (!live.value && !liveBusy.value)) void api.live(false, true).catch(() => {})
+      return
+    }
+    if (document.visibilityState !== 'visible') {
+      live.value = true
+      livePaused = true
+      logPoller.stop()
+      lastLiveError = ''
       void api.live(false, true).catch(() => {})
       return
     }
     live.value = true
-    clearLogTimer()
+    livePaused = false
+    logPoller.stop()
     lastLiveError = ''
     await loadLive()
-    scheduleLivePoll()
-    scheduleLiveRenew()
+    if (disposed || myGen !== liveGen || !live.value || document.visibilityState !== 'visible') return
+    livePoller.start()
+    liveRenewPoller.start()
   } catch (e) {
-    if (!disposed) push(`开启实时调试失败：${(e as Error).message}`, 'error')
+    if (!disposed && myGen === liveGen) {
+      push(`开启实时调试失败：${(e as Error).message}`, 'error')
+      if (!live.value && !logsUnavailablePermanently() && !logPoller.running) logPoller.start()
+    }
   } finally {
-    if (!disposed) liveBusy.value = false
+    if (!disposed && myGen === liveGen) liveBusy.value = false
   }
 }
 async function stopLive() {
+  const myGen = ++liveGen
+  liveBusy.value = false
   live.value = false
   livePaused = false
-  clearLiveTimers()
+  livePoller.stop()
+  liveRenewPoller.stop()
   await api.live(false).catch(() => {})
-  if (disposed) return
+  if (disposed || myGen !== liveGen) return
   await loadLogs()
-  scheduleLogPoll()
+  if (!disposed && myGen === liveGen && !live.value && !logsUnavailablePermanently() && !logPoller.running) {
+    logPoller.start()
+  }
 }
 
 const now = ref(Date.now())
-let nowTimer: ReturnType<typeof setInterval> | undefined
-function clearNowTimer() {
-  clearInterval(nowTimer)
-  nowTimer = undefined
-}
-function startNowTimer() {
-  clearNowTimer()
-  if (disposed || !visible()) return
-  nowTimer = setInterval(() => {
-    if (!disposed && visible()) now.value = Date.now()
-  }, 1000)
-}
+const clockPoller = usePoller(
+  () => {
+    now.value = Date.now()
+  },
+  { intervalMs: 1000, pauseWhenHidden: true, onVisible: 'immediate' },
+)
 
 function onVisibility() {
-  if (disposed) return
-  if (!visible()) {
-    clearNowTimer()
-    clearLogTimer()
-    clearLiveTimers()
-    if (live.value) {
-      livePaused = true
-      void api.live(false, true).catch(() => {})
-    }
-  } else {
-    now.value = Date.now()
-    startNowTimer()
-    if (live.value && livePaused) {
-      livePaused = false
-      void api.live(true).then(
-        async () => {
-          if (disposed || !live.value) return
-          await loadLive(true)
-          scheduleLivePoll()
-          scheduleLiveRenew()
-        },
-        () => {
-          if (!disposed && live.value) {
-            scheduleLivePoll()
-            scheduleLiveRenew()
+  if (disposed || !live.value) return
+  if (document.visibilityState !== 'visible') {
+    liveGen += 1
+    liveBusy.value = false
+    livePoller.stop()
+    liveRenewPoller.stop()
+    livePaused = true
+    void api.live(false, true).catch(() => {})
+  } else if (livePaused) {
+    const myGen = ++liveGen
+    livePaused = false
+    void api.live(true).then(
+      async () => {
+        if (disposed || myGen !== liveGen || !live.value || document.visibilityState !== 'visible') {
+          if (disposed || livePaused || document.visibilityState !== 'visible' || (!live.value && !liveBusy.value)) {
+            void api.live(false, true).catch(() => {})
           }
-        },
-      )
-    } else if (!live.value) {
-      scheduleLogPoll()
-    }
+          return
+        }
+        await loadLive(true)
+        if (disposed || myGen !== liveGen || !live.value || document.visibilityState !== 'visible') return
+        livePoller.start()
+        liveRenewPoller.start()
+      },
+      () => {
+        if (!disposed && myGen === liveGen && live.value && document.visibilityState === 'visible') {
+          livePoller.start()
+          liveRenewPoller.start()
+        }
+      },
+    )
   }
 }
 function onPageHide() {
@@ -235,17 +220,14 @@ function onPageHide() {
 }
 
 onMounted(() => {
-  startNowTimer()
+  clockPoller.start()
   void loadLogs()
   document.addEventListener('visibilitychange', onVisibility)
   window.addEventListener('pagehide', onPageHide)
 })
 onUnmounted(() => {
   disposed = true
-  clearLogTimer()
-  clearLiveTimers()
-  clearNowTimer()
-  clearTimeout(copiedTimer)
+  liveGen += 1
   document.removeEventListener('visibilitychange', onVisibility)
   window.removeEventListener('pagehide', onPageHide)
   if (live.value) void api.live(false).catch(() => {})
@@ -314,23 +296,7 @@ const ago = computed(() => {
 })
 
 /** 复制后按钮就地变成「已复制」，1.6 秒后复原 */
-const copied = ref(false)
-let copiedTimer: ReturnType<typeof setTimeout> | undefined
-function copyWebhook() {
-  navigator.clipboard.writeText(webhookUrl.value).then(
-    () => {
-      if (disposed) return
-      copied.value = true
-      clearTimeout(copiedTimer)
-      copiedTimer = setTimeout(() => {
-        if (!disposed) copied.value = false
-      }, 1600)
-    },
-    () => {
-      if (!disposed) push('浏览器不让写剪贴板，请手动选中复制', 'warning')
-    },
-  )
-}
+const { copied, copy } = useCopy()
 </script>
 
 <template>
@@ -378,7 +344,7 @@ function copyWebhook() {
       </p>
       <div v-else class="flex flex-wrap items-center gap-2">
         <code class="min-w-0 flex-1 truncate rounded-md bg-surface-muted px-3 py-1.5 font-mono text-xs text-fg">{{ webhookUrl }}</code>
-        <QButton size="sm" :class="copied && 'text-success'" @click="copyWebhook">
+        <QButton size="sm" :class="copied && 'text-success'" @click="copy(webhookUrl)">
           <Check v-if="copied" class="qb-pop size-3.5" aria-hidden="true" /><Copy v-else class="size-3.5" aria-hidden="true" />
           <span aria-live="polite">{{ copied ? '已复制' : '复制' }}</span>
         </QButton>

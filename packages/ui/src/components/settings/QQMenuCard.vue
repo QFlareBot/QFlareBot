@@ -45,10 +45,10 @@ const listRoot = ref<HTMLElement | null>(null)
 const itemErrors = computed(() => items.value.map(validateMenuItem))
 const problem = computed(() => validateMenu(items.value))
 
-/** 高级：直接编辑请求体 */
 const rawOpen = ref(false)
 const rawBody = ref('')
 const rawSnapshot = ref('')
+let rawSeq = 0
 const rawParsed = computed(() => parseJsonDraft(rawBody.value))
 const rawError = computed(() => (!rawParsed.value.ok ? rawParsed.value.error : ''))
 
@@ -73,10 +73,21 @@ async function moveMenuItem(from: number, to: number) {
 }
 
 function syncRaw() {
+  rawSeq += 1
   rawBody.value = rawSnapshot.value =
     !visualDirty.value && unsupportedFields.value.length && remoteRawMenu.value
       ? remoteRawMenu.value
       : JSON.stringify(menuBody(items.value), null, 2)
+}
+
+function toggleRaw() {
+  rawOpen.value = !rawOpen.value
+  if (rawOpen.value) syncRaw()
+  else rawSeq += 1
+}
+
+function sendRaw() {
+  if (rawBody.value.trim() && rawParsed.value.ok) void send(rawParsed.value.value, false, rawBody.value)
 }
 
 function applyParsed(data: unknown, rawJson = '') {
@@ -119,7 +130,8 @@ async function loadMenu() {
   }
 }
 
-async function send(body: unknown, fromVisual: boolean) {
+async function send(body: unknown, fromVisual: boolean, rawText = '') {
+  const myRawSeq = rawSeq
   saving.value = true
   result.value = null
   try {
@@ -138,8 +150,8 @@ async function send(body: unknown, fromVisual: boolean) {
       remoteRawMenu.value = ''
       if (rawOpen.value) syncRaw()
     } else {
-      rawSnapshot.value = rawBody.value
-      applyParsed(body, rawBody.value)
+      if (myRawSeq === rawSeq) rawSnapshot.value = rawText
+      applyParsed(body, rawText)
     }
   } catch (e) {
     result.value = { tone: 'danger', text: (e as Error).message }
@@ -152,15 +164,6 @@ async function saveVisual() {
   if (problem.value) return
   if (!items.value.length && !(await confirm({ title: '清空单聊自定义菜单？', message: '会向 QQ 写入空菜单，单聊会话里的自定义菜单入口将被移除。', confirmText: '确认清空', danger: true }))) return
   await send(menuBody(items.value), true)
-}
-
-function toggleRaw() {
-  rawOpen.value = !rawOpen.value
-  if (rawOpen.value) syncRaw()
-}
-
-function saveRaw() {
-  if (rawBody.value.trim() && rawParsed.value.ok) void send(rawParsed.value.value, false)
 }
 </script>
 
@@ -241,7 +244,9 @@ function saveRaw() {
                 <QTextarea id="menu-raw" v-model="rawBody" mono :rows="10" :described-by="describedBy" :invalid="invalid" placeholder='{ "menu": { "items": [ { "type": "send_message", "name": "帮助", "send_message": "/help" } ] } }' />
               </template>
             </QField>
-            <div><QButton :loading="saving" :disabled="!rawBody.trim() || !!rawError || loading" @click="saveRaw">按这份请求体保存</QButton></div>
+            <div>
+              <QButton :loading="saving" :disabled="loading || !rawBody.trim() || !!rawError" @click="sendRaw">按这份请求体保存</QButton>
+            </div>
           </div>
         </QCollapse>
       </div>

@@ -4,18 +4,17 @@ import { Check, Copy, Link } from 'lucide-vue-next'
 import { ref } from 'vue'
 import { renderSVG } from 'uqr'
 import { api } from '../../api/client.js'
-import { useToast } from '../../composables/useToast.js'
+import { useCopy } from '../../composables/useCopy.js'
 import { explainPlatformError } from '../../lib/qqPanel.js'
 import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
 import QCollapse from '../ui/QCollapse.vue'
 
-const { push } = useToast()
+const { copied, copy } = useCopy()
 const busy = ref(false)
 const link = ref('')
 const qr = ref('')
 const failure = ref('')
-const copied = ref(false)
 
 /** 平台响应是 { retcode, msg, data: { url } }，老一些的写法 url 直接在最外层 */
 function pickUrl(data: unknown): string {
@@ -43,15 +42,6 @@ async function generate() {
   }
 }
 
-function copy() {
-  navigator.clipboard.writeText(link.value).then(
-    () => {
-      copied.value = true
-      setTimeout(() => (copied.value = false), 1600)
-    },
-    () => push('浏览器不让写剪贴板，请手动选中复制', 'warning'),
-  )
-}
 </script>
 
 <template>
@@ -67,7 +57,7 @@ function copy() {
         <div class="flex min-w-0 flex-1 flex-col gap-2">
           <code class="rounded-md bg-surface-muted px-3 py-2 font-mono text-xs break-all text-fg">{{ link }}</code>
           <div>
-            <QButton size="sm" :class="copied && 'text-success'" @click="copy">
+            <QButton size="sm" :class="copied && 'text-success'" @click="copy(link)">
               <Check v-if="copied" class="qb-pop size-3.5" aria-hidden="true" /><Copy v-else class="size-3.5" aria-hidden="true" />
               <span aria-live="polite">{{ copied ? '已复制' : '复制' }}</span>
             </QButton>
