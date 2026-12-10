@@ -137,9 +137,10 @@ export async function listTriggerEnv(token, accountId, triggerUuid) {
 /** 这个 trigger 最近一次构建的结论（success / failure / canceled…）；还在跑或一次都没有时为 null */
 export async function latestBuildOutcome(token, accountId, workerTag, triggerUuid) {
   const builds = await cfFetch(token, `/accounts/${accountId}/builds/workers/${workerTag}/builds?per_page=10`)
-  const mine = (Array.isArray(builds) ? builds : [])
+  const list = Array.isArray(builds) ? builds : Array.isArray(builds?.items) ? builds.items : []
+  const mine = list
     .filter((b) => !b?.trigger?.trigger_uuid || b.trigger.trigger_uuid === triggerUuid)
-    .sort((a, b) => String(b?.created_on ?? '').localeCompare(String(a?.created_on ?? '')))
+    .sort((a, b) => String(b?.created_at ?? b?.created_on ?? '').localeCompare(String(a?.created_at ?? a?.created_on ?? '')))
   const last = mine[0]
   return typeof last?.build_outcome === 'string' && last.build_outcome ? last.build_outcome : null
 }

@@ -20,14 +20,14 @@
 import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { CloudflareWorkersApi, computeIntegrity, createHttpFetcher, deploy, parseJsonc } from '@qqbot/projector'
+import { CloudflareWorkersApi, computeIntegrity, deploy, parseJsonc } from '@qqbot/projector'
 import {
   TransientBuildError,
   buildReportUrl,
@@ -38,7 +38,6 @@ import {
   describeTransientFailures,
   describeUnresolvedBindings,
   envFromRemoteConfig,
-  explainBuildError,
   healthFailures,
   isPathWithin,
   isTransientBuildError,
@@ -49,16 +48,14 @@ import {
   manifestPolicy,
   originOf,
   planDeployFallback,
-  pluginCodeEnv,
   resolveScriptName,
   unresolvedBindings,
 } from './deploy-policy.mjs'
-import { PLUGIN_WORK_DIR, installPluginDependencies } from './plugin-build.mjs'
+import { PLUGIN_WORK_DIR, buildPluginIsolated, installPluginDependencies } from './plugin-build.mjs'
 
 const execFileAsync = promisify(execFile)
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const appDir = path.resolve(scriptDir, '..')
-const BUILD_PLUGIN_SCRIPT = path.join(scriptDir, 'build-plugin.mjs')
 /** git 插件的源码解包在机器人仓库外面：只解析得到插件自己声明的依赖（见 plugin-build.mjs） */
 const BUILD_PLUGINS_DIR = PLUGIN_WORK_DIR
 const RESOLVED_MANIFEST = path.join(appDir, 'manifest.resolved.json')
@@ -74,8 +71,6 @@ const REPORT_TIMEOUT_MS = 10_000
 /** 下载一个插件源码 tarball 的时限（含把响应体写完）与总尝试次数：codeload 偶尔 5xx 或卡住不动 */
 const DOWNLOAD_TIMEOUT_MS = 60_000
 const DOWNLOAD_ATTEMPTS = 3
-/** 单个插件子进程打包与抽清单的上限 */
-const BUILD_TIMEOUT_MS = 3 * 60 * 1000
 /** git: 插件并发构建上限（下载、解包、打包并发执行，保留确定性输出顺序） */
 const PLUGIN_BUILD_CONCURRENCY = 3
 
@@ -274,43 +269,6 @@ function formatSize(bytes) {
 }
 
 /**
- * 在异步子进程里打包并抽清单（与 plugin-build.mjs 的隔离策略一致），不阻塞事件循环以便并发构建多个 git: 插件。
- */
-async function buildPluginIsolatedAsync(pluginDir) {
-  const resultFile = path.join(os.tmpdir(), `qqbot-build-result-${process.pid}-${randomUUID()}.json`)
-  // 抽清单会执行插件代码：给它一个一次性的 HOME，碰不到留给之后构建的 npm 缓存与 pnpm store（见 pluginCodeEnv）
-  const home = await mkdtemp(path.join(os.tmpdir(), 'qqbot-plugin-home-'))
-  try {
-    let stdout = ''
-    let stderr = ''
-    try {
-      ;({ stdout, stderr } = await execFileAsync(process.execPath, [BUILD_PLUGIN_SCRIPT, pluginDir, resultFile], {
-        env: pluginCodeEnv(home),
-        timeout: BUILD_TIMEOUT_MS,
-        maxBuffer: 10 * 1024 * 1024,
-      }))
-    } catch (err) {
-      stdout = typeof err?.stdout === 'string' ? err.stdout : ''
-      stderr = typeof err?.stderr === 'string' ? err.stderr : ''
-      // 失败的原因在结果文件里；连结果文件都没有，才是子进程自己崩了或超时
-    }
-    if (stdout) process.stdout.write(stdout)
-    if (stderr) process.stderr.write(stderr)
-    let result
-    try {
-      result = JSON.parse(await readFile(resultFile, 'utf8'))
-    } catch {
-      throw new Error('构建插件的子进程没有产出结果（崩溃或超时），详见上方构建日志')
-    }
-    if (result.error) throw new Error(explainBuildError(result.error))
-    return result
-  } finally {
-    await rm(resultFile, { force: true })
-    await rm(home, { recursive: true, force: true })
-  }
-}
-
-/**
  * 构建 git: 来源的插件：装依赖（有才装）→ 子进程里打包并抽清单 → 与声明清单比对。
  * 返回替换后的清单条目，以及体积与依赖（打进构建日志）。
  */
@@ -321,7 +279,7 @@ async function buildGitPlugin(entry) {
   // 先打包再读的话，只提交了 dist/manifest.json 的旧布局就成了自己跟自己比，永远一致
   const declared = await readDeclaredManifest(pluginDir)
   const packages = await installPluginDependencies(pluginDir, { extractRoot })
-  const { manifest, outFile, size } = await buildPluginIsolatedAsync(pluginDir)
+  const { manifest, outFile, size } = await buildPluginIsolated(pluginDir)
 
   if (manifest.name !== entry.name) {
     throw new Error(`${entry.name} 的源码声明 name 为 ${manifest.name}——插件源与安装记录不一致，请卸载后重装`)

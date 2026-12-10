@@ -5,7 +5,7 @@
  * 不会再碰巧用上机器人仓库里装着的包——那样换一台机器人就构建不过，版本也不是作者锁定的那一份。
  * 判断逻辑在 deploy-policy.mjs（可单测），这里只管副作用。
  */
-import { execFileSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises'
 import os from 'node:os'
@@ -32,11 +32,96 @@ const BUILD_TIMEOUT_MS = 3 * 60 * 1000
  * 再来两轮就逼近 Workers Builds 的总时限了。
  */
 const INSTALL_ATTEMPTS = 3
+/** 子进程 stdout/stderr 尾部捕获上限，防止日志过多爆内存，同时保留足够完整的尾部错误上下文 */
+const MAX_CAPTURE_BYTES = 2 * 1024 * 1024
+/** 超时发送 SIGTERM 后若子进程仍未退出的兜底 SIGKILL 宽限 */
+const FORCE_KILL_GRACE_MS = 5_000
 
 /** 解包插件源码的目录：在机器人仓库之外 */
 export const PLUGIN_WORK_DIR = path.join(os.tmpdir(), 'qqbot-build-plugins')
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+
+function appendBounded(buf, chunk) {
+  const next = buf + chunk
+  return next.length > MAX_CAPTURE_BYTES ? next.slice(-MAX_CAPTURE_BYTES) : next
+}
+
+/**
+ * 异步执行子进程（忽略 stdin，管道捕获 stdout/stderr，超时先 SIGTERM 再兜底 SIGKILL）。
+ * 绝不阻塞事件循环，避免并发构建 git 插件时饿死其他 worker 的下载与超时计时器。
+ */
+function runSubprocess(command, args, { cwd, env, timeoutMs }) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      ...(cwd ? { cwd } : {}),
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let stdout = ''
+    let stderr = ''
+    let timedOut = false
+    let settled = false
+    let killTimer
+    let forceKillTimer
+
+    const clearTimers = () => {
+      if (killTimer) clearTimeout(killTimer)
+      if (forceKillTimer) clearTimeout(forceKillTimer)
+    }
+
+    child.stdout.setEncoding('utf8')
+    child.stderr.setEncoding('utf8')
+    child.stdout.on('data', (chunk) => {
+      stdout = appendBounded(stdout, chunk)
+    })
+    child.stderr.on('data', (chunk) => {
+      stderr = appendBounded(stderr, chunk)
+    })
+
+    if (timeoutMs > 0) {
+      killTimer = setTimeout(() => {
+        timedOut = true
+        child.kill('SIGTERM')
+        forceKillTimer = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        }, FORCE_KILL_GRACE_MS)
+        forceKillTimer.unref()
+      }, timeoutMs)
+    }
+
+    child.once('error', (err) => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      err.stdout = stdout
+      err.stderr = stderr
+      err.timedOut = timedOut
+      reject(err)
+    })
+
+    child.once('close', (code, signal) => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      if (code === 0 && !timedOut) {
+        resolve({ stdout, stderr })
+        return
+      }
+      const err = new Error(
+        timedOut
+          ? `${command} timed out after ${timeoutMs}ms`
+          : `${command} exited with ${code !== null ? `code ${code}` : `signal ${signal}`}`,
+      )
+      err.code = timedOut ? 'ETIMEDOUT' : code
+      err.signal = signal
+      err.stdout = stdout
+      err.stderr = stderr
+      err.timedOut = timedOut
+      reject(err)
+    })
+  })
+}
 
 /**
  * 清理插件目录所有祖先目录（止于解包根目录）里的包管理器配置与钩子文件。
@@ -101,53 +186,58 @@ export async function installPluginDependencies(pluginDir, options = {}) {
   const extractRoot = await resolveExtractRoot(pluginDir, options.extractRoot)
   await stripAncestorPmFiles(pluginDir, extractRoot)
 
-  process.stdout.write(`\n  安装依赖（${plan.command} ${plan.args.join(' ')}）：${plan.packages.join('、')}…`)
+  const timeoutMs = options.timeoutMs ?? INSTALL_TIMEOUT_MS
+  const retryDelayMs = options.retryDelayMs ?? 3000
+
+  console.log(`  安装依赖（${plan.command} ${plan.args.join(' ')}）：${plan.packages.join('、')}…`)
   for (let attempt = 1; ; attempt++) {
     try {
-      execFileSync(plan.command, plan.args, {
+      await runSubprocess(plan.command, plan.args, {
         cwd: pluginDir,
         env: scrubbedEnv(),
-        stdio: ['ignore', 'pipe', 'pipe'],
-        encoding: 'utf8',
-        timeout: INSTALL_TIMEOUT_MS,
+        timeoutMs,
       })
       return plan.packages
     } catch (err) {
       const output = tailLines(`${err.stdout ?? ''}\n${err.stderr ?? ''}`)
-      // spawnSync 超时被杀时 error.code 是 ETIMEDOUT
-      const timedOut = err.code === 'ETIMEDOUT'
+      const timedOut = err.timedOut === true || err.code === 'ETIMEDOUT'
       const message = `安装依赖失败（${plan.manager}）：${output || err.message}`
       if (!isTransientInstallFailure(output, { timedOut })) throw new Error(message)
       if (timedOut || attempt >= INSTALL_ATTEMPTS) {
         throw new TransientBuildError(
-          timedOut ? `安装依赖超时（${plan.manager}，${INSTALL_TIMEOUT_MS / 60000} 分钟）：${output || err.message}` : `${message}（已试 ${attempt} 次）`,
+          timedOut ? `安装依赖超时（${plan.manager}，${timeoutMs / 60000} 分钟）：${output || err.message}` : `${message}（已试 ${attempt} 次）`,
           { cause: err },
         )
       }
-      process.stdout.write(`\n  安装依赖遇到网络问题，${attempt * 3} 秒后重试（${attempt}/${INSTALL_ATTEMPTS}）…`)
-      await sleep(attempt * 3000)
+      console.warn(`  安装依赖遇到网络问题，${Math.round((attempt * retryDelayMs) / 1000)} 秒后重试（${attempt}/${INSTALL_ATTEMPTS}）…`)
+      await sleep(attempt * retryDelayMs)
     }
   }
 }
 
 /**
- * 在子进程里打包并抽清单（见 build-plugin.mjs）。返回 buildPlugin 的结果：
- * { manifest, outFile, size, thirdPartyPackages }。
+ * 在异步子进程里打包并抽清单（见 build-plugin.mjs），不阻塞事件循环以便并发构建多个 git: 插件。
+ * 返回 buildPlugin 的结果：{ manifest, outFile, size, thirdPartyPackages }。
  */
 export async function buildPluginIsolated(pluginDir) {
   const resultFile = path.join(os.tmpdir(), `qqbot-build-result-${process.pid}-${randomUUID()}.json`)
   // 抽清单会执行插件代码：给它一个一次性的 HOME，碰不到留给之后构建的 npm 缓存与 pnpm store（见 pluginCodeEnv）
   const home = await mkdtemp(path.join(os.tmpdir(), 'qqbot-plugin-home-'))
   try {
+    let stdout = ''
+    let stderr = ''
     try {
-      execFileSync(process.execPath, [CHILD_SCRIPT, pluginDir, resultFile], {
+      ;({ stdout, stderr } = await runSubprocess(process.execPath, [CHILD_SCRIPT, pluginDir, resultFile], {
         env: pluginCodeEnv(home),
-        stdio: ['ignore', 'inherit', 'inherit'],
-        timeout: BUILD_TIMEOUT_MS,
-      })
-    } catch {
+        timeoutMs: BUILD_TIMEOUT_MS,
+      }))
+    } catch (err) {
+      stdout = typeof err?.stdout === 'string' ? err.stdout : ''
+      stderr = typeof err?.stderr === 'string' ? err.stderr : ''
       // 失败的原因在结果文件里；连结果文件都没有，才是子进程自己崩了或超时
     }
+    if (stdout) process.stdout.write(stdout)
+    if (stderr) process.stderr.write(stderr)
     let result
     try {
       result = JSON.parse(await readFile(resultFile, 'utf8'))

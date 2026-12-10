@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -33,7 +33,7 @@ import {
   tailLines,
   unresolvedBindings,
 } from './deploy-policy.mjs'
-import { stripAncestorPmFiles } from './plugin-build.mjs'
+import { installPluginDependencies, stripAncestorPmFiles } from './plugin-build.mjs'
 
 describe('planDependencyInstall', () => {
   const files = (...names) => new Set(['package.json', 'src', ...names])
@@ -767,5 +767,104 @@ describe('healthFailures', () => {
     const text = describePluginFailures([{ name: 'a', source: 'git:me/a@a1b2c3d4', error: 'x' }], { phase: 'health', reported: true })
     expect(text).toContain('预览健康检查里加载失败，未切换流量')
     expect(text).not.toContain('构建失败')
+  })
+})
+
+describe('installPluginDependencies（异步非阻塞与错误处理）', () => {
+  async function withFakeNpm(scriptBody, fn, { shebang = `#!${process.execPath}` } = {}) {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), 'qqbot-install-async-'))
+    const binDir = path.join(tmp, 'bin')
+    const pluginDir = path.join(tmp, 'plugin')
+    await mkdir(binDir, { recursive: true })
+    await mkdir(pluginDir, { recursive: true })
+    await writeFile(path.join(pluginDir, 'package.json'), JSON.stringify({ name: 'p', dependencies: { nanoid: '^5.0.0' } }))
+    await writeFile(path.join(pluginDir, 'package-lock.json'), '{"lockfileVersion":3}')
+    const npmBin = path.join(binDir, 'npm')
+    await writeFile(npmBin, `${shebang}\n${scriptBody}\n`, 'utf8')
+    await chmod(npmBin, 0o755)
+    const prevPath = process.env.PATH
+    process.env.PATH = `${binDir}${path.delimiter}${prevPath ?? ''}`
+    try {
+      await fn({ tmp, pluginDir })
+    } finally {
+      process.env.PATH = prevPath
+      await rm(tmp, { recursive: true, force: true })
+    }
+  }
+
+  it('异步执行包管理器不阻塞事件循环，并剥离敏感环境变量', async () => {
+    const prevToken = process.env.CLOUDFLARE_API_TOKEN
+    process.env.CLOUDFLARE_API_TOKEN = 'secret-must-not-leak'
+    try {
+      await withFakeNpm(
+        `const { writeFileSync } = require('node:fs')
+         writeFileSync('env.json', JSON.stringify({ token: process.env.CLOUDFLARE_API_TOKEN ?? null, args: process.argv.slice(2) }))
+         setTimeout(() => process.exit(0), 150)`,
+        async ({ pluginDir }) => {
+          let ticks = 0
+          const timer = setInterval(() => {
+            ticks++
+          }, 20)
+          try {
+            const installed = await installPluginDependencies(pluginDir)
+            expect(installed).toEqual(['nanoid'])
+          } finally {
+            clearInterval(timer)
+          }
+          expect(ticks).toBeGreaterThanOrEqual(3)
+          const recorded = JSON.parse(await readFile(path.join(pluginDir, 'env.json'), 'utf8'))
+          expect(recorded.token).toBeNull()
+          expect(recorded.args).toEqual(['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'])
+        },
+      )
+    } finally {
+      if (prevToken === undefined) delete process.env.CLOUDFLARE_API_TOKEN
+      else process.env.CLOUDFLARE_API_TOKEN = prevToken
+    }
+  })
+
+  it('超时直接抛 TransientBuildError 且不再重试', async () => {
+    await withFakeNpm(
+      `printf '1\\n' >> attempts.log\nexec sleep 10`,
+      async ({ pluginDir }) => {
+        const err = await installPluginDependencies(pluginDir, { timeoutMs: 800, retryDelayMs: 10 }).catch((e) => e)
+        expect(isTransientBuildError(err)).toBe(true)
+        expect(err.message).toContain('安装依赖超时（npm')
+        const attempts = (await readFile(path.join(pluginDir, 'attempts.log'), 'utf8')).trim().split('\n')
+        expect(attempts).toHaveLength(1)
+      },
+      { shebang: '#!/bin/sh' },
+    )
+  })
+
+  it('网络类失败重试后成功；非网络失败立刻报错不重试', async () => {
+    await withFakeNpm(
+      `const { appendFileSync, readFileSync } = require('node:fs')
+       appendFileSync('attempts.log', '1\\n')
+       const n = readFileSync('attempts.log', 'utf8').trim().split('\\n').length
+       if (n < 2) { console.error('npm error code ECONNRESET'); process.exit(1) }
+       process.exit(0)`,
+      async ({ pluginDir }) => {
+        const installed = await installPluginDependencies(pluginDir, { retryDelayMs: 10 })
+        expect(installed).toEqual(['nanoid'])
+        const attempts = (await readFile(path.join(pluginDir, 'attempts.log'), 'utf8')).trim().split('\n')
+        expect(attempts).toHaveLength(2)
+      },
+    )
+
+    await withFakeNpm(
+      `const { appendFileSync } = require('node:fs')
+       appendFileSync('attempts.log', '1\\n')
+       console.error('npm error code E404')
+       process.exit(1)`,
+      async ({ pluginDir }) => {
+        const err = await installPluginDependencies(pluginDir, { retryDelayMs: 10 }).catch((e) => e)
+        expect(err).toBeInstanceOf(Error)
+        expect(isTransientBuildError(err)).toBe(false)
+        expect(err.message).toContain('E404')
+        const attempts = (await readFile(path.join(pluginDir, 'attempts.log'), 'utf8')).trim().split('\n')
+        expect(attempts).toHaveLength(1)
+      },
+    )
   })
 })

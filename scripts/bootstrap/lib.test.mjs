@@ -14,6 +14,7 @@ import {
   downloadCloudflared,
   ensureR2,
   getBuild,
+  latestBuildOutcome,
   listTriggers,
   listWorkerSecretNames,
   MANIFEST_PLUGINS_TABLE,
@@ -515,6 +516,29 @@ describe('Workers Builds 调用', () => {
       MANIFEST_TOKEN: { value: 'bt', is_secret: true },
     })
     expect(calls[2].body).toEqual({ branch: 'main' })
+  })
+
+  it('latestBuildOutcome 兼容 { items } 与数组返回，按 created_at（回退 created_on）取最近一次结论', async () => {
+    stubFetch(
+      ok({
+        items: [
+          { build_outcome: 'failure', created_at: '2026-09-01T00:00:00Z', trigger: { trigger_uuid: 'tr' } },
+          { build_outcome: 'success', created_at: '2026-09-03T00:00:00Z', trigger: { trigger_uuid: 'tr' } },
+          { build_outcome: 'failure', created_at: '2026-09-04T00:00:00Z', trigger: { trigger_uuid: 'preview' } },
+          { build_outcome: 'failure', created_at: '2026-09-02T00:00:00Z', trigger: { trigger_uuid: 'tr' } },
+        ],
+      }),
+      ok([
+        { build_outcome: 'success', created_on: '2026-09-01T00:00:00Z', trigger: { trigger_uuid: 'tr' } },
+        { build_outcome: 'failure', created_on: '2026-09-02T00:00:00Z', trigger: { trigger_uuid: 'tr' } },
+      ]),
+      ok({ items: [{ build_outcome: null, created_at: '2026-09-05T00:00:00Z', trigger: { trigger_uuid: 'tr' } }] }),
+      ok({ items: [] }),
+    )
+    expect(await latestBuildOutcome('tok', 'acc', 'tag', 'tr')).toBe('success')
+    expect(await latestBuildOutcome('tok', 'acc', 'tag', 'tr')).toBe('failure')
+    expect(await latestBuildOutcome('tok', 'acc', 'tag', 'tr')).toBeNull()
+    expect(await latestBuildOutcome('tok', 'acc', 'tag', 'tr')).toBeNull()
   })
 })
 

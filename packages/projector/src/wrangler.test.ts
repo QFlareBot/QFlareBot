@@ -149,6 +149,39 @@ describe('deriveBindings', () => {
     }
   })
 
+  it('CF_D1_ID / CF_R2_NAME 为 none 时即使模板硬编码了 id/桶名，也与 generateWranglerConfig 一致地跳过（Versions API 元数据也不绑定）', async () => {
+    process.env.CF_D1_ID = ' none '
+    process.env.CF_R2_NAME = 'none'
+    try {
+      const base: WranglerConfig = {
+        name: 'qqbot',
+        kv_namespaces: [{ binding: 'KV', id: 'kv1' }],
+        d1_databases: [{ binding: 'DB', database_id: 'd1-tmpl', database_name: 'qqbot' }],
+        r2_buckets: [{ binding: 'R2', bucket_name: 'r2-tmpl' }],
+      }
+      const { bindings, warnings } = deriveBindings(base)
+      expect(bindings.d1.databaseId).toBe(PROVISIONED_PLACEHOLDER)
+      expect(bindings.r2?.bucketName).toBe(PROVISIONED_PLACEHOLDER)
+      expect(warnings).toEqual([])
+      expect(resolveState(bindings)).toEqual({ kv: 'resolved', d1: 'skipped', r2: 'skipped' })
+
+      const projection = await project({
+        manifest: { core: { version: '1.0.0' }, plugins: [] },
+        fetchArtifact: async () => 'export {}',
+        compatibilityDate: '2026-09-01',
+        bindings,
+      })
+      expect(projection.metadata.bindings.map((b) => b.type)).toEqual(['kv_namespace'])
+
+      const generated = generateWranglerConfig({ base, bindings, projection, mainPath: 'dist/index.js' })
+      expect(generated.d1_databases).toBeUndefined()
+      expect(generated.r2_buckets).toBeUndefined()
+    } finally {
+      delete process.env.CF_D1_ID
+      delete process.env.CF_R2_NAME
+    }
+  })
+
   it('CF_KV_ID=none 不算跳过：KV 是必需资源，给出不受支持的提醒', () => {
     process.env.CF_KV_ID = 'none'
     try {

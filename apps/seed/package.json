@@ -6,8 +6,8 @@
   "license": "GPL-3.0-or-later",
   "type": "module",
   "scripts": {
-    "dev": "pnpm -w --filter @qqbot/ui build && node scripts/wrangler-entry.mjs dev",
-    "deploy": "pnpm -w --filter @qqbot/ui build && node scripts/wrangler-entry.mjs deploy",
+    "dev": "pnpm -w --filter @qqbot/ui build && wrangler dev",
+    "deploy": "pnpm -w --filter @qqbot/ui build && wrangler deploy",
     "typecheck": "tsc --noEmit",
     "project": "pnpm -w -r --filter 'qflarebot-plugin-*' --filter @qqbot/runtime --filter @qqbot/ui build && qqbot-project build --manifest qqbot.manifest.json --wrangler wrangler.jsonc --out dist",
     "deploy:projected": "pnpm project && wrangler deploy --config wrangler.generated.jsonc",

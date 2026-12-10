@@ -168,9 +168,17 @@ export function deriveBindings(config: WranglerConfig): DerivedBindings {
 
   const bindings: BaseBindings = {
     kv: { binding: kv?.binding ?? 'KV', namespaceId: kv?.id || envKvId || PROVISIONED_PLACEHOLDER },
-    d1: { binding: d1?.binding ?? 'DB', databaseId: d1?.database_id || envD1Id || PROVISIONED_PLACEHOLDER },
+    d1: {
+      binding: d1?.binding ?? 'DB',
+      databaseId: envD1.skipped ? PROVISIONED_PLACEHOLDER : (d1?.database_id || envD1Id || PROVISIONED_PLACEHOLDER),
+    },
   }
-  if (r2) bindings.r2 = { binding: r2.binding, bucketName: r2.bucket_name || envR2Name || PROVISIONED_PLACEHOLDER }
+  if (r2) {
+    bindings.r2 = {
+      binding: r2.binding,
+      bucketName: envR2.skipped ? PROVISIONED_PLACEHOLDER : (r2.bucket_name || envR2Name || PROVISIONED_PLACEHOLDER),
+    }
+  }
   if (Object.keys(vars).length) bindings.vars = vars
   if (config.images) bindings.images = { binding: config.images.binding }
   if (config.browser) bindings.browser = { binding: config.browser.binding }
