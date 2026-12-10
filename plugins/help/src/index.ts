@@ -35,6 +35,9 @@ const MAX_FOOTER_BYTES = 300
 const OVERVIEW_DESC_MAX_CHARS = 60
 const DETAIL_DESC_MAX_CHARS = 240
 const DETAIL_USAGE_MAX_CHARS = 120
+const DETAIL_TRIM_DESC_MAX_CHARS = 80
+const DETAIL_TRIM_USAGE_MAX_CHARS = 60
+const DETAIL_TRIM_MAX_ALIASES = 3
 const NOT_FOUND_QUERY_MAX_CHARS = 64
 
 const encoder = new TextEncoder()
@@ -250,16 +253,20 @@ function formatCommandLine(
   const fullName = `${prefix}${singleLine(cmd.name)}`
   const badge = PERMISSION_BADGE[cmd.permission] ? ` ${PERMISSION_BADGE[cmd.permission]}` : ''
   const desc = cleanText(cmd.description, OVERVIEW_DESC_MAX_CHARS)
-  const head = `- ${fmtCode(fullName, md)}${badge}${owner ? ` · ${owner}` : ''}`
+  const suffix = `${badge}${owner ? ` · ${owner}` : ''}`
+  const head = `- ${fmtCode(fullName, md)}${suffix}`
   const full = desc ? `${head} — ${fmtText(desc, md)}` : head
   if (byteLength(full) <= maxBytes) return full
   if (desc) {
     const trimmed = fitText(desc, maxBytes, (s) => `${head} — ${fmtText(s, md)}`)
     if (trimmed) return trimmed
   }
-  return byteLength(head) <= maxBytes
-    ? head
-    : fitText(fullName, maxBytes, (s) => `- ${fmtCode(s, md)}`)
+  if (byteLength(head) <= maxBytes) return head
+  if (suffix) {
+    const withSuffix = fitText(fullName, maxBytes, (s) => `- ${fmtCode(s, md)}${suffix}`)
+    if (withSuffix) return withSuffix
+  }
+  return fitText(fullName, maxBytes, (s) => `- ${fmtCode(s, md)}`)
 }
 
 function formatCommandBlock(
@@ -272,32 +279,48 @@ function formatCommandBlock(
   const fullName = `${prefix}${singleLine(cmd.name)}`
   const badge = PERMISSION_BADGE[cmd.permission] ? ` ${PERMISSION_BADGE[cmd.permission]}` : ''
   const bullet = md ? '- ' : '  '
-  const desc = cleanText(cmd.description, DETAIL_DESC_MAX_CHARS)
-  const lines = [
-    includePlugin
-      ? `${fmtCode(fullName, md)}${badge}`
-      : `${fmtCode(fullName, md)}${badge}${desc ? ` — ${fmtText(desc, md)}` : ''}`,
-  ]
-  if (includePlugin) {
-    const owner = formatPluginTitle(cmd.plugin, cmd.pluginDisplayName, md)
-    if (owner) lines.push(`${bullet}所属插件：${owner}`)
-    if (desc) lines.push(`${bullet}说明：${fmtText(desc, md)}`)
-  }
+  const owner = includePlugin ? formatPluginTitle(cmd.plugin, cmd.pluginDisplayName, md) : ''
   const aliases = cmd.aliases.map(singleLine).filter(Boolean)
-  if (aliases.length > 0) {
-    lines.push(`${bullet}别名：${aliases.map((a) => fmtCode(`${prefix}${a}`, md)).join('、')}`)
+
+  const render = (descMax: number, usageMax: number, aliasLimit?: number): string => {
+    const desc = cleanText(cmd.description, descMax)
+    const lines = [
+      includePlugin
+        ? `${fmtCode(fullName, md)}${badge}`
+        : `${fmtCode(fullName, md)}${badge}${desc ? ` — ${fmtText(desc, md)}` : ''}`,
+    ]
+    if (includePlugin) {
+      if (owner) lines.push(`${bullet}所属插件：${owner}`)
+      if (desc) lines.push(`${bullet}说明：${fmtText(desc, md)}`)
+    }
+    if (aliases.length > 0) {
+      const capped = aliasLimit !== undefined && aliases.length > aliasLimit
+      const shown = capped ? aliases.slice(0, aliasLimit) : aliases
+      const tail = capped ? ` 等 ${aliases.length} 个` : ''
+      lines.push(`${bullet}别名：${shown.map((a) => fmtCode(`${prefix}${a}`, md)).join('、')}${tail}`)
+    }
+    const usage = cleanText(cmd.usage, usageMax)
+    if (usage) lines.push(`${bullet}用法：${fmtCode(usage, md)}`)
+    lines.push(`${bullet}权限：${PERMISSION_LABEL[cmd.permission]}`)
+    if (cmd.scenes?.length) {
+      lines.push(`${bullet}场景：${cmd.scenes.map((s) => SCENE_LABEL[s] ?? s).join('、')}`)
+    }
+    if (cmd.bare) lines.push(`${bullet}触发：支持不带前缀直接触发`)
+    return lines.join('\n')
   }
-  const usage = cleanText(cmd.usage, DETAIL_USAGE_MAX_CHARS)
-  if (usage) lines.push(`${bullet}用法：${fmtCode(usage, md)}`)
-  lines.push(`${bullet}权限：${PERMISSION_LABEL[cmd.permission]}`)
-  if (cmd.scenes?.length) {
-    lines.push(`${bullet}场景：${cmd.scenes.map((s) => SCENE_LABEL[s] ?? s).join('、')}`)
-  }
-  if (cmd.bare) lines.push(`${bullet}触发：支持不带前缀直接触发`)
-  const block = lines.join('\n')
-  return byteLength(block) <= maxBytes
-    ? block
-    : formatCommandLine(cmd, prefix, md, undefined, maxBytes)
+
+  const full = render(DETAIL_DESC_MAX_CHARS, DETAIL_USAGE_MAX_CHARS)
+  if (byteLength(full) <= maxBytes) return full
+
+  const trimmed = render(DETAIL_TRIM_DESC_MAX_CHARS, DETAIL_TRIM_USAGE_MAX_CHARS, DETAIL_TRIM_MAX_ALIASES)
+  if (byteLength(trimmed) <= maxBytes) return trimmed
+
+  const fallbackOwner = includePlugin
+    ? formatPluginTitle(cmd.plugin, cmd.pluginDisplayName, md, {
+        maxBytes: Math.min(160, Math.max(0, Math.floor(maxBytes / 2))),
+      })
+    : undefined
+  return formatCommandLine(cmd, prefix, md, fallbackOwner || undefined, maxBytes)
 }
 
 function packWithOmit(
@@ -348,62 +371,80 @@ function formatOtherCommandsSection(
   return [heading, ...packed, ...(hint ? [hint] : [])].join('\n')
 }
 
+type PageBlock = string | { text: string; forceNewPage?: boolean }
+
+interface PageNavOpts {
+  pageCmd: (nextPage: number) => string
+  footerExtra?: string
+  md: boolean
+}
+
+function buildPageNav(page: number, total: number, opts: PageNavOpts): string {
+  const target = opts.pageCmd(page < total ? page + 1 : 1)
+  const action = page < total ? '查看下一页' : '返回首页'
+  const nav = `（第 ${page}/${total} 页，发送 ${fmtCode(target, opts.md)} ${action}）`
+  return opts.footerExtra ? `${nav}\n${opts.footerExtra}` : nav
+}
+
+function sampleFooterReserve(opts: PageNavOpts): { footerReserve: number; useFullFooter: boolean } {
+  const sampleBytes = byteLength(buildPageNav(1, 2, opts)) + 16
+  const useFullFooter = sampleBytes <= MAX_FOOTER_BYTES
+  return { useFullFooter, footerReserve: useFullFooter ? sampleBytes : 32 }
+}
+
 function chunkLinesWithHeading(
   lines: readonly string[],
   heading: string,
   contHeading: string,
   budget: number,
-): string[] {
-  const chunks: string[] = []
+): PageBlock[] {
+  const chunks: PageBlock[] = []
   let cur: string[] = []
   for (const line of lines) {
     const next = cur.length === 0 ? [heading, line].filter(Boolean) : [...cur, line]
     if (cur.length > 0 && byteLength(next.join('\n')) > budget) {
-      chunks.push(cur.join('\n'))
+      chunks.push({ text: cur.join('\n'), forceNewPage: chunks.length > 0 })
       cur = [contHeading, line].filter(Boolean)
     } else {
       cur = next
     }
   }
-  if (cur.length > 0) chunks.push(cur.join('\n'))
+  if (cur.length > 0) chunks.push({ text: cur.join('\n'), forceNewPage: chunks.length > 0 })
   return chunks
 }
 
 function paginateBlocks(
-  blocks: readonly string[],
-  opts: {
+  blocks: readonly PageBlock[],
+  opts: PageNavOpts & {
     firstHeader: string
     contHeader: string
     singleFooter?: string
-    pageCmd: (nextPage: number) => string
-    footerExtra?: string
-    md: boolean
   },
 ): string[] {
-  const single = joinParts([opts.firstHeader, ...blocks, opts.singleFooter ?? ''])
-  if (byteLength(single) <= MAX_MESSAGE_BYTES) return [single]
+  const items = blocks
+    .map((b) => (typeof b === 'string' ? { text: b, forceNewPage: false } : b))
+    .filter((b) => Boolean(b.text))
 
-  const buildNav = (page: number, total: number) => {
-    const target = opts.pageCmd(page < total ? page + 1 : 1)
-    const action = page < total ? '查看下一页' : '返回首页'
-    const nav = `（第 ${page}/${total} 页，发送 ${fmtCode(target, opts.md)} ${action}）`
-    return opts.footerExtra ? `${nav}\n${opts.footerExtra}` : nav
+  if (!items.some((b) => b.forceNewPage)) {
+    const single = joinParts([opts.firstHeader, ...items.map((b) => b.text), opts.singleFooter ?? ''])
+    if (byteLength(single) <= MAX_MESSAGE_BYTES) return [single]
   }
-  const sampleBytes = byteLength(buildNav(1, 2)) + 16
-  const useFullFooter = sampleBytes <= MAX_FOOTER_BYTES
-  const footerReserve = useFullFooter ? sampleBytes : 32
+
+  const { footerReserve, useFullFooter } = sampleFooterReserve(opts)
 
   const pages: string[][] = []
   let current: string[] = []
-  for (const block of blocks) {
-    if (!block) continue
+  for (const block of items) {
     const header = pages.length === 0 ? opts.firstHeader : opts.contHeader
     const budget = MAX_MESSAGE_BYTES - byteLength(header) - footerReserve - (header ? 4 : 2)
-    if (current.length > 0 && byteLength(joinParts([...current, block])) > budget) {
+    if (
+      current.length > 0 &&
+      (block.forceNewPage || byteLength(joinParts([...current, block.text])) > budget)
+    ) {
       pages.push(current)
-      current = [block]
+      current = [block.text]
     } else {
-      current.push(block)
+      current.push(block.text)
     }
   }
   if (current.length > 0) pages.push(current)
@@ -418,7 +459,7 @@ function paginateBlocks(
     const page = i + 1
     const header = i === 0 ? opts.firstHeader : opts.contHeader
     const body = joinParts([header, ...sections])
-    const full = useFullFooter ? joinParts([body, buildNav(page, pages.length)]) : ''
+    const full = useFullFooter ? joinParts([body, buildPageNav(page, pages.length, opts)]) : ''
     if (full && byteLength(full) <= MAX_MESSAGE_BYTES) return full
     const short = joinParts([body, `（第 ${page}/${pages.length} 页）`])
     return byteLength(short) <= MAX_MESSAGE_BYTES ? short : clampMessage(body)
@@ -426,7 +467,7 @@ function paginateBlocks(
 }
 
 function renderPagedBlocks(
-  blocks: readonly string[],
+  blocks: readonly PageBlock[],
   page: number,
   opts: Parameters<typeof paginateBlocks>[1] & { rawQuery: string; prefix: string },
 ): OutgoingMessage {
@@ -454,35 +495,41 @@ function renderOverview(
   const header = md ? '**可用指令**' : '可用指令'
   const rawHint = `发送 ${fmtCode(`${prefix}helps <插件名或指令名>`, md)} 查看详细用法`
   const hint = byteLength(rawHint) <= 180 ? rawHint : ''
-  const chunkBudget = MAX_MESSAGE_BYTES - byteLength(header) - MAX_FOOTER_BYTES - 4
-  const splitLimit =
-    plugins.length === 1
-      ? MAX_MESSAGE_BYTES - byteLength(header) - (hint ? byteLength(hint) + 2 : 0) - 2
-      : chunkBudget
-
-  const blocks = plugins.flatMap((plugin) => {
-    const heading = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true, bracket: true })
-    const contHeading = formatPluginTitle(plugin.plugin, plugin.displayName, md, {
-      bold: true, bracket: true, continuation: true,
-    })
-    const lines = plugin.commands.map((cmd) => formatCommandLine(cmd, prefix, md)).filter(Boolean)
-    if (lines.length === 0) return heading ? [heading] : []
-    const whole = [heading, ...lines].filter(Boolean).join('\n')
-    return byteLength(whole) <= splitLimit
-      ? [whole]
-      : chunkLinesWithHeading(lines, heading, contHeading, chunkBudget)
-  })
-
-  return renderPagedBlocks(blocks, page, {
+  const pageOpts = {
     firstHeader: header,
     contHeader: header,
     singleFooter: hint,
-    pageCmd: (p) => `${prefix}helps ${p}`,
+    pageCmd: (p: number) => `${prefix}helps ${p}`,
     footerExtra: hint,
     rawQuery: rawQuery ?? String(page),
     prefix,
     md,
+  }
+
+  const sections = plugins.map((plugin) => {
+    const heading = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true, bracket: true })
+    const lines = plugin.commands.map((cmd) => formatCommandLine(cmd, prefix, md)).filter(Boolean)
+    const whole = lines.length === 0 ? heading : [heading, ...lines].filter(Boolean).join('\n')
+    return { plugin, heading, lines, whole }
   })
+
+  const unsplit = sections.map((s) => s.whole).filter(Boolean)
+  if (byteLength(joinParts([header, ...unsplit, hint])) <= MAX_MESSAGE_BYTES) {
+    return renderPagedBlocks(unsplit, page, pageOpts)
+  }
+
+  const { footerReserve } = sampleFooterReserve(pageOpts)
+  const bodyBudget = MAX_MESSAGE_BYTES - byteLength(header) - footerReserve - (header ? 4 : 2)
+  const blocks: PageBlock[] = sections.flatMap(({ plugin, heading, lines, whole }) => {
+    if (lines.length === 0) return heading ? [heading] : []
+    if (byteLength(whole) <= bodyBudget) return [whole]
+    const contHeading = formatPluginTitle(plugin.plugin, plugin.displayName, md, {
+      bold: true, bracket: true, continuation: true,
+    })
+    return chunkLinesWithHeading(lines, heading, contHeading, bodyBudget)
+  })
+
+  return renderPagedBlocks(blocks, page, pageOpts)
 }
 
 function renderPluginDetail(
@@ -499,12 +546,22 @@ function renderPluginDetail(
   const rawDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
   const desc = rawDesc ? fitText(rawDesc, 360, (s) => fmtText(s, md)) : ''
   const firstHeader = [heading, desc].filter(Boolean).join('\n')
+  const pluginId = singleLine(plugin.plugin)
+  const pageOpts = {
+    firstHeader,
+    contHeader,
+    pageCmd: (p: number) => `${prefix}helps ${pluginId} ${p}`,
+    rawQuery: rawQuery ?? query,
+    prefix,
+    md,
+  }
 
+  const { footerReserve } = sampleFooterReserve(pageOpts)
   const maxHeaderBytes = Math.max(byteLength(firstHeader), byteLength(contHeader))
   const blockBudget =
     plugin.commands.length + (otherCommands.length > 0 ? 1 : 0) <= 1
       ? MAX_MESSAGE_BYTES - byteLength(firstHeader) - (firstHeader ? 2 : 0)
-      : MAX_MESSAGE_BYTES - maxHeaderBytes - MAX_FOOTER_BYTES - 4
+      : MAX_MESSAGE_BYTES - maxHeaderBytes - footerReserve - (maxHeaderBytes > 0 ? 4 : 2)
 
   const blocks = plugin.commands
     .map((cmd) => formatCommandBlock(cmd, prefix, md, false, blockBudget))
@@ -514,15 +571,7 @@ function renderPluginDetail(
     if (other) blocks.push(other)
   }
 
-  const pluginId = singleLine(plugin.plugin)
-  return renderPagedBlocks(blocks, page, {
-    firstHeader,
-    contHeader,
-    pageCmd: (p) => `${prefix}helps ${pluginId} ${p}`,
-    rawQuery: rawQuery ?? query,
-    prefix,
-    md,
-  })
+  return renderPagedBlocks(blocks, page, pageOpts)
 }
 
 function renderCommandDetails(

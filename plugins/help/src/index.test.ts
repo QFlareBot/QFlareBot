@@ -1157,4 +1157,334 @@ describe('help 内置插件', () => {
       }
     }
   })
+
+  it('总览分页按实际页脚预算切分：可放单页时不拆（续），多页时绝不同页出现标题与（续）', async () => {
+    const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
+    const makeCommands = (plugin: string, displayName: string, count: number, desc: string): CommandCatalogEntry[] =>
+      Array.from({ length: count }, (_, i) => ({
+        plugin,
+        pluginDisplayName: displayName,
+        name: `${plugin}-${String(i + 1).padStart(2, '0')}`,
+        aliases: [],
+        description: desc,
+        bare: false,
+        permission: 'member' as const,
+        permitted: true,
+      }))
+
+    // 插件 A 约 1226B（旧逻辑在 1180B 处误拆）：配 ~60B 插件 B 时整体可放单页，零（续）
+    const pluginA1220: PluginCommandCatalog = {
+      plugin: 'plugin-a',
+      displayName: '插件甲',
+      commands: makeCommands(
+        'plugin-a',
+        '插件甲',
+        12,
+        '插件甲功能操作说明用于验证总览分页字节预算边界测试项',
+      ),
+    }
+    const pluginB60: PluginCommandCatalog = {
+      plugin: 'plugin-b',
+      displayName: '插件乙',
+      commands: makeCommands('plugin-b', '插件乙', 1, '简短指令'),
+    }
+
+    const singleSnap = buildSnapshot([pluginA1220, pluginB60])
+    const singleOverview = markdownOf(
+      (
+        await runCommand(help, 'helps', '', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(singleSnap) } },
+        })
+      ).replies[0],
+    )
+    expect(utf8Bytes(singleOverview)).toBeGreaterThan(1300)
+    expect(utf8Bytes(singleOverview)).toBeLessThanOrEqual(1500)
+    expect(singleOverview).toContain('**插件甲**（plugin-a）')
+    expect(singleOverview).toContain('**插件乙**（plugin-b）')
+    expect(singleOverview).not.toContain('（续）')
+    expect(singleOverview).not.toContain('第 1/')
+
+    // 插件 A 约 1226B + 插件 B 约 540B：进入多页，但插件 A 未超真实正文预算，整块放第 1 页且零（续）
+    const pluginB500: PluginCommandCatalog = {
+      plugin: 'plugin-b',
+      displayName: '插件乙',
+      commands: makeCommands(
+        'plugin-b',
+        '插件乙',
+        6,
+        '插件乙常规业务操作说明用于撑开多页总览布局',
+      ),
+    }
+    const multiSnap = buildSnapshot([pluginA1220, pluginB500])
+    const multiP1 = markdownOf(
+      (
+        await runCommand(help, 'helps', '', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(multiSnap) } },
+        })
+      ).replies[0],
+    )
+    const multiP2 = markdownOf(
+      (
+        await runCommand(help, 'helps', '2', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(multiSnap) } },
+        })
+      ).replies[0],
+    )
+    expect(utf8Bytes(multiP1)).toBeGreaterThan(1300)
+    expect(utf8Bytes(multiP1)).toBeLessThanOrEqual(1500)
+    expect(utf8Bytes(multiP2)).toBeLessThanOrEqual(1500)
+    expect(multiP1).toContain('**插件甲**（plugin-a）')
+    expect(multiP1).not.toContain('（续）')
+    expect(multiP2).toContain('**插件乙**（plugin-b）')
+    expect(multiP2).not.toContain('**插件甲**（plugin-a）')
+
+    // 插件 A 约 1426B（真超真实正文预算）+ 插件 B 约 540B：拆出的（续）块强制新页，绝不同页出现
+    const pluginA1420: PluginCommandCatalog = {
+      plugin: 'plugin-a',
+      displayName: '插件甲',
+      commands: makeCommands(
+        'plugin-a',
+        '插件甲',
+        14,
+        '插件甲功能操作说明用于验证总览分页字节预算边界测试项',
+      ),
+    }
+    const splitSnap = buildSnapshot([pluginA1420, pluginB500])
+    const splitP1 = markdownOf(
+      (
+        await runCommand(help, 'helps', '', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(splitSnap) } },
+        })
+      ).replies[0],
+    )
+    const totalPages = Number(/第 1\/(\d+) 页/.exec(splitP1)![1])
+    expect(totalPages).toBeGreaterThanOrEqual(2)
+    const pages = [splitP1]
+    for (let p = 2; p <= totalPages; p += 1) {
+      pages.push(
+        markdownOf(
+          (
+            await runCommand(help, 'helps', String(p), {
+              session: { scene: 'group' },
+              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(splitSnap) } },
+            })
+          ).replies[0],
+        ),
+      )
+    }
+    for (const pageText of pages) {
+      expect(utf8Bytes(pageText)).toBeLessThanOrEqual(1500)
+      const lines = pageText.split('\n')
+      const hasStart = lines.includes('**插件甲**（plugin-a）')
+      const hasCont = lines.includes('**插件甲**（plugin-a）（续）')
+      expect(hasStart && hasCont).toBe(false)
+    }
+    expect(pages.some((p) => p.split('\n').includes('**插件甲**（plugin-a）'))).toBe(true)
+    expect(pages.some((p) => p.split('\n').includes('**插件甲**（plugin-a）（续）'))).toBe(true)
+  })
+
+  it('插件详情按真实页脚预算排版并在超预算时做中间裁剪，避免长描述骤然塌缩为单行', async () => {
+    const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
+    const pluginDesc100 = '插'.repeat(100)
+    const cmdDesc200 = '说'.repeat(200)
+
+    // 1. 100 汉字插件简介 + 200 汉字指令说明 + 用法/别名/权限/场景：按真实页脚预算可完整保留详情字段
+    const normalRichPlugin: PluginCommandCatalog = {
+      plugin: 'rich',
+      displayName: '丰富插件',
+      description: pluginDesc100,
+      commands: [
+        {
+          plugin: 'rich',
+          pluginDisplayName: '丰富插件',
+          name: 'analyze',
+          aliases: ['分析', '统计', '报表', '导出', '摘要'],
+          description: cmdDesc200,
+          usage: '/analyze <目标> [--format json|csv] [--range 7d]',
+          bare: true,
+          permission: 'group_admin',
+          scenes: ['group', 'c2c'],
+          permitted: true,
+        },
+        {
+          plugin: 'rich',
+          pluginDisplayName: '丰富插件',
+          name: 'status',
+          aliases: [],
+          description: '查看当前运行状态',
+          bare: false,
+          permission: 'member',
+          permitted: true,
+        },
+      ],
+    }
+
+    const normalReply = markdownOf(
+      (
+        await runCommand(help, 'helps', 'rich', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(buildSnapshot([normalRichPlugin])) } },
+        })
+      ).replies[0],
+    )
+    expect(utf8Bytes(normalReply)).toBeLessThanOrEqual(1500)
+    expect(normalReply).toContain('`/analyze` [群管]')
+    expect(normalReply).toContain('- 别名：')
+    expect(normalReply).toContain('- 用法：`/analyze <目标> [--format json|csv] [--range 7d]`')
+    expect(normalReply).toContain('- 权限：群主/群管理员')
+    expect(normalReply).toContain('- 场景：群聊、单聊')
+    expect(normalReply).toContain('- 触发：支持不带前缀直接触发')
+
+    // 2. 完整块超出真实页预算时触发中间裁剪（描述约 80 字、用法约 60 字、别名限 3 个并标注「等 N 个」），不塌缩为单行
+    const denseRichPlugin: PluginCommandCatalog = {
+      plugin: 'dense',
+      displayName: '密集插件',
+      description: pluginDesc100,
+      commands: [
+        {
+          plugin: 'dense',
+          pluginDisplayName: '密集插件',
+          name: 'analyze',
+          aliases: ['分析一', '统计二', '报表三', '导出四', '摘要五', '归档六'],
+          description: cmdDesc200,
+          usage: `/analyze ${'参'.repeat(100)}`,
+          bare: false,
+          permission: 'group_admin',
+          scenes: ['group', 'c2c'],
+          permitted: true,
+        },
+        {
+          plugin: 'dense',
+          pluginDisplayName: '密集插件',
+          name: 'status',
+          aliases: [],
+          description: '查看当前状态',
+          bare: false,
+          permission: 'member',
+          permitted: true,
+        },
+      ],
+    }
+
+    const trimmedReply = markdownOf(
+      (
+        await runCommand(help, 'helps', 'dense', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(buildSnapshot([denseRichPlugin])) } },
+        })
+      ).replies[0],
+    )
+    expect(utf8Bytes(trimmedReply)).toBeLessThanOrEqual(1500)
+    expect(trimmedReply).toContain('`/analyze` [群管] — ')
+    expect(trimmedReply).toContain(`— ${'说'.repeat(79)}…`)
+    expect(trimmedReply).toContain('- 别名：`/分析一`、`/统计二`、`/报表三` 等 6 个')
+    expect(trimmedReply).toContain(`- 用法：\`/analyze ${'参'.repeat(50)}…\``)
+    expect(trimmedReply).toContain('- 权限：群主/群管理员')
+    expect(trimmedReply).toContain('- 场景：群聊、单聊')
+  })
+
+  it('同名指令冲突详情退化为单行摘要时仍保留所属插件标识', async () => {
+    const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
+    // 4 个超长别名使完整块与中间裁剪块（3 个别名）均超出单块上限，强制退化到 formatCommandLine
+    const hugeAliases = Array.from({ length: 4 }, (_, i) => `别名${i}-${'超'.repeat(180)}`)
+    const conflictSnap = buildSnapshot([
+      {
+        plugin: 'alpha',
+        displayName: '阿尔法插件',
+        commands: [
+          {
+            plugin: 'alpha',
+            pluginDisplayName: '阿尔法插件',
+            name: 'deploy',
+            aliases: hugeAliases,
+            description: '阿尔法发布指令',
+            usage: '/deploy <环境>',
+            bare: false,
+            permission: 'bot_admin',
+            permitted: true,
+          },
+        ],
+      },
+      {
+        plugin: 'beta',
+        displayName: '贝塔插件',
+        commands: [
+          {
+            plugin: 'beta',
+            pluginDisplayName: '贝塔插件',
+            name: 'deploy',
+            aliases: [],
+            description: '贝塔发布指令',
+            usage: '/deploy [目标]',
+            bare: false,
+            permission: 'member',
+            permitted: true,
+          },
+        ],
+      },
+    ])
+
+    const mdReply = markdownOf(
+      (
+        await runCommand(help, 'helps', '/deploy', {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(conflictSnap) } },
+        })
+      ).replies[0],
+    )
+    expect(utf8Bytes(mdReply)).toBeLessThanOrEqual(1500)
+    expect(mdReply).toContain('`/deploy` [超管] · 阿尔法插件（alpha） — 阿尔法发布指令')
+    expect(mdReply).toContain('所属插件：贝塔插件（beta）')
+
+    // 极端场景：冲突指令名本身超过 1452 字节，裁剪指令名时也保留所属插件标识
+    const ultraLongCmd = 'c'.repeat(1450)
+    const longNameConflict = buildSnapshot([
+      {
+        plugin: 'alpha',
+        displayName: '阿尔法插件',
+        commands: [
+          {
+            plugin: 'alpha',
+            pluginDisplayName: '阿尔法插件',
+            name: ultraLongCmd,
+            aliases: [],
+            description: '超长名指令',
+            bare: false,
+            permission: 'member',
+            permitted: true,
+          },
+        ],
+      },
+      {
+        plugin: 'beta',
+        displayName: '贝塔插件',
+        commands: [
+          {
+            plugin: 'beta',
+            pluginDisplayName: '贝塔插件',
+            name: ultraLongCmd,
+            aliases: [],
+            description: '贝塔超长名指令',
+            bare: false,
+            permission: 'member',
+            permitted: true,
+          },
+        ],
+      },
+    ])
+    const longNameReply = markdownOf(
+      (
+        await runCommand(help, 'helps', `/${ultraLongCmd}`, {
+          session: { scene: 'group' },
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(longNameConflict) } },
+        })
+      ).replies[0],
+    )
+    expect(utf8Bytes(longNameReply)).toBeLessThanOrEqual(1500)
+    expect(longNameReply).toContain('阿尔法插件（alpha）')
+  })
 })
