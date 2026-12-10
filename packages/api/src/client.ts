@@ -155,13 +155,13 @@ export class QQBotClient implements BotApi {
     return { status: res.status, data: res.data as T }
   }
 
-  private request(method: HttpMethod, path: string, body?: unknown, deadline?: number): Promise<JsonResponse> {
-    const b = (body ?? {}) as Record<string, unknown>
-    // 消息重试沿用原 msg_id/event_id + msg_seq；主动消息和通用写操作没有去重凭据，不重放。
-    const message = method === 'POST' && /\/messages$/.test(path) &&
-      !!(b.msg_id || b.event_id) && typeof b.msg_seq === 'number'
-    // append 流在网络中断时无法确认分片是否已追加，交给流状态机停止，避免重复文本。
-    const upload = method === 'POST' && /\/files$/.test(path) && b.srv_send_msg === false
+  private request(
+    method: HttpMethod,
+    path: string,
+    body?: unknown,
+    options: { deadline?: number; retry?: boolean } = {},
+  ): Promise<JsonResponse> {
+    const retry = options.retry ?? (method === 'GET' || (method as string) === 'HEAD')
     const json = body === undefined ? null : JSON.stringify(body)
     let lastToken: string | undefined
     return requestJson(this.fetchImpl, this.baseUrl + path, async (refreshToken, ctx) => {
@@ -185,21 +185,32 @@ export class QQBotClient implements BotApi {
         },
         body: json,
       }
-    }, { retry: method === 'GET' || message || upload, refreshToken: true, ...(deadline !== undefined ? { deadline } : {}) })
+    }, { retry, refreshToken: true, ...(options.deadline !== undefined ? { deadline: options.deadline } : {}) })
   }
 
   /** raw 的兜底版本：token 获取失败等异常转成失败结果，供返回 SendResult 的方法使用 */
-  private async safeRaw(method: HttpMethod, path: string, body?: unknown, deadline?: number): Promise<JsonResponse & { error?: string }> {
+  private async safeRaw(
+    method: HttpMethod,
+    path: string,
+    body?: unknown,
+    options?: { deadline?: number; retry?: boolean },
+  ): Promise<JsonResponse & { error?: string }> {
     try {
-      return await this.request(method, path, body, deadline)
+      return await this.request(method, path, body, options)
     } catch (err) {
       return failedRequest(err)
     }
   }
 
   /** raw 的抛错版本：HTTP 或业务错误抛 QQApiError */
-  async call<T = unknown>(method: HttpMethod, path: string, body?: unknown, what = path): Promise<T> {
-    const { status, data, traceId } = await this.request(method, path, body)
+  async call<T = unknown>(
+    method: HttpMethod,
+    path: string,
+    body?: unknown,
+    what = path,
+    options?: { retry?: boolean },
+  ): Promise<T> {
+    const { status, data, traceId } = await this.request(method, path, body, options)
     if (apiFailed(status, data)) throw new QQApiError(status, data, `${what} 失败 (HTTP ${status})`, traceId)
     return data as T
   }
@@ -223,7 +234,8 @@ export class QQBotClient implements BotApi {
     }
     if (media.filename) body.file_name = media.filename
 
-    const res = await this.request('POST', filesPath(target), body, deadline)
+    // srv_send_msg: false 仅上传媒体不直接发消息，可安全重试一次
+    const res = await this.request('POST', filesPath(target), body, { deadline, retry: true })
     if (apiFailed(res.status, res.data)) throw new QQApiError(res.status, res.data, '上传富媒体失败', res.traceId)
     const data = res.data as { file_info?: string; file_uuid?: string; ttl?: number } | null
     if (!data?.file_info) throw new QQApiError(res.status, data, '上传富媒体未返回 file_info', res.traceId)
@@ -269,7 +281,9 @@ export class QQBotClient implements BotApi {
     }
 
     const path = messagePath(target)
-    let response = await this.safeRaw('POST', path, body, deadline)
+    // 仅 v2 被动回复携带 (msg_id/event_id, msg_seq) 去重凭据可安全重试一次；频道 v1 无 msg_seq，主动消息与 wakeup 无去重凭据，均不重放。
+    const retry = Boolean((body.msg_id || body.event_id) && typeof body.msg_seq === 'number' && Number.isFinite(body.msg_seq))
+    let response = await this.safeRaw('POST', path, body, { deadline, retry })
     const markdown = body.markdown as { content?: string } | undefined
     // 只在明确的原生 Markdown 权限拒绝时降级；键盘/模板不能静默丢失交互或内容。
     if (apiFailed(response.status, response.data) && isMarkdownDenied(response.data) &&
@@ -278,7 +292,7 @@ export class QQBotClient implements BotApi {
       delete fallback.markdown
       fallback.content = msg.text || markdown.content
       if (isV2Scene(target.scene)) fallback.msg_type = MsgType.Text
-      response = await this.safeRaw('POST', path, fallback, deadline)
+      response = await this.safeRaw('POST', path, fallback, { deadline, retry })
     }
     const result = toSendResult(response)
     this.onSent?.(target, result)

@@ -152,7 +152,12 @@ export function validateManifest(m: Manifest): string[] {
   const errors: string[] = []
   if (typeof m.name !== 'string' || !NAME_PATTERN.test(m.name))
     errors.push(`name 非法：${String(m.name)}（小写字母、数字、- 或 _）`)
-  if (typeof m.version !== 'string' || !/^\d+\.\d+\.\d+/.test(m.version))
+  if (
+    typeof m.version !== 'string' ||
+    !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(
+      m.version,
+    )
+  )
     errors.push(`version 不是合法 semver：${String(m.version)}`)
   // 清单里写的是最低要求：不高于当前契约就能装（见 API_VERSION）
   if (!Number.isInteger(m.apiVersion) || m.apiVersion < 1)

@@ -66,7 +66,7 @@ export function createGroupApi(client: Caller): GroupApi {
         {
           ...(patch.isEnable ? { is_enable: patch.isEnable } : {}),
           ...(patch.expireAt ? { expire_at: toRfc3339(patch.expireAt) } : {}),
-          ...(patch.remark ? { remark: patch.remark } : {}),
+          ...(patch.remark !== undefined ? { remark: patch.remark } : {}),
           ...(patch.groupAction
             ? {
                 group_action: {

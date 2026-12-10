@@ -106,6 +106,51 @@ describe('mock ctx.db 走线上的表名检查', () => {
     expect(seen).toHaveLength(1)
   })
 
+  it('rewriteSql: true 时把替换完前缀的 SQL（exec 同步压行）交给替身，便于直接对接 node:sqlite', async () => {
+    const { db, seen } = recordingDB()
+    const batches: DBStatement[][] = []
+    const ctx = createMockContext(
+      { name: 'my-plugin' },
+      {
+        rewriteSql: true,
+        db: {
+          ...db,
+          batch: async <T>(s: readonly DBStatement[]) => {
+            batches.push([...s])
+            return s.map(() => ({ changes: 1, results: [] as T[] }))
+          },
+        },
+      },
+    )
+    const ddl = `
+      CREATE TABLE IF NOT EXISTS {notes} (
+        id INTEGER PRIMARY KEY, -- 主键
+        body TEXT
+      );
+    `
+    await ctx.db.exec(ddl)
+    await ctx.db.run('INSERT INTO {notes} (id) VALUES (?)', 1)
+    await ctx.db.all('SELECT * FROM {notes}')
+    await ctx.db.first('SELECT * FROM {notes} WHERE id = ?', 1)
+    await ctx.db.batch([{ sql: 'UPDATE {notes} SET body = ? WHERE id = ?', params: ['ok', 1] }])
+
+    expect(seen[0]!.method).toBe('exec')
+    expect(seen[0]!.sql).not.toContain('\n')
+    expect(seen[0]!.sql).not.toContain('--')
+    expect(seen[0]!.sql.replace(/\s+/g, ' ').trim()).toBe(
+      'CREATE TABLE IF NOT EXISTS p_my_plugin_notes ( id INTEGER PRIMARY KEY, body TEXT );',
+    )
+    expect(seen.slice(1)).toEqual([
+      { method: 'run', sql: 'INSERT INTO p_my_plugin_notes (id) VALUES (?)', params: [1] },
+      { method: 'all', sql: 'SELECT * FROM p_my_plugin_notes', params: [] },
+      { method: 'first', sql: 'SELECT * FROM p_my_plugin_notes WHERE id = ?', params: [1] },
+    ])
+    expect(batches).toEqual([[{ sql: 'UPDATE p_my_plugin_notes SET body = ? WHERE id = ?', params: ['ok', 1] }]])
+
+    // 越界表名照常拒绝
+    await expect(ctx.db.run('DELETE FROM rt_installs')).rejects.toThrow(/不属于本插件的表名/)
+  })
+
   it('没注入替身：先查表名，合规的再报「未提供 db」', async () => {
     const ctx = createMockContext(plugin)
     expect(ctx.db.table('notes')).toBe('p_hello_notes')
@@ -231,11 +276,19 @@ describe('mock session 的新字段与群接口路径', () => {
     expect(createMockSession().isBotAdmin).toBe(false)
   })
 
-  it('审批入群申请记录的路径带群 id，和线上一致', async () => {
+  it('审批入群申请记录的路径带群 id，和线上一致；uploadMedia 也会记入 calls', async () => {
     const ctx = createMockContext(plugin)
     await ctx.api.group.reviewJoinRequest('G1', 'M1', { approve: true }, 'JR1')
     expect(ctx.api.calls.at(-1)).toMatchObject({ method: 'POST', path: '/v2/groups/G1/approval_join_request/M1' })
     expect(ctx.api.appId).toBe('mock-bot')
+
+    const uploaded = await ctx.api.uploadMedia({ scene: 'group', id: 'G1' }, { type: 'image', url: 'https://example.test/a.png' })
+    expect(uploaded.fileInfo).toBe('mock-file-info')
+    expect(ctx.api.calls.at(-1)).toEqual({
+      method: 'POST',
+      path: 'upload:group:G1',
+      body: { type: 'image', url: 'https://example.test/a.png' },
+    })
   })
 
   it('canReply 默认由 messageId / EVENT_ID_REPLYABLE 推导，支持显式覆盖', async () => {

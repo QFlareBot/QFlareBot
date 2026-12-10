@@ -13,6 +13,8 @@ interface Field {
   label: string
   min: number
   max: number
+  /** 步进无显式终点（`*`、`a/n`）时的上限；星期 7 只是周日 0 的别名，默认步进只走到 6（周六） */
+  stepMax?: number
   /** 可写的英文缩写，下标 i 对应值 min + i */
   names?: readonly string[]
 }
@@ -26,8 +28,9 @@ const MONTH: Field = {
   max: 12,
   names: ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'],
 }
-// 上限是 7：7 也是周日（Vixie cron 的写法），`1-7`、`5-7` 这类区间要能写
-const WEEKDAY: Field = { label: '星期', min: 0, max: 7, names: ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'] }
+// 上限是 7：7 也是周日（Vixie cron 的写法），`1-7`、`5-7` 这类区间要能写；
+// 步进默认上限为 6，避免 `1/2` 展开到 7 导致周日与周一连续触发
+const WEEKDAY: Field = { label: '星期', min: 0, max: 7, stepMax: 6, names: ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'] }
 
 const FIELDS = [MINUTE, HOUR, DAY, MONTH, WEEKDAY] as const
 
@@ -65,8 +68,9 @@ function parseField(expr: string, field: Field, allowed: boolean[]): string | nu
       step = Number(stepText)
     }
 
+    const stepMax = field.stepMax ?? field.max
     let lo = field.min
-    let hi = field.max
+    let hi = stepMax
     if (range !== '*') {
       const ends = range.split('-')
       if (ends.length > 2) return `「${part}」不是合法的区间`
@@ -81,8 +85,8 @@ function parseField(expr: string, field: Field, allowed: boolean[]): string | nu
         values.push(v)
       }
       lo = values[0]!
-      // 单个值带步进（`5/15`）是从它到上限；不带就是它自己
-      hi = values[1] ?? (stepText !== undefined ? field.max : lo)
+      // 单个值带步进（`5/15`）是从它到步进上限（星期到 6，若起点本身写 7 则仅 7）；不带就是它自己
+      hi = values[1] ?? (stepText !== undefined ? Math.max(lo, stepMax) : lo)
       // 不支持绕回（SAT-SUN）：以前这种区间就从来不会命中，报出来比静默不跑强
       if (lo > hi) return `区间「${range}」的起点比终点大`
     }

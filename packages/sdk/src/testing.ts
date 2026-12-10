@@ -332,51 +332,52 @@ export function createRecordingApi(): RecordingApi {
   const record = (method: string, path: string, body?: unknown) => {
     calls.push(body === undefined ? { method, path } : { method, path, body })
   }
+  const enc = encodeURIComponent
   const group: GroupApi = {
     async info(g) {
-      record('GET', `/v2/groups/${g}/info`)
+      record('GET', `/v2/groups/${enc(g)}/info`)
       return {}
     },
     async botState(g) {
-      record('GET', `/v2/groups/${g}/bot_state`)
+      record('GET', `/v2/groups/${enc(g)}/bot_state`)
       return {}
     },
     async members(g, cursor) {
-      record('GET', `/v2/groups/${g}/members?cursor=${cursor ?? ''}`)
+      record('GET', `/v2/groups/${enc(g)}/members?cursor=${enc(cursor ?? '')}`)
       return { members: [], nextCursor: '' }
     },
     async member(g, m) {
-      record('GET', `/v2/groups/${g}/members/${m}`)
+      record('GET', `/v2/groups/${enc(g)}/members/${enc(m)}`)
       return { member_openid: m, username: '', member_role: 'member', bot: false, joined_at: '' }
     },
     async removeMembers(g, ids, o) {
-      record('POST', `/v2/groups/${g}/batch_remove_members`, { member_openids: ids, ...o })
+      record('POST', `/v2/groups/${enc(g)}/batch_remove_members`, { member_openids: ids, ...o })
       return { failedBlacklist: [] }
     },
     async blacklist(g) {
-      record('GET', `/v2/groups/${g}/member_blacklist`)
+      record('GET', `/v2/groups/${enc(g)}/member_blacklist`)
       return {}
     },
     async updateBlacklist(g, op, ids) {
-      record('POST', `/v2/groups/${g}/member_blacklist`, { op, member_openids: ids })
+      record('POST', `/v2/groups/${enc(g)}/member_blacklist`, { op, member_openids: ids })
       return { failed: [] }
     },
     async mute(g, ops) {
-      record('POST', `/v2/groups/${g}/restrict_chat_setting`, { members: ops })
+      record('POST', `/v2/groups/${enc(g)}/restrict_chat_setting`, { members: ops })
     },
     async muteState(g) {
-      record('GET', `/v2/groups/${g}/restrict_chat_setting`)
+      record('GET', `/v2/groups/${enc(g)}/restrict_chat_setting`)
       return {}
     },
     async joinRequests(g) {
-      record('GET', `/v2/groups/${g}/join_request_list`)
+      record('GET', `/v2/groups/${enc(g)}/join_request_list`)
       return []
     },
     async reviewJoinRequest(g, m, decision, id) {
-      record('POST', `/v2/groups/${g}/approval_join_request/${m}`, { ...decision, join_request_id: id })
+      record('POST', `/v2/groups/${enc(g)}/approval_join_request/${enc(m)}`, { ...decision, join_request_id: id })
     },
     async joinStrategies(cursor = '') {
-      record('GET', `/v2/groups/join_approval_strategy${cursor ? `?cursor=${cursor}` : ''}`)
+      record('GET', `/v2/groups/join_approval_strategy${cursor ? `?cursor=${enc(cursor)}` : ''}`)
       return { strategies: [], nextCursor: '' }
     },
     async createJoinStrategy(input) {
@@ -384,17 +385,17 @@ export function createRecordingApi(): RecordingApi {
       return { strategyId: 'st_mock', isEnable: input.isEnable ?? 'on', expireAt: '' }
     },
     async updateJoinStrategy(strategyId, patch) {
-      record('PATCH', `/v2/groups/join_approval_strategy/${strategyId}`, patch)
+      record('PATCH', `/v2/groups/join_approval_strategy/${enc(strategyId)}`, patch)
       return { expireAt: '', ...(patch.isEnable ? { isEnable: patch.isEnable } : {}) }
     },
     async deleteJoinStrategy(strategyId) {
-      record('DELETE', `/v2/groups/join_approval_strategy/${strategyId}`)
+      record('DELETE', `/v2/groups/join_approval_strategy/${enc(strategyId)}`)
     },
     async executeJoinStrategy(strategyId) {
-      record('POST', `/v2/groups/join_approval_strategy/${strategyId}/execute`)
+      record('POST', `/v2/groups/join_approval_strategy/${enc(strategyId)}/execute`)
     },
     async updateJoinStrategyWhitelist(strategyId, op, qqNumbers) {
-      record('POST', `/v2/groups/join_approval_strategy/${strategyId}/whitelist_users`, { op, whitelist_users: qqNumbers })
+      record('POST', `/v2/groups/join_approval_strategy/${enc(strategyId)}/whitelist_users`, { op, whitelist_users: qqNumbers })
       return { whitelistUserCount: qqNumbers.length }
     },
   }
@@ -414,7 +415,8 @@ export function createRecordingApi(): RecordingApi {
       record('POST', `send:${target.scene}:${target.id}`, { message, options })
       return OK
     },
-    async uploadMedia() {
+    async uploadMedia(target, media) {
+      record('POST', `upload:${target.scene}:${target.id}`, media)
       return { fileInfo: 'mock-file-info', fileUuid: 'mock-uuid', ttl: 86400 }
     },
     async typing(user, seconds) {
@@ -442,10 +444,13 @@ export interface MockContextOptions<C = unknown> {
   kv?: ScopedKV
   /**
    * ctx.db 的替身。插件的 SQL 先按线上的规则检查（`{表名}` 占位、越界表名一律抛错，`exec` 还查引号内换行），
-   * 不合规就抛和线上一样的错；通过了再原样交给替身——替身收到的仍是插件写的 SQL，按原文断言的测试不受影响。
+   * 不合规就抛和线上一样的错；通过了默认原样交给替身——替身收到的仍是插件写的 SQL，按原文断言的测试不受影响。
+   * 设 `rewriteSql: true` 时会把替换完 `{表名}` 后的 SQL（`exec` 同步压成单行）交给替身，便于直接对接 `node:sqlite`。
    * `ctx.db.table()` 固定返回线上的前缀，不走替身
    */
   db?: ScopedDB
+  /** 是否把替换 `{表名}` 后的 SQL 交给 `options.db`（默认 `false`，保持原始 SQL 便于断言） */
+  rewriteSql?: boolean
   r2?: ScopedR2
   api?: BotApi
   logger?: Logger
@@ -482,30 +487,31 @@ export function createMockContext<C = unknown>(
   // 没注入替身时检查完再报「未提供 db」，越界的 SQL 先看到的是越界那条错
   const prefix = tablePrefix(plugin.name)
   const inner = options.db
+  const rewriteSql = options.rewriteSql === true
   const db: PluginDB = {
     table: (n) => prefix + n,
     async exec(sql) {
-      flattenForExec(scopeSql(sql, prefix))
-      return inner ? inner.exec(sql) : unavailable()
+      const scoped = flattenForExec(scopeSql(sql, prefix))
+      return inner ? inner.exec(rewriteSql ? scoped : sql) : unavailable()
     },
     async run(sql, ...params) {
-      scopeSql(sql, prefix)
-      return inner ? inner.run(sql, ...params) : unavailable()
+      const scoped = scopeSql(sql, prefix)
+      return inner ? inner.run(rewriteSql ? scoped : sql, ...params) : unavailable()
     },
     async all<T>(sql: string, ...params: unknown[]) {
-      scopeSql(sql, prefix)
-      return inner ? inner.all<T>(sql, ...params) : unavailable()
+      const scoped = scopeSql(sql, prefix)
+      return inner ? inner.all<T>(rewriteSql ? scoped : sql, ...params) : unavailable()
     },
     async first<T>(sql: string, ...params: unknown[]) {
-      scopeSql(sql, prefix)
-      return inner ? inner.first<T>(sql, ...params) : unavailable()
+      const scoped = scopeSql(sql, prefix)
+      return inner ? inner.first<T>(rewriteSql ? scoped : sql, ...params) : unavailable()
     },
     async batch<T>(statements: readonly DBStatement[]) {
-      for (const s of statements) scopeSql(s.sql, prefix)
+      const scoped = statements.map((s) => ({ ...s, sql: scopeSql(s.sql, prefix) }))
       if (!inner) return unavailable()
       // 逐条模拟做不到线上的「整批回滚」，也分不清哪条该回 changes、哪条该回 results，不如让替身自己实现
       if (!inner.batch) throw new Error('注入的 db 替身没有实现 batch：用 node:sqlite 的话，在事务里逐条执行、每条返回 { changes, results }')
-      return statements.length ? inner.batch<T>(statements) : []
+      return statements.length ? inner.batch<T>(rewriteSql ? scoped : statements) : []
     },
   }
 

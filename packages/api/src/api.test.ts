@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { signCallback, verifyEvent, getKeyPair, bytesToHex } from './crypto.js'
+import { signCallback, verifyEvent, getKeyPair, hexToBytes, bytesToHex } from './crypto.js'
 import { createTokenProvider, memoryTokenCache } from './token.js'
 import { QQBotClient } from './client.js'
 import { QQApiError } from './errors.js'
@@ -48,6 +48,33 @@ describe('crypto', () => {
     await expect(getKeyPair('')).rejects.toThrow(/AppSecret 为空/)
     // webhook 入口是 catch 住返回 false 的，不会把异常抛给平台
     expect(await verifyEvent('', '1789651239', '{}', 'aabb')).toBe(false)
+  })
+
+  it('hexToBytes 校验合法十六进制字符，拒绝非 hex 输入', () => {
+    expect(hexToBytes('')).toEqual(new Uint8Array([]))
+    expect(hexToBytes('0aFF10')).toEqual(new Uint8Array([0x0a, 0xff, 0x10]))
+    expect(() => hexToBytes('abc')).toThrow(/偶数/)
+    for (const bad of ['zz', '1g', ' 1', '+1', '-1', '0x']) {
+      expect(() => hexToBytes(bad), bad).toThrow(/非法字符/)
+    }
+  })
+
+  it('getKeyPair 命中复用缓存，超过 64 条上限时按 LRU 淘汰最久未用项', async () => {
+    const first = getKeyPair('lru-secret-0')
+    expect(getKeyPair('lru-secret-0')).toBe(first)
+    await first
+
+    let last!: Promise<CryptoKeyPair>
+    for (let i = 1; i <= 64; i++) {
+      last = getKeyPair(`lru-secret-${i}`)
+    }
+    await last
+
+    // 最新一项仍在缓存中，最早一项已被淘汰并重新派生
+    expect(getKeyPair('lru-secret-64')).toBe(last)
+    const rederived = getKeyPair('lru-secret-0')
+    expect(rederived).not.toBe(first)
+    await rederived
   })
 })
 
@@ -351,9 +378,10 @@ describe('入群自动审批策略', () => {
     })
   })
 
-  it('修改：group_action 与启停字段', async () => {
+  it('修改：group_action 与启停字段，支持传空字符串清空 remark', async () => {
     const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ is_enable: 'off' }))
-    const out = await makeClient(fetchMock).group.updateJoinStrategy('st_1', {
+    const api = makeClient(fetchMock).group
+    const out = await api.updateJoinStrategy('st_1', {
       isEnable: 'off',
       groupAction: { op: 'add', groupOpenids: ['G2'] },
     })
@@ -363,6 +391,10 @@ describe('入群自动审批策略', () => {
       is_enable: 'off',
       group_action: { op: 'add', group_openids: ['G2'] },
     })
+
+    await api.updateJoinStrategy('st_1', { remark: '' })
+    expect(JSON.parse(String(fetchMock.mock.calls[1]![1]!.body))).toEqual({ remark: '' })
+
     await expect(
       makeClient(vi.fn(async () => jsonResponse({}))).group.updateJoinStrategy('st_1', {
         groupAction: { op: 'add' },

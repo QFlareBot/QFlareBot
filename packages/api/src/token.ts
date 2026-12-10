@@ -52,22 +52,40 @@ export function memoryTokenCache(): TokenCache {
   }
 }
 
-function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (!signal) return promise
-  if (signal.aborted) {
+function raceSignal<T>(promise: Promise<T>, signal?: AbortSignal, deadline?: number): Promise<T> {
+  if (signal?.aborted) {
     promise.catch(() => {})
     return Promise.reject(signal.reason)
   }
+  if (deadline !== undefined && deadline <= Date.now()) {
+    promise.catch(() => {})
+    return Promise.reject(timeoutError())
+  }
+  if (!signal && deadline === undefined) return promise
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason)
-    signal.addEventListener('abort', onAbort, { once: true })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const cleanup = () => {
+      if (timer !== undefined) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    }
+    const onAbort = () => {
+      cleanup()
+      reject(signal!.reason)
+    }
+    if (signal) signal.addEventListener('abort', onAbort, { once: true })
+    if (deadline !== undefined) {
+      timer = setTimeout(() => {
+        cleanup()
+        reject(timeoutError())
+      }, Math.max(0, deadline - Date.now()))
+    }
     promise.then(
       (value) => {
-        signal.removeEventListener('abort', onAbort)
+        cleanup()
         resolve(value)
       },
       (err) => {
-        signal.removeEventListener('abort', onAbort)
+        cleanup()
         reject(err)
       },
     )
@@ -83,7 +101,6 @@ function timeoutError(): Error {
 interface InflightRefresh {
   promise: Promise<string>
   controller: AbortController
-  deadline: number | undefined
   waiters: number
 }
 
@@ -105,12 +122,12 @@ export function createTokenProvider(options: TokenProviderOptions): TokenProvide
    */
   let inflight: InflightRefresh | null = null
 
-  async function refresh(gen: number, signal: AbortSignal, deadline?: number): Promise<string> {
+  async function refresh(gen: number, signal: AbortSignal): Promise<string> {
     const res = await requestJson(fetchImpl, tokenUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ appId: options.appId, clientSecret: options.secret }),
-    }, { retry: true, signal, ...(deadline !== undefined ? { deadline } : {}) })
+    }, { retry: true, signal })
     const data = (res.data ?? {}) as { access_token?: string; expires_in?: number | string }
     if (apiFailed(res.status, data) || !data.access_token) {
       throw new QQApiError(res.status, data, '获取 AccessToken 失败，请检查 AppID 与 AppSecret', res.traceId)
@@ -134,19 +151,20 @@ export function createTokenProvider(options: TokenProviderOptions): TokenProvide
       const force = getOptions?.force === true
       const failedToken = getOptions?.failedToken
       signal?.throwIfAborted()
+      if (deadline !== undefined && deadline <= Date.now()) throw timeoutError()
       if (!invalidated) {
         if (!force) {
-          const cached = await raceSignal(cache.get(), signal)
+          const cached = await raceSignal(cache.get(), signal, deadline)
           signal?.throwIfAborted()
           if (isUsable(cached, skew)) return cached.token
         } else if (failedToken !== undefined) {
           // 401 强制刷新前先检查缓存是否已有其他请求或 isolate 换好的新 token，避免重复刷新与写 KV。
-          let cached = await raceSignal(cache.get(), signal)
+          let cached = await raceSignal(cache.get(), signal, deadline)
           signal?.throwIfAborted()
           if (isUsable(cached, skew) && cached.token !== failedToken) return cached.token
           if (cached && cache.invalidateMemory) {
             cache.invalidateMemory()
-            cached = await raceSignal(cache.get(), signal)
+            cached = await raceSignal(cache.get(), signal, deadline)
             signal?.throwIfAborted()
             if (isUsable(cached, skew) && cached.token !== failedToken) return cached.token
             if (cached?.token === failedToken) cache.invalidateMemory()
@@ -156,17 +174,21 @@ export function createTokenProvider(options: TokenProviderOptions): TokenProvide
         }
       }
 
+      signal?.throwIfAborted()
+      if (deadline !== undefined && deadline <= Date.now()) throw timeoutError()
+
       const gen = generation
       let entry = inflight
       if (!entry) {
         const controller = new AbortController()
         const created: InflightRefresh = {
           controller,
-          deadline,
           waiters: 0,
           promise: null!,
         }
-        created.promise = refresh(gen, controller.signal, deadline).finally(() => {
+        // 共享换 token 走统一的默认预算，不绑定首个调用方的短 deadline，
+        // 避免短超时等待方提前中止仍在被长超时调用方等待的请求；所有等待方都离场后才 abort。
+        created.promise = refresh(gen, controller.signal).finally(() => {
           if (inflight === created) inflight = null
         })
         created.promise.catch(() => {})
@@ -208,7 +230,7 @@ export function createTokenProvider(options: TokenProviderOptions): TokenProvide
           signal.addEventListener('abort', onAbort, { once: true })
         }
 
-        if (deadline !== undefined && (active.deadline === undefined || deadline < active.deadline)) {
+        if (deadline !== undefined) {
           const remaining = deadline - Date.now()
           if (remaining <= 0) {
             cancel(timeoutError())

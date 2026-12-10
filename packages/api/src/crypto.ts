@@ -8,10 +8,12 @@ const PKCS8_ED25519_PREFIX = new Uint8Array([
 ])
 
 const encoder = new TextEncoder()
+const MAX_KEY_CACHE_SIZE = 64
 const keyCache = new Map<string, Promise<CryptoKeyPair>>()
 
 export function hexToBytes(hex: string): Uint8Array {
   if (hex.length % 2 !== 0) throw new Error('hex 长度必须为偶数')
+  if (!/^[0-9a-fA-F]*$/.test(hex)) throw new Error('hex 包含非法字符')
   const bytes = new Uint8Array(hex.length / 2)
   for (let i = 0; i < bytes.length; i++) {
     bytes[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16)
@@ -51,17 +53,24 @@ async function deriveKeyPair(secret: string): Promise<CryptoKeyPair> {
   return { privateKey, publicKey }
 }
 
-/** 同一 secret 的密钥对只派生一次 */
+/** 同一 secret 的密钥对只派生一次（LRU 上限 64 条，避免内存无限增长） */
 export function getKeyPair(secret: string): Promise<CryptoKeyPair> {
-  let pair = keyCache.get(secret)
-  if (!pair) {
-    // 失败的派生不留缓存：否则一次瞬时错误会被永久记住，之后连重试的机会都没有
-    pair = deriveKeyPair(secret).catch((err: unknown) => {
-      keyCache.delete(secret)
-      throw err
-    })
-    keyCache.set(secret, pair)
+  const cached = keyCache.get(secret)
+  if (cached) {
+    keyCache.delete(secret)
+    keyCache.set(secret, cached)
+    return cached
   }
+  // 失败的派生不留缓存：否则一次瞬时错误会被永久记住，之后连重试的机会都没有
+  const pair = deriveKeyPair(secret).catch((err: unknown) => {
+    if (keyCache.get(secret) === pair) keyCache.delete(secret)
+    throw err
+  })
+  if (keyCache.size >= MAX_KEY_CACHE_SIZE) {
+    const oldest = keyCache.keys().next().value
+    if (oldest !== undefined) keyCache.delete(oldest)
+  }
+  keyCache.set(secret, pair)
   return pair
 }
 

@@ -155,6 +155,16 @@ describe('validateManifest', () => {
       ).toEqual([expect.stringContaining('通配只能出现在末尾')])
     }
   })
+
+  it('version 校验严格锚定 semver，拒绝末尾夹带非法字符、前导零与空段', () => {
+    const base = extractManifest(plugin, { version: '1.0.0' })
+    for (const ok of ['0.0.1', '0.9.1', '1.2.3', '1.2.3-alpha.1', '1.2.3+build.45', '1.2.3-rc.1+sha.abc', '1.0.0-alpha.1+build.123']) {
+      expect(validateManifest({ ...base, version: ok }), ok).toEqual([])
+    }
+    for (const bad of ['1.0.0 garbage', '1.0.0.4', '1.0.0/../../etc', 'v1.0.0', '1.0', '1.0.0-', '1.0.0+', '1.0.0-.', '1.0.0-..alpha', '1.0.0+.', '01.02.03']) {
+      expect(validateManifest({ ...base, version: bad }), bad).toEqual([expect.stringContaining('semver')])
+    }
+  })
 })
 
 describe('normalizePlugin', () => {

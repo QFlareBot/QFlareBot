@@ -199,6 +199,70 @@ describe('取消与期限透传', () => {
     await expect(p4).rejects.toThrow('p4 cancelled')
     expect(fetchSignal?.aborted).toBe(true)
   })
+
+  it('并发等待方期限互不影响：短 deadline 超时不中止长 deadline 共享的 inflight', async () => {
+    vi.useFakeTimers()
+    let fetchSignal: AbortSignal | undefined
+    let resolveFetch!: (res: Response) => void
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      fetchSignal = init?.signal ?? undefined
+      return new Promise<Response>((resolve, reject) => {
+        resolveFetch = resolve
+        fetchSignal!.addEventListener('abort', () => reject(fetchSignal!.reason), { once: true })
+      })
+    })
+    const provider = createTokenProvider({ appId: 'a', secret: 's', cache: empty(), fetchImpl })
+
+    const now = Date.now()
+    const pShort = provider.get({ deadline: now + 1_000 })
+    const pLong = provider.get({ deadline: now + 20_000 })
+    const shortCaught = pShort.catch((err: unknown) => err)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await shortCaught).toMatchObject({ name: 'TimeoutError', message: 'QQ API 请求超时' })
+    // 长 deadline 调用方仍在等待，底层 fetch 不能被提前中止
+    expect(fetchSignal?.aborted).toBe(false)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+
+    await vi.advanceTimersByTimeAsync(500)
+    resolveFetch(tokenResponse())
+    expect(await pLong).toBe('tok')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('两个不同 deadline 的并发等待方全部超时后，底层 fetch 才中止且无残留定时器', async () => {
+    vi.useFakeTimers()
+    let fetchSignal: AbortSignal | undefined
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      fetchSignal = init?.signal ?? undefined
+      return new Promise<Response>((_, reject) =>
+        fetchSignal!.addEventListener('abort', () => reject(fetchSignal!.reason), { once: true }),
+      )
+    })
+    const provider = createTokenProvider({ appId: 'a', secret: 's', cache: empty(), fetchImpl })
+
+    const now = Date.now()
+    const p1 = provider.get({ deadline: now + 1_000 }).catch((err: unknown) => err)
+    const p2 = provider.get({ deadline: now + 2_500 }).catch((err: unknown) => err)
+
+    await vi.advanceTimersByTimeAsync(1_000)
+    expect(await p1).toMatchObject({ name: 'TimeoutError' })
+    expect(fetchSignal?.aborted).toBe(false)
+
+    await vi.advanceTimersByTimeAsync(1_500)
+    expect(await p2).toMatchObject({ name: 'TimeoutError' })
+    expect(fetchSignal?.aborted).toBe(true)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('已过期的 deadline 直接超时，不触发底层 fetch', async () => {
+    const fetchImpl = vi.fn(async () => tokenResponse())
+    const provider = createTokenProvider({ appId: 'a', secret: 's', cache: empty(), fetchImpl })
+    await expect(provider.get({ deadline: Date.now() - 1 })).rejects.toMatchObject({ name: 'TimeoutError' })
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
 })
 
 describe('401 单次写入强制刷新与轮换复用', () => {

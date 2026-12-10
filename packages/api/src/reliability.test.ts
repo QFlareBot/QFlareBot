@@ -94,15 +94,28 @@ describe('有限重试与错误保留', () => {
     ])
   })
 
-  it('被动回复临时失败重试一次，msg_id/event_id 和序号保持不变', async () => {
+  it('v2 群聊与单聊被动回复临时失败重试一次，msg_id/event_id 和序号保持不变', async () => {
     vi.useFakeTimers()
-    const fetch = vi.fn<typeof fetch>().mockRejectedValueOnce(new TypeError('fetch failed')).mockResolvedValueOnce(json({ id: 'sent' }))
-    const result = client(fetch).sendMessage(target, 'hi', { eventId: 'E', msgSeq: 4 })
+    const fetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(json({ id: 'c2c-sent' }))
+      .mockResolvedValueOnce(json({ message: 'temporary' }, 503))
+      .mockResolvedValueOnce(json({ id: 'group-sent' }))
+    const api = client(fetch)
+
+    const c2c = api.sendMessage(target, 'hi', { eventId: 'E', msgSeq: 4 })
     await vi.advanceTimersByTimeAsync(250)
-    expect((await result).ok).toBe(true)
-    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(await c2c).toMatchObject({ ok: true, messageId: 'c2c-sent' })
     expect(body(fetch, 1)).toEqual({ msg_type: 0, content: 'hi', event_id: 'E', msg_seq: 4 })
     expect(body(fetch, 0)).toEqual(body(fetch, 1))
+
+    const group = api.sendMessage({ scene: 'group', id: 'G1' }, 'hello', { messageId: 'M', msgSeq: 2 })
+    await vi.advanceTimersByTimeAsync(250)
+    expect(await group).toMatchObject({ ok: true, messageId: 'group-sent' })
+    expect(body(fetch, 3)).toEqual({ msg_type: 0, content: 'hello', msg_id: 'M', msg_seq: 2 })
+    expect(body(fetch, 2)).toEqual(body(fetch, 3))
+    expect(fetch).toHaveBeenCalledTimes(4)
   })
 
   it('读取接口只重试一次，权限/限流/配额错误直接返回', async () => {
@@ -123,9 +136,55 @@ describe('有限重试与错误保留', () => {
     const fetch = vi.fn<typeof fetch>(async () => { throw new TypeError('network reset') })
     const api = client(fetch)
     expect((await api.sendMessage(target, 'active')).ok).toBe(false)
+    expect((await api.sendMessage(target, 'wake', { wakeup: true, messageId: 'ignored' })).ok).toBe(false)
+    expect((await api.sendMessage({ scene: 'guild', id: 'C1' }, 'active-guild')).ok).toBe(false)
     expect((await api.streamChunk('U', 'delta', { ...passive, index: 0, final: false })).ok).toBe(false)
     await expect(api.raw('POST', '/v2/panels', {})).rejects.toThrow('network reset')
+    // raw() 对 POST /messages 和 /files 不做路径嗅探重放
+    await expect(
+      api.raw('POST', '/v2/groups/G1/messages', { msg_type: 0, content: 'hi', msg_id: 'M1', msg_seq: 1 }),
+    ).rejects.toThrow('network reset')
+    await expect(
+      api.raw('POST', '/v2/groups/G1/files', { file_type: 1, srv_send_msg: false, url: 'https://example.test/a.png' }),
+    ).rejects.toThrow('network reset')
+    expect(fetch).toHaveBeenCalledTimes(7)
+  })
+
+  it('msgSeq 为 NaN 或 Infinity 时不启用重试', async () => {
+    const fetch = vi.fn<typeof fetch>(async () => json({ message: 'temporary' }, 503))
+    const api = client(fetch)
+    expect((await api.sendMessage(target, 'nan', { messageId: 'M1', msgSeq: Number.NaN })).ok).toBe(false)
+    expect((await api.sendMessage(target, 'inf', { messageId: 'M2', msgSeq: Number.POSITIVE_INFINITY })).ok).toBe(false)
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+
+  it('频道与频道私信被动回复无 msg_seq 去重键，超时或临时网络失败时不重放', async () => {
+    vi.useFakeTimers()
+    const fetch = vi
+      .fn<typeof fetch>()
+      .mockRejectedValueOnce(new TypeError('fetch failed'))
+      .mockResolvedValueOnce(json({ message: 'temporary' }, 503))
+      .mockImplementationOnce(async (_url, init) => new Promise<Response>((_, reject) => {
+        init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason), { once: true })
+      }))
+    const api = client(fetch)
+
+    const guildNetErr = await api.sendMessage({ scene: 'guild', id: 'C1' }, 'hi', { messageId: 'M1' })
+    expect(guildNetErr.ok).toBe(false)
+    expect(body(fetch, 0)).toEqual({ content: 'hi', msg_id: 'M1' })
+
+    const dm503 = await api.sendMessage({ scene: 'guild_dm', id: 'D1' }, 'hello', { eventId: 'E1' })
+    expect(dm503.ok).toBe(false)
+    expect(dm503.status).toBe(503)
+    expect(body(fetch, 1)).toEqual({ content: 'hello', event_id: 'E1' })
+
+    const guildTimeout = api.sendMessage({ scene: 'guild', id: 'C1' }, 'slow', { messageId: 'M2' })
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(await guildTimeout).toMatchObject({ ok: false, status: 0, error: 'QQ API 请求超时' })
+    expect(body(fetch, 2)).toEqual({ content: 'slow', msg_id: 'M2' })
+
     expect(fetch).toHaveBeenCalledTimes(3)
+    expect(vi.getTimerCount()).toBe(0)
   })
 
   it('媒体上传失败保留原始状态、业务错误码、响应体与 header traceId', async () => {
