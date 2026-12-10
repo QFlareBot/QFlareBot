@@ -1,3 +1,4 @@
+import { createSchemaEnsurer } from './d1Schema.js'
 import type { RuntimeEnv } from './types.js'
 
 /**
@@ -25,23 +26,18 @@ export interface SavedPanel {
 /** 一个场景最多记这么多项（一个插件的命令加起来也到不了） */
 const MAX_ITEMS = 500
 
-let schemaReady = new WeakSet<D1Database>()
-
-async function ensureSchema(db: D1Database): Promise<void> {
-  const set = schemaReady
-  if (set.has(db)) return
+const schema = createSchemaEnsurer(async (db) => {
   await db.exec(SCHEMA)
-  set.add(db)
-}
+})
 
 /** 测试用 */
 export function resetQQPanelSchema(): void {
-  schemaReady = new WeakSet()
+  schema.reset()
 }
 
 export async function readSavedPanel(env: RuntimeEnv, scope: string): Promise<SavedPanel | null> {
   if (!env.DB) return null
-  await ensureSchema(env.DB)
+  await schema.ensure(env.DB)
   const row = await env.DB.prepare(`SELECT data, sent_at FROM ${TABLE} WHERE scope = ?`).bind(scope).first<{ data: string; sent_at: number }>()
   if (!row) return null
   try {
@@ -66,7 +62,7 @@ export function parseSavedItems(value: unknown): SavedPanelItem[] | null {
 /** 写入并返回写入时刻；没绑 D1 返回 null（面板照样能发，只是记不住） */
 export async function writeSavedPanel(env: RuntimeEnv, scope: string, items: SavedPanelItem[]): Promise<number | null> {
   if (!env.DB) return null
-  await ensureSchema(env.DB)
+  await schema.ensure(env.DB)
   const now = Date.now()
   await env.DB.prepare(
     `INSERT INTO ${TABLE} (scope, data, sent_at) VALUES (?, ?, ?) ON CONFLICT(scope) DO UPDATE SET data = excluded.data, sent_at = excluded.sent_at`,

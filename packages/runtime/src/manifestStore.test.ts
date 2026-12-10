@@ -161,6 +161,119 @@ describe('存储', () => {
     const rows = await listInstalls(d1)
     expect(rows.map((r) => r.status).sort()).toEqual(['failed', 'ok'])
   })
+
+  it('markPendingBuilding 按指定 id 精确并入（AND id IN），不影响并发新增的 pending 与失败记录；空列表零写入', async () => {
+    const db = createManifestD1()
+    resetManifestSchema()
+    const queries: Array<{ sql: string; params: unknown[] }> = []
+    const realPrepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      const stmt = realPrepare(sql)
+      if (!sql.includes('AND id IN (')) return stmt
+      let bound: unknown[] = []
+      const origBind = stmt.bind.bind(stmt)
+      stmt.bind = (...p: unknown[]) => {
+        bound = p
+        return origBind(...p)
+      }
+      const origRun = stmt.run.bind(stmt)
+      stmt.run = (async () => {
+        queries.push({ sql, params: bound })
+        return origRun()
+      }) as typeof stmt.run
+      return stmt
+    }) as typeof db.prepare
+
+    const p1 = await insertInstall(db, { action: 'install', name: 'a', source: 'git:me/a@a1b2c3d4', manifestHash: 'h1', status: 'pending' }, 1000)
+    const p2 = await insertInstall(db, { action: 'install', name: 'b', source: 'git:me/b@a1b2c3d4', manifestHash: 'h2', status: 'pending' }, 1001)
+    const f1 = await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h0', status: 'failed', error: 'boom' }, 900)
+
+    await markPendingBuilding(db, 'build-1', [p1.id, f1.id])
+    expect(queries).toHaveLength(1)
+    expect(queries[0]!.sql).toContain("WHERE status = 'pending' AND id IN (?, ?)")
+    expect(db.installs.get(p1.id)).toMatchObject({ status: 'building', build_uuid: 'build-1' })
+    expect(db.installs.get(p2.id)).toMatchObject({ status: 'pending', build_uuid: null })
+    expect(db.installs.get(f1.id)).toMatchObject({ status: 'failed', build_uuid: null })
+
+    const writesBefore = db.writes.length
+    await markPendingBuilding(db, 'build-2', [])
+    expect(db.writes.length).toBe(writesBefore)
+    expect(db.installs.get(p2.id)).toMatchObject({ status: 'pending', build_uuid: null })
+  })
+
+  it('markPendingBuilding 超过 80 条 id 时自动分块，不撞 D1 单语句参数上限', async () => {
+    const db = createManifestD1()
+    resetManifestSchema()
+    const chunkSizes: number[] = []
+    const realPrepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      const stmt = realPrepare(sql)
+      if (!sql.includes('AND id IN (')) return stmt
+      let bound: unknown[] = []
+      const origBind = stmt.bind.bind(stmt)
+      stmt.bind = (...p: unknown[]) => {
+        bound = p
+        return origBind(...p)
+      }
+      const origRun = stmt.run.bind(stmt)
+      stmt.run = (async () => {
+        const [, ...ids] = bound as [string, ...string[]]
+        chunkSizes.push(ids.length)
+        return origRun()
+      }) as typeof stmt.run
+      return stmt
+    }) as typeof db.prepare
+
+    const ids: string[] = []
+    for (let i = 0; i < 95; i++) {
+      const rec = await insertInstall(db, { action: 'install', name: `p${i}`, source: 'git:me/a@a1b2c3d4', manifestHash: `h${i}`, status: 'pending' }, 1000 + i)
+      ids.push(rec.id)
+    }
+    await markPendingBuilding(db, 'build-bulk', ids)
+    expect(chunkSizes).toEqual([80, 15])
+    expect([...db.installs.values()].every((r) => r.status === 'building' && r.build_uuid === 'build-bulk')).toBe(true)
+  })
+
+  it('settlePendingInstalls 按指定 id 精确收敛，不误改未列入的 pending、building 或 failed；空列表零写入', async () => {
+    const db = createManifestD1()
+    resetManifestSchema()
+    const queries: string[] = []
+    const realPrepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      const stmt = realPrepare(sql)
+      if (!sql.includes('AND id IN (')) return stmt
+      let bound: unknown[] = []
+      const origBind = stmt.bind.bind(stmt)
+      stmt.bind = (...p: unknown[]) => {
+        bound = p
+        return origBind(...p)
+      }
+      const origRun = stmt.run.bind(stmt)
+      stmt.run = (async () => {
+        queries.push(sql)
+        return origRun()
+      }) as typeof stmt.run
+      return stmt
+    }) as typeof db.prepare
+
+    const p1 = await insertInstall(db, { action: 'uninstall', name: 'a', source: 'git:me/a@a1b2c3d4', manifestHash: 'h1', status: 'pending' }, 1000)
+    const p2 = await insertInstall(db, { action: 'install', name: 'b', source: 'git:me/b@a1b2c3d4', manifestHash: 'h2', status: 'pending' }, 1001)
+    const f1 = await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h0', status: 'failed', error: 'err' }, 900)
+    const b1 = await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h0', status: 'building', buildUuid: 'b-1' }, 950)
+
+    await settlePendingInstalls(db, [p1.id, f1.id, b1.id])
+    expect(queries).toHaveLength(1)
+    expect(queries[0]).toContain("WHERE status = 'pending' AND id IN (?, ?, ?)")
+    expect(db.installs.get(p1.id)).toMatchObject({ status: 'ok' })
+    expect(db.installs.get(p2.id)).toMatchObject({ status: 'pending' })
+    expect(db.installs.get(f1.id)).toMatchObject({ status: 'failed' })
+    expect(db.installs.get(b1.id)).toMatchObject({ status: 'building' })
+
+    const writesBefore = db.writes.length
+    await settlePendingInstalls(db, [])
+    expect(db.writes.length).toBe(writesBefore)
+    expect(db.installs.get(p2.id)).toMatchObject({ status: 'pending' })
+  })
 })
 
 describe('声明清单与构建错误', () => {

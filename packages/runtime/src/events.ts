@@ -1,4 +1,5 @@
 import type { Logger } from '@qqbot/sdk'
+import { createSchemaEnsurer } from './d1Schema.js'
 import type { DispatchReport } from './dispatcher.js'
 import { errorInfo } from './logger.js'
 import type { RuntimeEnv } from './types.js'
@@ -61,16 +62,11 @@ interface LiveStateCache {
   checkedAt: number
 }
 
-let schemaReady = new WeakSet<D1Database>()
-let liveStateCache = new WeakMap<D1Database, LiveStateCache>()
-
-async function ensureSchema(db: D1Database): Promise<void> {
-  const set = schemaReady
-  if (set.has(db)) return
+const schema = createSchemaEnsurer(async (db) => {
   // D1 的 exec 按行拆语句：三条一行一条，一次发过去，新 isolate 上只多一次往返而不是三次
   await db.exec(SCHEMA.join('\n'))
-  set.add(db)
-}
+})
+let liveStateCache = new WeakMap<D1Database, LiveStateCache>()
 
 export interface RecordInput {
   id: string
@@ -114,7 +110,7 @@ export async function recordEvent(env: RuntimeEnv, input: RecordInput, logger: L
     if (changes === 0) {
       liveStateCache.set(db, { until: 0, checkedAt: now })
     } else {
-      schemaReady.add(db)
+      schema.markReady(db)
       if (cached && cached.until <= now) liveStateCache.delete(db)
     }
   } catch (err) {
@@ -131,7 +127,7 @@ export async function recordEvent(env: RuntimeEnv, input: RecordInput, logger: L
 export async function setLiveDebug(env: RuntimeEnv, on: boolean): Promise<number | null> {
   const db = env.DB
   if (!db) return null
-  await ensureSchema(db)
+  await schema.ensure(db)
   const now = Date.now()
   const until = on ? now + LIVE_TTL_MS : 0
   await db.prepare(`UPDATE ${STATE_TABLE} SET until = ? WHERE id = 1`).bind(until).run()
@@ -145,7 +141,7 @@ export async function listEvents(
 ): Promise<EventRecord[]> {
   const db = env.DB
   if (!db) return []
-  await ensureSchema(db)
+  await schema.ensure(db)
   const limit = Math.min(LIVE_SLOTS, Math.max(1, options.limit ?? LIVE_SLOTS))
   const fields = COLUMNS.join(', ')
   const stmt = options.before
@@ -158,12 +154,12 @@ export async function listEvents(
 export async function clearEvents(env: RuntimeEnv): Promise<void> {
   const db = env.DB
   if (!db) return
-  await ensureSchema(db)
+  await schema.ensure(db)
   await db.exec(`DELETE FROM ${TABLE}`)
 }
 
 /** 测试用 */
 export function resetEventsSchema(): void {
-  schemaReady = new WeakSet()
+  schema.reset()
   liveStateCache = new WeakMap()
 }

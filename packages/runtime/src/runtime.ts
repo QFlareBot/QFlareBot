@@ -6,7 +6,6 @@ import { cronMatches } from './cron.js'
 import { pruneSeenEvents } from './dedupe.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
 import { error, json, PayloadTooLargeError } from './http.js'
-import { ensureReady } from './lifecycle.js'
 import { createLogger, errorInfo } from './logger.js'
 import { PluginRegistry } from './registry.js'
 import { handlePluginRoute, PLUGIN_ROUTE_PREFIX, pluginCorsPreflight } from './routes.js'
@@ -178,7 +177,7 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
           const def = await plugin.load()
           if (!def) return
           try {
-            await ensureReady(plugin, def, env, scope.contexts, logger)
+            await scope.contexts.ensureReady(plugin, def, logger)
           } catch (err) {
             logger.error('定时任务初始化失败', { plugin: name, ...errorInfo(err) })
             return

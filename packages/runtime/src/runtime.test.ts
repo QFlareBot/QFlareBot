@@ -614,6 +614,67 @@ describe('scheduled', () => {
     expect(order).toEqual(['provider:install', 'provider:boot', 'provider:factory', 'svc:called'])
   })
 
+  it('冷启动同一分钟定时任务同时命中提供者与消费者时，提供者 onInstall 仅执行一次且工厂等待其完成', async () => {
+    let installCount = 0
+    let installCompleted = false
+    const sawInstalledInFactory: boolean[] = []
+    const ran: string[] = []
+    const installEntered = Promise.withResolvers<void>()
+    const installGate = Promise.withResolvers<void>()
+
+    const providerA = definePlugin({
+      name: 'cron-provider-a',
+      version: '1.0.0',
+      hooks: {
+        onInstall: async () => {
+          installCount += 1
+          installEntered.resolve()
+          await installGate.promise
+          installCompleted = true
+        },
+      },
+      services: {
+        svcA: () => {
+          sawInstalledInFactory.push(installCompleted)
+          return () => 'from-a'
+        },
+      },
+      cron: [{ name: 'tick-a', cron: '* * * * *', handler: () => void ran.push('A') }],
+    })
+    const consumerB = definePlugin({
+      name: 'cron-consumer-b',
+      version: '1.0.0',
+      depends: { svcA: '*' },
+      cron: [
+        {
+          name: 'tick-b',
+          cron: '* * * * *',
+          handler: ({ ctx }) => void ran.push(`B:${ctx.service<() => string>('svcA')()}`),
+        },
+      ],
+    })
+
+    const runtime = createRuntime({ plugins: [providerA, consumerB] })
+    const tick = runtime.scheduled!(
+      { scheduledTime: Date.UTC(2026, 8, 18, 9, 0), cron: '* * * * *', noRetry() {} } as ScheduledController,
+      createEnv(),
+      createExecutionContext(),
+    )
+
+    await installEntered.promise
+    // 让并发分支 B 推进到 scope.contexts.prepare(B) -> ensureReady(A)，验证其等待共享 readyTasks 而非重复执行 onInstall
+    await new Promise((r) => setTimeout(r, 10))
+    expect(installCount).toBe(1)
+    expect(sawInstalledInFactory).toEqual([])
+
+    installGate.resolve()
+    await tick
+
+    expect(installCount).toBe(1)
+    expect(sawInstalledInFactory).toEqual([true])
+    expect(ran.sort()).toEqual(['A', 'B:from-a'])
+  })
+
   it('独立插件的定时任务并发执行，慢插件不会阻塞其他插件', async () => {
     const events: string[] = []
     const gate = Promise.withResolvers<void>()
@@ -1692,6 +1753,57 @@ describe('已卸载插件残留配置脱敏与附件 URL 规范化', () => {
       safeMode: true,
       plugins: { removed_llm: { enabled: true, config: { api_key: 'sk-secret-retained', model: 'gpt' } } },
     })
+  })
+
+  it('PUT /admin/snapshot 拒绝数组 plugins 或非普通对象请求体，合法快照照常保存', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const env = createEnv()
+    const initial = { revision: 2, plugins: { echo: { enabled: true } } }
+    env.KV.store.set('rt:snapshot', JSON.stringify(initial))
+    const put = (body: unknown) =>
+      runtime.fetch!(
+        new Request(`${BASE}/admin/snapshot`, {
+          method: 'PUT',
+          headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+        env,
+        createExecutionContext(),
+      )
+
+    for (const bad of [{ plugins: [] }, { plugins: ['echo'] }, { plugins: null }, []]) {
+      expect((await put(bad)).status).toBe(400)
+    }
+    expect(JSON.parse(env.KV.store.get('rt:snapshot')!)).toEqual(initial)
+
+    const ok = await put({ plugins: { echo: { enabled: false } } })
+    expect(ok.status).toBe(200)
+    expect(JSON.parse(env.KV.store.get('rt:snapshot')!)).toMatchObject({
+      revision: 3,
+      plugins: { echo: { enabled: false } },
+    })
+  })
+
+  it('PATCH /admin/snapshot 拒绝原型链键（toString / valueOf / constructor），返回 400 且不修改 KV', async () => {
+    const runtime = createRuntime({ plugins: [] })
+    const env = createEnv()
+    const initial = { revision: 2, plugins: { echo: { enabled: true } } }
+    env.KV.store.set('rt:snapshot', JSON.stringify(initial))
+    const patch = (body: Record<string, unknown>) =>
+      runtime.fetch!(
+        new Request(`${BASE}/admin/snapshot`, {
+          method: 'PATCH',
+          headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        }),
+        env,
+        createExecutionContext(),
+      )
+
+    for (const bad of [{ toString: 'evil' }, { valueOf: 1 }, { constructor: 'x' }]) {
+      expect((await patch(bad)).status).toBe(400)
+    }
+    expect(JSON.parse(env.KV.store.get('rt:snapshot')!)).toEqual(initial)
   })
 
   it('toAttachments 规范化协议相对、http 前缀域名与端口，并过滤空串与非法协议', () => {

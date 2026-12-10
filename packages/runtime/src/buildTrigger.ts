@@ -2,8 +2,7 @@
  * 经 Cloudflare Builds REST API 触发 Workers Builds 重建：确定构建目标（workerTag + triggerUuid）、
  * 补写 trigger 的构建配置、选分支触发并记账本（POST /admin/builds），以及改完清单之后要不要构建。
  */
-import { BUILD_COMMAND, CloudflareBuildsApi, DEPLOY_COMMAND, mergePathExcludes, productionBranchOf } from '@qqbot/projector'
-import { requireDb } from './adminDb.js'
+import { BUILD_COMMAND, CloudflareBuildsApi, DEPLOY_COMMAND, mergePathExcludes, productionBranchOf } from '@qqbot/projector/runtime'
 import { error, json, readJson } from './http.js'
 import { liveManifestHash } from './managedPlugins.js'
 import {
@@ -36,17 +35,28 @@ export async function buildAfterChange(
   hash: string,
 ): Promise<BuildResponse> {
   const db = scope.env.DB
+  let buildHash = hash
   if (db) {
     const live = await liveManifestHash(deps.registry)
     if (live !== null && live === hash) {
-      const building = (await listInFlightInstalls(db)).some((r) => r.status === 'building')
-      if (!building) {
-        await settlePendingInstalls(db)
-        return { skipped: true, reason: '插件清单已与线上部署一致，不需要构建' }
+      // 先读在途账本、再复核当前清单哈希：所有写路径都是「先改清单、再插 pending」，
+      // 所以只要 inFlight 里出现了并发写入的新 pending，后面的 currentHash 就一定不等于 live；
+      // 反之并发写入落在这之后时，其 id 不在 pendingIds 里，也不会被 settlePendingInstalls 误标成 ok。
+      const inFlight = await listInFlightInstalls(db)
+      const currentHash = await manifestHash(await listManifestPlugins(db))
+      if (currentHash === live) {
+        const building = inFlight.some((r) => r.status === 'building')
+        if (!building) {
+          const pendingIds = inFlight.filter((r) => r.status === 'pending').map((r) => r.id)
+          await settlePendingInstalls(db, pendingIds)
+          return { skipped: true, reason: '插件清单已与线上部署一致，不需要构建' }
+        }
+      } else {
+        buildHash = currentHash
       }
     }
   }
-  const build = await triggerProjectionBuild(scope, deps, undefined, hash)
+  const build = await triggerProjectionBuild(scope, deps, undefined, buildHash)
   return build.ok ? { buildUuid: build.buildUuid } : { error: build.error }
 }
 
@@ -233,9 +243,12 @@ async function triggerProjectionBuild(
   if (!env.CF_ACCOUNT_ID || !env.CF_BUILDS_TOKEN) {
     return { ok: false, status: 503, error: '自部署未配置：缺少 CF_ACCOUNT_ID / CF_BUILDS_TOKEN（设置步骤见 seed README）' }
   }
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return { ok: false, status: 503, error: '未绑定 D1，无法记录构建' }
 
+  // 在调用 Cloudflare API 之前锁定待并入的 pending id：触发构建的 HTTP 往返期间并发写入
+  // （或 build: false 暂存）的新记录不会在事后被误绑到这次更早的构建上。
+  const pendingIds = (await listInFlightInstalls(db)).filter((r) => r.status === 'pending').map((r) => r.id)
   const hash = knownHash ?? (await manifestHash(await listManifestPlugins(db)))
   const api = buildsApi(scope, deps)
   if (!api) return { ok: false, status: 503, error: '自部署未配置：缺少 CF_ACCOUNT_ID / CF_BUILDS_TOKEN' }
@@ -276,7 +289,7 @@ async function triggerProjectionBuild(
     }
   }
 
-  await markPendingBuilding(db, buildUuid)
+  await markPendingBuilding(db, buildUuid, pendingIds)
   const install = await insertInstall(db, {
     action: 'build',
     name: null,

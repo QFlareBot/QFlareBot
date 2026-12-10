@@ -1,3 +1,4 @@
+import { createSchemaEnsurer } from './d1Schema.js'
 import { Keys } from './store.js'
 import type { RuntimeEnv } from './types.js'
 
@@ -25,19 +26,14 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS ${TABLE} (slot INTEGER PRIMARY KEY, i
  */
 const CLAIM_SQL = `INSERT INTO ${TABLE} (slot, id) VALUES (?, ?) ON CONFLICT(slot) DO UPDATE SET id = excluded.id WHERE ${TABLE}.id != excluded.id`
 
-let schemaReady = new WeakSet<D1Database>()
-let legacyPruned = false
-
-async function ensureSchema(db: D1Database): Promise<void> {
-  const set = schemaReady
-  if (set.has(db)) return
+const schema = createSchemaEnsurer(async (db) => {
   await db.exec(SCHEMA)
-  set.add(db)
-}
+})
+let legacyPruned = false
 
 /** 测试用：清掉建表状态 */
 export function resetDedupeSchema(): void {
-  schemaReady = new WeakSet()
+  schema.reset()
   legacyPruned = false
 }
 
@@ -80,7 +76,7 @@ export async function claimEvent(env: RuntimeEnv, id: string, ttlSec: number): P
   if (!db) return claimViaKv(env, id, ttlSec)
 
   try {
-    await ensureSchema(db)
+    await schema.ensure(db)
     const result = await db.prepare(CLAIM_SQL).bind(dedupeSlot(id), id).run()
     return result.meta.changes === 1
   } catch {

@@ -2,8 +2,7 @@
  * 安装/构建账本与 Cloudflare 构建状态的同步：进行中的记录按 build_uuid 对上 Builds API 的结果，
  * 找不到的、卡了 24 小时的收敛成失败。面板打开时（GET /admin/builds）和 Cron 里各同步一次。
  */
-import type { BuildRecord } from '@qqbot/projector'
-import { requireDb } from './adminDb.js'
+import type { BuildRecord } from '@qqbot/projector/runtime'
 import { buildsApi, resolveBuildTargets } from './buildTrigger.js'
 import { error, json } from './http.js'
 import {
@@ -72,7 +71,7 @@ async function syncBuildLedger(
   }
 
   if (byUuid) {
-    let succeeded = false
+    const succeededUuids = new Set<string>()
     // 按 build_uuid 去重：这次构建并进来的安装、升级、卸载与构建本身共用一个 uuid，一条 UPDATE 就全改了。
     // 以前逐行各发一次、内存里其余行还是旧状态，于是每行都再发一次——批量装 10 个插件时每次状态变化写一百来行
     const seen = new Set<string>()
@@ -83,7 +82,7 @@ async function syncBuildLedger(
       if (!build) continue
       const { status: next, cfStatus } = buildToInstallState(build)
       const commitHash = build.build_trigger_metadata?.commit_hash ?? null
-      if (next === 'ok') succeeded = true
+      if (next === 'ok') succeededUuids.add(row.buildUuid)
       const changed = rows.some(
         (r) =>
           r.buildUuid === row.buildUuid &&
@@ -99,8 +98,6 @@ async function syncBuildLedger(
         })
       }
     }
-    // 有构建成功了：它拉的是当时的完整清单，里面每个插件都编过了，之前记下的构建错误都过时了
-    if (succeeded) await clearPluginBuildErrors(db).catch(() => {})
     // 构建列表里找不到的 in-flight 记录：超过 30 分钟仍不出现即收敛（同一个 uuid 只改一次，patchBuildRows 把同伴一起改成终态）
     const NOT_FOUND_MS = 30 * 60 * 1000
     for (const row of rows) {
@@ -112,10 +109,41 @@ async function syncBuildLedger(
         await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', cfStatus: 'not_found', error: message })
       }
     }
+    // 只在成功的构建是最新的（没有更新或同期的失败/进行中构建，也没有后续尚未构建的 pending 改动）时清空构建错误：
+    // 否则较早的一次构建延迟完成会把后来失败构建刚回报的 build_error 误擦掉。
+    if (succeededUuids.size > 0) {
+      await clearStaleBuildErrors(db, rows, succeededUuids).catch(() => {})
+    }
   }
 
   await settleStaleRecords(db, rows)
   return syncError
+}
+
+/**
+ * 只有当本次同步完成的 ok 构建确实是最新的（之后没有失败、进行中构建或未构建的 pending 改动）时才清 build_error，
+ * 避免较早的构建晚于较新的失败构建结束时把新错误抹掉。
+ */
+async function clearStaleBuildErrors(
+  db: D1Database,
+  syncedRows: readonly InstallRecord[],
+  succeededUuids: ReadonlySet<string>,
+): Promise<void> {
+  const recent = await listInstalls(db, 100)
+  let maxSucceededTs = -Infinity
+  for (const r of [...syncedRows, ...recent]) {
+    if (r.buildUuid && succeededUuids.has(r.buildUuid) && r.ts > maxSucceededTs) {
+      maxSucceededTs = r.ts
+    }
+  }
+  if (!Number.isFinite(maxSucceededTs)) return
+  const superseded = recent.some(
+    (r) =>
+      !(r.buildUuid && succeededUuids.has(r.buildUuid)) &&
+      ((r.ts >= maxSucceededTs && (r.status === 'failed' || r.status === 'building')) ||
+        (r.ts > maxSucceededTs && r.status === 'pending')),
+  )
+  if (!superseded) await clearPluginBuildErrors(db)
 }
 
 export function inFlight(row: InstallRecord): boolean {
@@ -197,7 +225,7 @@ export async function syncBuildLedgerOnSchedule(
 
 /** GET /admin/builds —— 安装/构建账本；配置了 CF_* 时顺带同步进行中构建的状态与 commit */
 export async function listBuildsStatus(scope: RequestScope, deps: AdminDeps): Promise<Response> {
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无安装记录', 503)
   const active = await listInFlightInstalls(db)
   const syncError = active.length ? await syncBuildLedger(db, active, scope, deps) : null

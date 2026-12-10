@@ -281,18 +281,28 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
           return { meta: { changes: 1 } }
         }
         if (sql.startsWith("UPDATE rt_installs SET status = 'building'")) {
-          const [build_uuid] = params as [string]
+          const [build_uuid, ...ids] = params as [string, ...string[]]
+          const idFilter = sql.includes('AND id IN (') ? new Set(ids) : null
+          let changes = 0
           for (const row of installs.values()) {
-            if (row.status === 'pending') {
+            if (row.status === 'pending' && (!idFilter || idFilter.has(row.id as string))) {
               row.status = 'building'
               row.build_uuid = build_uuid
+              changes++
             }
           }
-          return { meta: { changes: 1 } }
+          return { meta: { changes } }
         }
         if (sql.startsWith("UPDATE rt_installs SET status = 'ok' WHERE status = 'pending'")) {
-          for (const row of installs.values()) if (row.status === 'pending') row.status = 'ok'
-          return { meta: { changes: 1 } }
+          const idFilter = sql.includes('AND id IN (') ? new Set(params as string[]) : null
+          let changes = 0
+          for (const row of installs.values()) {
+            if (row.status === 'pending' && (!idFilter || idFilter.has(row.id as string))) {
+              row.status = 'ok'
+              changes++
+            }
+          }
+          return { meta: { changes } }
         }
         if (sql.startsWith('UPDATE rt_installs SET error = COALESCE(error, ?) WHERE build_uuid = ?')) {
           const [message, build_uuid] = params as [string, string]

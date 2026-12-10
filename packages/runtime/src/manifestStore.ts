@@ -1,5 +1,6 @@
 /** 清单存储与安装账本：D1 表 + 纯函数（哈希、源码解析） */
 import type { Manifest } from '@qqbot/sdk'
+import { createSchemaEnsurer } from './d1Schema.js'
 
 const TABLE_PLUGINS = 'rt_manifest_plugins'
 const TABLE_INSTALLS = 'rt_installs'
@@ -78,20 +79,19 @@ async function migratePluginColumns(db: D1Database): Promise<void> {
   }
 }
 
-let schemaReady = new WeakSet<D1Database>()
-
-async function ensureSchema(db: D1Database): Promise<void> {
-  const set = schemaReady
-  if (set.has(db)) return
+const schema = createSchemaEnsurer(async (db) => {
   // D1 的 exec 按行拆语句：每条压成一行，建表和索引只要一次往返
   await db.exec(SCHEMA.map((stmt) => stmt.replace(/\n\s*/g, ' ')).join('\n'))
   await migratePluginColumns(db)
-  set.add(db)
+})
+
+async function ensureSchema(db: D1Database): Promise<void> {
+  await schema.ensure(db)
 }
 
 /** 测试用：清掉建表状态 */
 export function resetManifestSchema(): void {
-  schemaReady = new WeakSet()
+  schema.reset()
 }
 
 /** D1 里记录的插件条目：构建机据此拉源码编译 */
@@ -347,22 +347,55 @@ export async function updateInstallById(
   await db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = ?, error = ? WHERE id = ?`).bind(patch.status, patch.error ?? null, id).run()
 }
 
+/** D1 单条 SQL 最多 100 个绑定参数；预留固定参数后按批分块 */
+const IN_CHUNK_SIZE = 80
+
 /**
- * 触发构建后，把所有 pending 记录并入这次构建。
+ * 触发构建后，把 pending 记录并入这次构建。
  *
  * 不按清单哈希筛：构建机在构建那一刻拉的是**最新**清单，触发之前写下的每一条改动都在里面。
  * 以前按哈希精确匹配，一次写好几条（批量更新）时每条记录存的是写它那一刻的哈希，
  * 只有最后一条对得上，前面几条会一直 pending，24 小时后被收敛成「失败」——其实早就上线了。
+ *
+ * 传入 `ids`（在调 Cloudflare API 之前采集的 pending id 列表）时，只并入这批记录：
+ * 避免在触发构建的 HTTP 往返期间并发写入（或 `build: false` 暂存）的新记录被误绑到这次构建。
  */
-export async function markPendingBuilding(db: D1Database, buildUuid: string): Promise<void> {
+export async function markPendingBuilding(db: D1Database, buildUuid: string, ids?: readonly string[]): Promise<void> {
   await ensureSchema(db)
-  await db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'building', build_uuid = ? WHERE status = 'pending'`).bind(buildUuid).run()
+  if (ids === undefined) {
+    await db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'building', build_uuid = ? WHERE status = 'pending'`).bind(buildUuid).run()
+    return
+  }
+  if (ids.length === 0) return
+  for (let i = 0; i < ids.length; i += IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    await db
+      .prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'building', build_uuid = ? WHERE status = 'pending' AND id IN (${placeholders})`)
+      .bind(buildUuid, ...chunk)
+      .run()
+  }
 }
 
-/** 清单改完已经和线上部署一致（撤销了还没上线的改动），pending 记录不用等构建，直接算完成 */
-export async function settlePendingInstalls(db: D1Database): Promise<void> {
+/**
+ * 清单改完已经和线上部署一致（撤销了还没上线的改动），pending 记录不用等构建，直接算完成。
+ * 传入 `ids` 时只收敛采集到的那批 pending 记录，避免误把并发写入的新 pending 或其它状态行改写成 ok。
+ */
+export async function settlePendingInstalls(db: D1Database, ids?: readonly string[]): Promise<void> {
   await ensureSchema(db)
-  await db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'ok' WHERE status = 'pending'`).run()
+  if (ids === undefined) {
+    await db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'ok' WHERE status = 'pending'`).run()
+    return
+  }
+  if (ids.length === 0) return
+  for (let i = 0; i < ids.length; i += IN_CHUNK_SIZE) {
+    const chunk = ids.slice(i, i + IN_CHUNK_SIZE)
+    const placeholders = chunk.map(() => '?').join(', ')
+    await db
+      .prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'ok' WHERE status = 'pending' AND id IN (${placeholders})`)
+      .bind(...chunk)
+      .run()
+  }
 }
 
 /**

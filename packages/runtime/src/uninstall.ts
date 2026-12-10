@@ -2,9 +2,8 @@
  * 卸载：DELETE /admin/manifest/plugins/:name 当场做完能做的（钩子、删清单、记账本、触发构建、尽力清数据），
  * 剩下的由 Cron 等插件真的不在部署里了再收尾（processPendingCleanups，待收尾记在 rt_pending_cleanups）。
  */
-import { doExportName } from '@qqbot/projector'
+import { doExportName } from '@qqbot/projector/runtime'
 import type { Manifest } from '@qqbot/sdk'
-import { requireDb } from './adminDb.js'
 import { BUILD_DEFERRED, buildAfterChange } from './buildTrigger.js'
 import { error, json } from './http.js'
 import { dependentsOf, knownManifests } from './installChecks.js'
@@ -61,7 +60,7 @@ export async function uninstallManifestPlugin(
   deps: AdminDeps,
   opts: { build?: boolean } = {},
 ): Promise<Response> {
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无法卸载插件', 503)
 
   const existing = await getManifestPlugin(db, name)

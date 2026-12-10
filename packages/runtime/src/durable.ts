@@ -9,7 +9,7 @@
  * 前缀完全一致，卸载时按前缀清理才清得干净。
  */
 import { QQBotClient } from '@qqbot/api'
-import { doExportName } from '@qqbot/projector'
+import { doExportName } from '@qqbot/projector/runtime'
 import {
   PLUGIN_SCOPE,
   type BotApi,

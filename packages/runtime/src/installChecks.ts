@@ -3,9 +3,8 @@
  * （conflicts、D1 表前缀、depends 的服务、新增的 DO 类），以及要提醒、但不拦的 warnings。
  * 除了拉清单、读 D1 里已装的条目，其余都是纯函数；卸载提示与面板列表也用这里的「已知插件的清单」。
  */
-import { doExportName } from '@qqbot/projector'
+import { doExportName } from '@qqbot/projector/runtime'
 import { CORE_COMMANDS_SERVICE, CORE_TOOLS_SERVICE, commandKey, validateManifest, type Manifest } from '@qqbot/sdk'
-import { requireDb } from './adminDb.js'
 import { PayloadTooLargeError, readTextWithLimit } from './http.js'
 import {
   listManifestPluginRecords,
@@ -211,7 +210,7 @@ interface Inspected {
 
 /** 拉声明清单并做格式校验 */
 export async function inspectSource(source: string, scope: RequestScope, deps: AdminDeps): Promise<Inspected | Failure> {
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return { ok: false, error: '未绑定 D1，无法安装插件', status: 503 }
 
   const git = parseGitSource(source)

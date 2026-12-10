@@ -1,4 +1,3 @@
-import { requireDb } from './adminDb.js'
 import { BUILD_DEFERRED, buildAfterChange } from './buildTrigger.js'
 import { error, json, readJson, readTextWithLimit } from './http.js'
 import {
@@ -60,7 +59,7 @@ export { listManagedPlugins } from './managedPlugins.js'
  *   这个参数照旧接受但已不起作用，留着是为了让老面板与老脚本不改也能继续工作
  */
 export async function installManifestPlugin(request: Request, scope: RequestScope, deps: AdminDeps): Promise<Response> {
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无法安装插件', 503)
 
   const body = await readJson<{ source?: string; acknowledgeDurableObjects?: boolean; build?: boolean; dryRun?: boolean; batchPreview?: boolean }>(request)
@@ -206,7 +205,7 @@ function sameCommit(latestSha: string, installedSha: string): boolean {
 
 /** POST /admin/manifest/plugins/:name/check-update —— 解析上游最新 commit，只查不装 */
 export async function checkPluginUpdate(name: string, scope: RequestScope, deps: AdminDeps): Promise<Response> {
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无法检查更新', 503)
   const existing = await getManifestPlugin(db, name)
   if (!existing) return error(`未安装或为仓库内置插件（内置插件请改仓库后重新构建）：${name}`, 404)
@@ -253,7 +252,7 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
 
 /** POST /admin/manifest/plugins/:name/update —— 升级到上游最新 commit 并自动触发构建 */
 export async function updatePlugin(name: string, scope: RequestScope, deps: AdminDeps): Promise<Response> {
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无法更新插件', 503)
   const existing = await getManifestPlugin(db, name)
   if (!existing) return error(`未安装或为仓库内置插件（内置插件请改仓库后重新构建）：${name}`, 404)

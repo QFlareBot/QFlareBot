@@ -3,7 +3,6 @@
  * liveManifestHash 回答「期望状态是否已经全部上线」（改完清单要不要构建也靠它），
  * GET /admin/manifest/plugins 把两边逐个对照着列出来。
  */
-import { requireDb } from './adminDb.js'
 import { error, json } from './http.js'
 import { summarizeManifest } from './installChecks.js'
 import { listInstalls, listManifestPluginRecords, manifestHash, type InstallRecord } from './manifestStore.js'
@@ -47,7 +46,7 @@ function lastRecordOf(name: string, recent: readonly InstallRecord[]) {
  * `live.source` 为 null，`deployed / differs` 只能按版本号猜。
  */
 export async function listManagedPlugins(scope: RequestScope, deps: AdminDeps): Promise<Response> {
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，没有面板装的插件', 503)
 
   const records = await listManifestPluginRecords(db)

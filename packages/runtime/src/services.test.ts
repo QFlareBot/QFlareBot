@@ -1,5 +1,6 @@
-import { definePlugin, extractManifest, type Manifest } from '@qqbot/sdk'
+import { definePlugin, extractManifest, type Manifest, type PluginContext } from '@qqbot/sdk'
 import { beforeEach, describe, expect, it } from 'vitest'
+import { ContextFactory } from './context.js'
 import { dependentsOf } from './installChecks.js'
 import { resetLifecycle } from './lifecycle.js'
 import { PluginRegistry } from './registry.js'
@@ -8,6 +9,7 @@ import { isOptionalDependency, optionalDepends, providerFor, requiredDepends, se
 import { resetSnapshotCache } from './store.js'
 import { createEnv, createExecutionContext } from './testing/mocks.js'
 import type { Snapshot } from './types.js'
+import { unavailableApi } from './unavailableApi.js'
 
 const BASE = 'https://bot.test'
 const admin = { authorization: 'Bearer admin-token', 'content-type': 'application/json' }
@@ -244,5 +246,73 @@ describe('PUT /admin/services/:name', () => {
     expect((await call(runtime, env, '/admin/services/greet', { method: 'PUT', body: JSON.stringify({ provider: 'x' }) })).status).toBe(400)
     expect((await call(runtime, env, '/admin/services/greet', { method: 'PUT', body: JSON.stringify({}) })).status).toBe(400)
     expect((await call(runtime, env, '/admin/services/nope', { method: 'PUT', body: JSON.stringify({ provider: 'a' }) })).status).toBe(404)
+  })
+})
+
+describe('ContextFactory.prepare 并发 strict 隔离', () => {
+  it('提供者异步 onBoot 失败时，并发 strict 分支拒绝且不毒化非 strict 分支', async () => {
+    let boots = 0
+    let factoryCalls = 0
+    const providerP = definePlugin({
+      name: 'provider-p',
+      version: '1.0.0',
+      hooks: {
+        onBoot: async () => {
+          boots++
+          await Promise.resolve()
+          throw new Error('boot boom')
+        },
+      },
+      services: {
+        svc: () => {
+          factoryCalls++
+          return { ready: true }
+        },
+      },
+    })
+    const pluginA = definePlugin({
+      name: 'plugin-a',
+      version: '1.0.0',
+      depends: { svc: '*' },
+    })
+
+    const makeFactory = () => {
+      const registry = new PluginRegistry([providerP, pluginA])
+      const factory = new ContextFactory({
+        env: createEnv(),
+        execCtx: createExecutionContext(),
+        registry,
+        snapshot: snapshot(),
+        api: unavailableApi(),
+        botId: 'bot',
+      })
+      return { factory, pluginA: registry.get('plugin-a')! }
+    }
+
+    // 仅 strict 调用时：onBoot 失败直接拒绝，不执行服务工厂
+    {
+      const { factory, pluginA: target } = makeFactory()
+      await expect(factory.prepare(target, { strict: true })).rejects.toThrow('boot boom')
+      expect(boots).toBe(1)
+      expect(factoryCalls).toBe(0)
+    }
+
+    // 并发 strict 与非 strict：strict 分支拒绝，非 strict 分支照常拿到服务实例
+    resetLifecycle()
+    boots = 0
+    factoryCalls = 0
+    {
+      const { factory, pluginA: target } = makeFactory()
+      const [strictRes, nonStrictRes] = await Promise.allSettled([
+        factory.prepare(target, { strict: true }),
+        factory.prepare(target, { strict: false }),
+      ])
+      expect(strictRes.status).toBe('rejected')
+      expect((strictRes as PromiseRejectedResult).reason).toMatchObject({ message: expect.stringContaining('boot boom') })
+      expect(nonStrictRes.status).toBe('fulfilled')
+      expect((nonStrictRes as PromiseFulfilledResult<PluginContext<unknown>>).value.service('svc')).toEqual({ ready: true })
+      expect(boots).toBe(1)
+      expect(factoryCalls).toBe(1)
+    }
   })
 })

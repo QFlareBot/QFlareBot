@@ -1729,4 +1729,88 @@ describe('core.commands 命令目录服务', () => {
     expect(ctxLoose.service<{ call(): string }>('cycPing').call()).toBe('ping->pong')
     expect(ctxStrict.service<{ call(): string }>('cycPing').call()).toBe('ping->pong')
   })
+
+  it('工具调用触发 refreshSnapshot 推进快照版本后，已 prepare 的上下文仍可读取原版本服务，且后续 prepare 返回新版本服务', async () => {
+    const llmProvider = definePlugin({
+      name: 'llm-provider',
+      version: '1.0.0',
+      defaultConfig: { model: 'default' },
+      services: {
+        llm: (ctx) => ({ model: (ctx.config as { model: string }).model }),
+      },
+    })
+    const toolProvider = definePlugin({
+      name: 'echo-tool',
+      version: '1.0.0',
+      tools: {
+        ping: {
+          description: '触发快照刷新的独立工具',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: () => ({ status: 'success', output: { pong: true } }),
+        },
+      },
+    })
+    const agent = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      defaultConfig: { tag: 'default' },
+      depends: { [CORE_TOOLS_SERVICE]: '*', llm: '*' },
+    })
+
+    let currentSnapshot: Snapshot = {
+      revision: 1,
+      plugins: {
+        'llm-provider': { enabled: true, config: { model: 'v1' } },
+        agent: { enabled: true, config: { tag: 'v1' } },
+      },
+    }
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([llmProvider, toolProvider, agent])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: currentSnapshot,
+      refreshSnapshot: async () => currentSnapshot,
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+
+    // 1. 在 revision = 1 下 prepare agent 并读取 llm
+    const agentPlugin = registry.get('agent')!
+    const ctxV1 = await factory.prepare(agentPlugin)
+    expect(ctxV1.service<{ model: string }>('llm')).toEqual({ model: 'v1' })
+
+    const tools = ctxV1.service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const descriptor = (await tools.describe('echo-tool.ping'))!
+
+    // 2. 快照升级到 revision = 2；invoke 内部会 refreshSnapshot 将 options.snapshot 推到 v2（但 v2 未解析 llm）
+    currentSnapshot = {
+      revision: 2,
+      plugins: {
+        'llm-provider': { enabled: true, config: { model: 'v2' } },
+        agent: { enabled: true, config: { tag: 'v2' } },
+      },
+    }
+    const invokeRes = await tools.invoke(descriptor.id, {}, {
+      invocation,
+      callId: 'rev-drift-1',
+      expectedRevision: descriptor.revision,
+    })
+    expect(invokeRes).toEqual({ status: 'success', output: { pong: true } })
+
+    // 3. invoke 返回后，ctxV1 锁定在 revision = 1，继续取 llm 不应漂移到空的 revision = 2 缓存而抛错
+    expect(ctxV1.service<{ model: string }>('llm')).toEqual({ model: 'v1' })
+
+    // 4. 在 revision 已推进到 2 后再次 prepare(agent)，应拿到 revision = 2 的服务与配置
+    const ctxV2 = await factory.prepare(agentPlugin)
+    expect((ctxV2.config as { tag: string }).tag).toBe('v2')
+    expect(ctxV2.service<{ model: string }>('llm')).toEqual({ model: 'v2' })
+    // 先前的 ctxV1 仍保持 revision = 1 视图不受污染
+    expect(ctxV1.service<{ model: string }>('llm')).toEqual({ model: 'v1' })
+  })
 })

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { definePlugin, type Manifest } from '@qqbot/sdk'
-import { BUILD_COMMAND, BUILD_PATH_EXCLUDES, DEPLOY_COMMAND } from '@qqbot/projector'
+import { BUILD_COMMAND, BUILD_PATH_EXCLUDES, DEPLOY_COMMAND } from '@qqbot/projector/runtime'
 import { issueSession } from './auth.js'
 import { createRuntime } from './runtime.js'
 import {
@@ -2239,5 +2239,156 @@ describe('卸载带 DO 的插件：记录退役类', () => {
     const remove = await call('/admin/manifest/plugins/hello?build=false', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
     expect(remove.status).toBe(200)
     expect(await listRetiredDoClasses(db)).toEqual([])
+  })
+})
+
+describe('构建账本状态竞态防护', () => {
+  it('Race A：触发构建 HTTP 往返期间并发写入的 build: false 暂存记录不被误绑到这次更早的构建', async () => {
+    const triggerEntered = Promise.withResolvers<void>()
+    const releaseTrigger = Promise.withResolvers<void>()
+    const baseFetch = createFetchMock({
+      'raw.githubusercontent.com/me/qqbot-plugin-hello/a1b2c3d4e5/manifest.json': declaredManifest(),
+      'raw.githubusercontent.com/me/qqbot-plugin-greeter/a0b1c2d3e4/manifest.json': declaredManifest({ name: 'greeter', services: ['greet'] }),
+    })
+    const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes('/builds/triggers/trig-1/builds')) {
+        triggerEntered.resolve()
+        await releaseTrigger.promise
+      }
+      return baseFetch(input, init)
+    }) as typeof fetch
+
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const db = createManifestD1()
+    const env = createEnv({
+      DB: db,
+      BUILD_TOKEN,
+      CF_ACCOUNT_ID: 'acc',
+      CF_BUILDS_TOKEN: 'tok',
+      CF_WORKER_TAG: 'tag',
+      CF_TRIGGER_UUID: 'trig-1',
+    })
+    const call = (path: string, init: RequestInit = {}) =>
+      runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
+
+    const first = install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' })
+    await triggerEntered.promise
+    try {
+      const staged = await install(call, { source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4', build: false })
+      expect(staged.res.status).toBe(200)
+    } finally {
+      releaseTrigger.resolve()
+    }
+    const firstOut = await first
+    expect(firstOut.res.status).toBe(200)
+
+    const rows = await listInstalls(db)
+    expect(rows.find((r) => r.name === 'hello')).toMatchObject({ status: 'building', buildUuid: 'build-9' })
+    // 并发暂存的 greeter 不能被误绑到 build-9，必须保持 pending
+    expect(rows.find((r) => r.name === 'greeter')).toMatchObject({ status: 'pending', buildUuid: null })
+  })
+
+  it('Race B：较早构建晚于较新的失败或进行中构建完成时，不擦除新构建回报的 buildError；最新构建成功才清空', async () => {
+    const buildsFixture: Array<Record<string, unknown>> = [
+      { build_uuid: 'b-old', status: 'stopped', build_outcome: 'success' },
+      { build_uuid: 'b-new', status: 'stopped', build_outcome: 'fail' },
+    ]
+    const fetchImpl = createFetchMock(
+      {
+        'raw.githubusercontent.com/me/qqbot-plugin-hello/a1b2c3d4e5/manifest.json': declaredManifest(),
+        'raw.githubusercontent.com/me/qqbot-plugin-greeter/a0b1c2d3e4/manifest.json': declaredManifest({ name: 'greeter', services: ['greet'] }),
+      },
+      buildsFixture,
+    )
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const db = createManifestD1()
+    const env = createEnv({
+      DB: db,
+      BUILD_TOKEN,
+      CF_ACCOUNT_ID: 'acc',
+      CF_BUILDS_TOKEN: 'tok',
+      CF_WORKER_TAG: 'tag',
+      CF_TRIGGER_UUID: 'trig-1',
+    })
+    const call = (path: string, init: RequestInit = {}) =>
+      runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
+
+    const now = Date.now()
+    await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' }, now - 40_000)
+    await upsertManifestPlugin(db, { name: 'greeter', version: '1.0.0', source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4' }, now - 30_000)
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h1', status: 'building', buildUuid: 'b-old' }, now - 40_000)
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h2', status: 'failed', buildUuid: 'b-new' }, now - 30_000)
+
+    // b-new（较新构建）回报了 greeter 编译失败
+    await call('/admin/build-report', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${BUILD_TOKEN}`, 'content-type': 'application/json' },
+      body: JSON.stringify({
+        buildUuid: 'b-new',
+        phase: 'prepare',
+        failures: [{ name: 'greeter', source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4', error: 'SyntaxError in greeter' }],
+      }),
+    })
+
+    // 同步：较早的 b-old 此时才完成 ok，但较新的 b-new 是 failed——不能擦除 greeter 的 buildError
+    await ledger(call)
+    expect((await managed(call)).plugins.find((p) => p.name === 'greeter')?.buildError).toBe('SyntaxError in greeter')
+
+    // 场景 2：较新构建仍在 running 中、更早构建刚 ok，同样不能擦除 buildError
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h1b', status: 'building', buildUuid: 'b-old-2' }, now - 20_000)
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h3', status: 'building', buildUuid: 'b-running' }, now - 10_000)
+    buildsFixture.push(
+      { build_uuid: 'b-old-2', status: 'stopped', build_outcome: 'success' },
+      { build_uuid: 'b-running', status: 'running' },
+    )
+    await ledger(call)
+    expect((await managed(call)).plugins.find((p) => p.name === 'greeter')?.buildError).toBe('SyntaxError in greeter')
+
+    // 场景 3：最新的 b-running 终于成功，此时清空过时的 buildError
+    buildsFixture[buildsFixture.length - 1] = { build_uuid: 'b-running', status: 'stopped', build_outcome: 'success' }
+    await ledger(call)
+    expect((await managed(call)).plugins.find((p) => p.name === 'greeter')?.buildError).toBeNull()
+  })
+
+  it('Race C：撤销未上线改动准备跳过构建期间若有并发安装，不再跳过构建且不把并发 pending 误标成 ok', async () => {
+    const { call, db } = setup({}, [deployed('echo', { from: 'repo', source: 'file:../../plugins/echo/dist/plugin.js' })])
+
+    // 先装一个未上线的 hello（只写 D1），再留一条历史失败记录
+    await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', build: false })
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h-fail', status: 'failed', error: 'old fail' }, 500)
+
+    // 在 buildAfterChange 复核 listInFlightInstalls 之后、复核 listManifestPlugins 之前注入一次并发安装
+    let injected = false
+    const realPrepare = db.prepare.bind(db)
+    db.prepare = ((sql: string) => {
+      const stmt = realPrepare(sql)
+      if (!injected && sql.includes("FROM rt_installs WHERE status IN ('pending', 'building')")) {
+        const origAll = stmt.all.bind(stmt)
+        stmt.all = (async () => {
+          const out = await origAll()
+          if (!injected && !db.plugins.has('hello')) {
+            injected = true
+            await upsertManifestPlugin(db, { name: 'greeter', version: '1.0.0', source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4' })
+            await insertInstall(db, {
+              action: 'install',
+              name: 'greeter',
+              source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4',
+              manifestHash: 'h-greeter',
+              status: 'pending',
+            })
+          }
+          return out
+        }) as typeof stmt.all
+      }
+      return stmt
+    }) as typeof db.prepare
+
+    const res = await call('/admin/manifest/plugins/hello', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
+    expect(res.status).toBe(200)
+    const body = (await res.json()) as { build: Record<string, unknown> }
+    // 复核发现清单已因并发安装不再等于线上，不跳过构建，而是触发构建
+    expect(body.build).toEqual({ buildUuid: 'build-9' })
+    const rows = await listInstalls(db)
+    expect(rows.find((r) => r.manifestHash === 'h-fail')).toMatchObject({ status: 'failed', error: 'old fail' })
   })
 })

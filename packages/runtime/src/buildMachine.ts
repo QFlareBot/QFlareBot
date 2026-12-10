@@ -2,7 +2,6 @@
  * 构建机调用的三个端点：拉清单（/admin/build-manifest）、拉绑定配置（/admin/build-config）、
  * 回报失败原因（/admin/build-report）。三者共用 authorizeBuildMachine 鉴权。
  */
-import { requireDb } from './adminDb.js'
 import { checkAuthRateLimit } from './adminLogin.js'
 import { bearerOf, constantTimeEqual, tokenOf, verifyToken } from './auth.js'
 import { error, json, PayloadTooLargeError, readJson } from './http.js'
@@ -50,7 +49,7 @@ export async function handleBuildManifest(request: Request, scope: RequestScope,
     if (rejected) return rejected
   }
 
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1（wrangler.jsonc 的 d1_databases），构建清单不可用', 503)
   const plugins = await listManifestPlugins(db)
   const hash = await manifestHash(plugins)
@@ -148,7 +147,7 @@ export async function handleBuildReport(request: Request, scope: RequestScope, a
     const rejected = await authorizeBuildMachine(request, scope.env)
     if (rejected) return rejected
   }
-  const db = await requireDb(scope)
+  const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无处记录构建结果', 503)
 
   let body: { buildUuid?: unknown; phase?: unknown; failures?: unknown; error?: unknown } | null
