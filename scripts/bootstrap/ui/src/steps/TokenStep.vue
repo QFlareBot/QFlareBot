@@ -45,7 +45,10 @@ watch(errorData, (data) => {
   if (missing.value.length) showPermissions.value = true
 })
 watch(accountId, (id) => id && void v.run())
-watch(v.input, () => (accountId.value = ''))
+watch(v.input, () => {
+  accountId.value = ''
+  accounts.value = []
+})
 
 const accountLabel = computed(() => w.account.value?.name ?? w.account.value?.id ?? '')
 const pasteStatus = computed(() => (needsAccount.value ? 'ok' : v.status.value))
@@ -105,7 +108,7 @@ onBeforeUnmount(() => window.removeEventListener('focus', onFocus))
           @paste="v.onPaste"
           @enter="next"
         />
-        <QCollapse :open="needsAccount || (accounts.length > 0 && !!accountId && v.status.value !== 'ok')">
+        <QCollapse :open="needsAccount || accounts.length > 1 || (accounts.length > 0 && !!accountId && v.status.value !== 'ok')">
           <!-- fieldset 的内边距不作用在 legend 上方，间距放在外层 -->
           <div class="pt-4"><AccountPicker v-model="accountId" :accounts="accounts" /></div>
         </QCollapse>

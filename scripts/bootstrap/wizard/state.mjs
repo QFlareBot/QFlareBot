@@ -3,9 +3,11 @@
  */
 
 export function createState(env) {
+  const defaultAccountId = env.BOOT_ACCOUNT_ID?.trim() || null
   return {
     token: null,
-    accountId: env.BOOT_ACCOUNT_ID?.trim() || null,
+    defaultAccountId,
+    accountId: defaultAccountId,
     accounts: [],
     workerName: env.BOOT_WORKER_NAME?.trim() || 'qqbot',
     provision: null, // 见 provision.mjs 的 createProvision

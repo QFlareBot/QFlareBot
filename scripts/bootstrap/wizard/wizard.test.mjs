@@ -305,6 +305,104 @@ describe('页面文件与认领', () => {
     const retry = await postComplete({})
     expect(retry.status).toBe(200)
   })
+
+  it('POST /api/verify 多账户 Token 选完账户后仍可切换，重贴不带 accountId 不再锁死旧账户', async () => {
+    const realFetch = globalThis.fetch
+    const accounts = [
+      { id: 'acc-a', name: 'Account A' },
+      { id: 'acc-b', name: 'Account B' },
+    ]
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
+      if (url.endsWith('/user/tokens/verify')) return Response.json({ success: true, result: { id: 'tok-id', status: 'active' } })
+      if (url.includes('/accounts?')) return Response.json({ success: true, result: accounts })
+      return Response.json({ success: true, result: [] })
+    })
+
+    try {
+      const state = createState({})
+      const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
+      const { base } = await start({ state, routes })
+      const claim = await fetch(`${base}/?sid=sid123`)
+      const cookie = claim.headers.get('set-cookie').split(';')[0]
+      const postVerify = (body) =>
+        fetch(`${base}/api/verify`, {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+
+      // 首次不带 accountId：返回多账户列表
+      const r1 = await postVerify({ token: 'multi-tok' })
+      expect(r1.status).toBe(400)
+      expect((await r1.json()).accounts).toEqual(accounts)
+
+      // 选 Account A 后验证通过
+      const r2 = await postVerify({ token: 'multi-tok', accountId: 'acc-a' })
+      expect(r2.status).toBe(200)
+      expect(await r2.json()).toEqual({ ok: true, accountId: 'acc-a', accountName: 'Account A' })
+
+      // 可直接切换为 Account B
+      const r3 = await postVerify({ token: 'multi-tok', accountId: 'acc-b' })
+      expect(r3.status).toBe(200)
+      expect(await r3.json()).toEqual({ ok: true, accountId: 'acc-b', accountName: 'Account B' })
+
+      // 清空重贴或「换一个 Token」不带 accountId：重新返回多账户列表，不被旧 state.accountId 锁死
+      const r4 = await postVerify({ token: 'multi-tok' })
+      expect(r4.status).toBe(400)
+      expect((await r4.json()).accounts).toEqual(accounts)
+      expect(state.token).toBeNull()
+      expect(state.accountId).toBeNull()
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('POST /api/verify 保留 workflow 预填的 BOOT_ACCOUNT_ID 默认值，但允许显式覆盖', async () => {
+    const realFetch = globalThis.fetch
+    const accounts = [
+      { id: 'acc-a', name: 'Account A' },
+      { id: 'acc-b', name: 'Account B' },
+    ]
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
+      if (url.endsWith('/user/tokens/verify')) return Response.json({ success: true, result: { id: 'tok-id', status: 'active' } })
+      if (url.includes('/accounts?')) return Response.json({ success: true, result: accounts })
+      return Response.json({ success: true, result: [] })
+    })
+
+    try {
+      const env = { BOOT_ACCOUNT_ID: 'acc-a' }
+      const state = createState(env)
+      const routes = createRoutes({ env, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
+      const { base } = await start({ state, routes })
+      const claim = await fetch(`${base}/?sid=sid123`)
+      const cookie = claim.headers.get('set-cookie').split(';')[0]
+      const postVerify = (body) =>
+        fetch(`${base}/api/verify`, {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+
+      const r1 = await postVerify({ token: 'multi-tok' })
+      expect(r1.status).toBe(200)
+      expect(await r1.json()).toEqual({ ok: true, accountId: 'acc-a', accountName: 'Account A' })
+
+      const r2 = await postVerify({ token: 'multi-tok', accountId: 'acc-b' })
+      expect(r2.status).toBe(200)
+      expect(await r2.json()).toEqual({ ok: true, accountId: 'acc-b', accountName: 'Account B' })
+
+      // 不带 accountId 重验时回退到不可变 defaultAccountId（acc-a），而非上次覆盖的 acc-b
+      const r3 = await postVerify({ token: 'multi-tok' })
+      expect(r3.status).toBe(200)
+      expect(await r3.json()).toEqual({ ok: true, accountId: 'acc-a', accountName: 'Account A' })
+    } finally {
+      fetchSpy.mockRestore()
+    }
+  })
 })
 
 describe('HTTP 工具（parseCookies / readBody）与本地打码', () => {

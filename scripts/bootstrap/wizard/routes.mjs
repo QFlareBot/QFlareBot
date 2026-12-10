@@ -43,6 +43,7 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
   // workflow 输入里的 KV / D1 名（none = 不启用）；表单不单独问这两项
   const kvName = env.BOOT_KV_NAME?.trim() || ''
   const d1Name = env.BOOT_D1_NAME?.trim() || ''
+  const defaultAccountId = state.defaultAccountId ?? (env.BOOT_ACCOUNT_ID?.trim() || null)
   let completing = false
 
   return {
@@ -69,9 +70,11 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
       if (!token) return json(res, 400, { error: '请粘贴 API Token' })
       mask(token)
       state.token = null // 换 token 验证失败时，不能还拿着上一个去部署
+      state.accountId = defaultAccountId
+      state.accounts = []
       await verifyToken(token)
       const accounts = await listAccounts(token)
-      let accountId = text(body.accountId) || state.accountId
+      let accountId = text(body.accountId) || defaultAccountId
       if (!accountId) {
         if (accounts.length === 0) return json(res, 400, { error: 'Token 访问不到任何账户——确认账户范围包含你的账户' })
         if (accounts.length > 1) return json(res, 400, { error: `这个 Token 能访问 ${accounts.length} 个账户，选一个部署到哪里`, accounts })
