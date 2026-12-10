@@ -3,7 +3,6 @@ import type { Logger, Session } from '@qqbot/sdk'
 import { botAdminsOf } from './botAdmins.js'
 import { ContextFactory } from './context.js'
 import { dispatch, type DispatchReport } from './dispatcher.js'
-import { ensureReady } from './lifecycle.js'
 import type { PluginRegistry } from './registry.js'
 import { publicUrlFor } from './publicUrl.js'
 import { refIndexes } from './refIndex.js'
@@ -111,7 +110,7 @@ export class RequestScope {
       contexts: this.contexts,
       commandPrefixes: this.options.commandPrefixes,
       logger: this.logger,
-      prepare: (plugin, def) => ensureReady(plugin, def, this.env, this.contexts, this.logger),
+      prepare: (plugin, def) => this.contexts.ensureReady(plugin, def, this.logger),
     })
     return { session, report, outbox, failed }
   }

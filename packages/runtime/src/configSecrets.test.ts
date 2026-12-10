@@ -49,6 +49,34 @@ describe('maskSecrets', () => {
   it('没有 schema 原样返回', () => {
     expect(maskSecrets(undefined, config)).toBe(config)
   })
+
+  it('容器本身标了 writeOnly 时仍递归其中的字符串 writeOnly 字段，且不把非字符串容器替换成破坏表单的占位字符串', () => {
+    const nestedSchema = {
+      type: 'object',
+      properties: {
+        creds: {
+          type: 'object',
+          writeOnly: true,
+          properties: {
+            secret: { type: 'string', writeOnly: true },
+            label: { type: 'string' },
+          },
+        },
+        rawList: {
+          type: 'array',
+          writeOnly: true,
+          items: { type: 'string', writeOnly: true },
+        },
+      },
+    }
+    const raw = { creds: { secret: 'sk-inner', label: 'prod' }, rawList: ['k1', 'k2'] }
+    const masked = maskSecrets(nestedSchema, raw) as typeof raw
+    expect(isSecretPlaceholder(masked.creds.secret)).toBe(true)
+    expect(masked.creds.label).toBe('prod')
+    expect(masked.rawList.every(isSecretPlaceholder)).toBe(true)
+    expect(JSON.stringify(masked)).not.toMatch(/sk-inner|k1|k2/)
+    expect(restoreSecrets(nestedSchema, masked, raw)).toEqual(raw)
+  })
 })
 
 describe('restoreSecrets', () => {

@@ -152,7 +152,8 @@ function buildBotApi(env: RuntimeEnv, bot: BotConfig, fetchImpl?: typeof fetch):
     secret: bot.secret,
     tokenCache: kvTokenCache(env, bot.appId),
     ...(fetchImpl ? { fetchImpl } : {}),
-    // 与 Worker 侧同一张对照表：DO 里发出的消息也要能被引用/撤回
+    // 尽最大努力写入本 isolate 的内存对照表（本地开发/单测同 isolate 时可与 Worker 互通；
+    // 生产环境 DO 与 Worker 运行在独立 isolate、内存不共享，不额外落 KV/D1）
     onSent: (target, result) => refIndexes.rememberSent(target, result),
   })
 }

@@ -42,12 +42,14 @@ function valueAt(root: unknown, path: readonly string[]): unknown {
 type Leaf = (value: unknown, path: readonly string[]) => unknown
 
 /**
- * 顺着 schema 找到每个 writeOnly 字段，交给 leaf 换值，其余原样返回（不改入参）。
- * 与面板、校验认同一套结构：properties、additionalProperties、数组的 items。
+ * 顺着 schema 找到每个 writeOnly 字符串字段，交给 leaf 换值，其余原样返回（不改入参）。
+ * 与面板（schemaForm.ts / SchemaSecret.vue）、校验认同一套结构：properties、additionalProperties、数组的 items。
+ * 面板只为 string 型 writeOnly 渲染「已设置 / 更换 / 清除」控件，非字符串容器不替换成字符串占位符（否则表单无法还原或编辑）；
+ * 若容器本身标了 writeOnly: true，仍继续往下递归，确保里面的字符串 writeOnly 子字段不会漏掉。
  */
 function mapWriteOnly(schema: unknown, value: unknown, leaf: Leaf, path: readonly string[] = []): unknown {
   if (!isPlainObject(schema)) return value
-  if (schema['writeOnly'] === true) return leaf(value, path)
+  if (schema['writeOnly'] === true && typeof value === 'string') return leaf(value, path)
 
   const items = schema['items']
   if (Array.isArray(value) && isPlainObject(items)) {

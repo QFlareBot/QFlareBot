@@ -14,8 +14,6 @@ export const Keys = {
   cfBuildTargets: 'rt:cf_build_targets',
   /** 已把构建命令与清单环境变量写进 trigger 的标记（只写一次，不覆盖用户后来的手改） */
   cfTriggerConfigured: 'rt:cf_trigger_configured',
-  /** 上次由 Cron 同步构建账本的时刻（节流用） */
-  cfLedgerSyncedAt: 'rt:cf_ledger_synced_at',
   installed: (name: string) => `rt:installed:${name}`,
 } as const
 
@@ -29,7 +27,9 @@ export const Keys = {
  * 想要「保存即全网生效」只能把快照挪到 D1（强一致，但每个事件多一次查询）。
  */
 const SNAPSHOT_CACHE_MS = 10_000
-type SnapshotEntry = { value: Snapshot; at: number }
+/** KV 最终一致传播最慢约 60 秒；本 isolate 刚写入后在此窗口内拒绝被更低 revision 的陈旧 KV 读取回滚 */
+const SNAPSHOT_WRITE_GUARD_MS = 65_000
+type SnapshotEntry = { value: Snapshot; at: number; writtenAt?: number }
 let snapshotCache = new WeakMap<KVNamespace, SnapshotEntry>()
 const snapshotWrites = new WeakSet<KVNamespace>()
 
@@ -46,12 +46,30 @@ export async function readSnapshot(env: RuntimeEnv, force = false): Promise<Snap
   const cached = snapshotCache.get(env.KV)
   if (!force && cached && Date.now() - cached.at < SNAPSHOT_CACHE_MS) return cached.value
   const value = (await env.KV.get<Snapshot>(Keys.snapshot, 'json')) ?? EMPTY_SNAPSHOT
-  // 读 KV 期间另一个请求可能已经写完；迟到的旧读取不能把本地版本倒退。
+  const now = Date.now()
+  // 读 KV 期间另一个请求可能已经写完，或 KV 边缘缓存仍落后于本 isolate 刚提交的新版本；
+  // 迟到的旧读取不能把本地版本倒退（超过最终一致窗口后才放行更低 revision，避免人工重置 KV 被卡死）。
   const latest = snapshotCache.get(env.KV)
-  if (latest && latest.value.revision > value.revision && (latest !== cached || Date.now() - latest.at < SNAPSHOT_CACHE_MS)) {
-    return latest.value
+  if (latest && latest.value.revision > value.revision) {
+    const withinGuard =
+      latest.writtenAt !== undefined
+        ? now - latest.writtenAt < SNAPSHOT_WRITE_GUARD_MS
+        : now - latest.at < SNAPSHOT_CACHE_MS
+    if (latest !== cached || withinGuard) {
+      // 非强制读取在最终一致窗口内撞到陈旧 KV 时顺带延后下次轮询，避免每个事件重复回源 KV；writtenAt 保持不变
+      if (!force && latest === cached && latest.writtenAt !== undefined) {
+        snapshotCache.set(env.KV, { ...latest, at: now })
+      }
+      return latest.value
+    }
   }
-  snapshotCache.set(env.KV, { value, at: Date.now() })
+  const writtenAt =
+    latest?.writtenAt !== undefined &&
+    value.revision === latest.value.revision &&
+    now - latest.writtenAt < SNAPSHOT_WRITE_GUARD_MS
+      ? latest.writtenAt
+      : undefined
+  snapshotCache.set(env.KV, writtenAt === undefined ? { value, at: now } : { value, at: now, writtenAt })
   return value
 }
 
@@ -66,7 +84,8 @@ export async function withSnapshotWrite<T>(
     return await operation(async (snapshot) => {
       const next: Snapshot = { ...snapshot, revision: snapshot.revision + 1 }
       await env.KV.put(Keys.snapshot, JSON.stringify(next))
-      snapshotCache.set(env.KV, { value: next, at: Date.now() })
+      const now = Date.now()
+      snapshotCache.set(env.KV, { value: next, at: now, writtenAt: now })
       return next
     })
   } finally {
@@ -134,7 +153,12 @@ export async function writeBotConfig(env: RuntimeEnv, config: BotConfig): Promis
   botConfigGen.set(env.KV, gen)
   botConfigCache.set(env.KV, { value: storedBot(config), at: Date.now(), gen })
   tokenMemory.clear()
-  await env.KV.delete(Keys.token)
+  try {
+    await env.KV.delete(Keys.token)
+  } catch {
+    // 刚写完 rt:token 后立刻换号可能撞上 KV 1 次/秒单键限流或写额度上限；
+    // 本 isolate 内存已清，别的号会因 stored.appId 不匹配自动忽略旧 token，同号刷新时由 401 路径换新。
+  }
 }
 
 /** 换下来的机器人留多少个，超出丢掉换下最久的 */

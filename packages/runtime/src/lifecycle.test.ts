@@ -4,7 +4,7 @@
  * IoContext 内等 onInstall/onBoot 跑完再进处理器；任一请求完成后标记 ready，后续请求直接跳过。
  */
 import type { Logger, PluginDefinition } from '@qqbot/sdk'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ContextFactory } from './context.js'
 import { ensureReady, isLifecycleReady, lifecycleFailure, resetLifecycle } from './lifecycle.js'
 import type { RegisteredPlugin } from './registry.js'
@@ -280,6 +280,49 @@ describe('ensureReady', () => {
       expect(isLifecycleReady('race-recover')).toBe(true)
       expect(lifecycleFailure('race-recover')).toBeUndefined()
       await expect(ensureReady(registered('race-recover'), def, env, contexts, logger, true)).resolves.toBeUndefined()
+    }
+  })
+
+  it('瞬时初始化失败在退避期内不重复轰炸，过退避期后可在同一 isolate 自动恢复', async () => {
+    const kv = createKV()
+    const env = { KV: kv } as unknown as RuntimeEnv
+    let now = 1_700_000_000_000
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now)
+    try {
+      let broken = true
+      let installs = 0
+      const def = {
+        name: 'transient',
+        hooks: {
+          onInstall: async () => {
+            installs++
+            if (broken) throw new Error('D1 瞬时超时')
+          },
+        },
+      } as unknown as PluginDefinition<unknown>
+
+      // 首次失败进入退避期
+      await expect(ensureReady(registered('transient'), def, env, contexts, logger, true)).rejects.toThrow('D1 瞬时超时')
+      expect(installs).toBe(1)
+      expect(isLifecycleReady('transient')).toBe(false)
+      expect(lifecycleFailure('transient')).toContain('D1 瞬时超时')
+
+      // 退避期内（10 秒后）即使上游已恢复，仍命中退避缓存不重复跑钩子
+      broken = false
+      now += 10_000
+      await expect(ensureReady(registered('transient'), def, env, contexts, logger, true)).rejects.toThrow('D1 瞬时超时')
+      expect(installs).toBe(1)
+
+      // 过 30 秒退避期后自动重试并恢复就绪，写入 KV 版本标记
+      now += 20_000
+      expect(lifecycleFailure('transient')).toBeUndefined()
+      await expect(ensureReady(registered('transient'), def, env, contexts, logger, true)).resolves.toBeUndefined()
+      expect(installs).toBe(2)
+      expect(isLifecycleReady('transient')).toBe(true)
+      expect(lifecycleFailure('transient')).toBeUndefined()
+      expect(kv.store.get('rt:installed:transient')).toBe('1.0.0')
+    } finally {
+      nowSpy.mockRestore()
     }
   })
 })

@@ -1422,6 +1422,40 @@ describe('切换机器人', () => {
     expect(JSON.parse(env.KV.store.get('rt:bot')!).appId).toBe('222')
   })
 
+  it('删除已保存机器人与并发删除/换号互斥（409），且正常删除不递增快照 revision', async () => {
+    const { env, call } = setup()
+    await call('PUT', '/bot', { appId: '111', secret: 'secret-111' })
+    await call('PUT', '/bot', { appId: '222', secret: 'secret-222' })
+    await call('PUT', '/bot', { appId: '333', secret: 'secret-333' })
+    const revisionBefore = (JSON.parse(env.KV.store.get('rt:snapshot')!) as { revision: number }).revision
+
+    const put = env.KV.put.bind(env.KV)
+    const entered = Promise.withResolvers<void>()
+    const resume = Promise.withResolvers<void>()
+    vi.spyOn(env.KV, 'put').mockImplementationOnce(async (...args) => {
+      entered.resolve()
+      await resume.promise
+      await put(...args)
+    })
+
+    const firstDelete = call('DELETE', '/bot/saved/111')
+    await entered.promise
+    try {
+      expect((await call('DELETE', '/bot/saved/222')).status).toBe(409)
+      expect((await call('POST', '/bot/switch', { appId: '222' })).status).toBe(409)
+    } finally {
+      resume.resolve()
+    }
+    expect(await firstDelete).toEqual({ status: 200, body: { ok: true, appId: '111' } })
+    expect((await call('GET', '/bot/saved')).body.bots).toEqual([expect.objectContaining({ appId: '222' })])
+    expect((JSON.parse(env.KV.store.get('rt:snapshot')!) as { revision: number }).revision).toBe(revisionBefore)
+
+    // 锁释放后可继续删除，且仍不递增快照 revision
+    expect(await call('DELETE', '/bot/saved/222')).toEqual({ status: 200, body: { ok: true, appId: '222' } })
+    expect(env.KV.store.has('rt:bot_saved')).toBe(false)
+    expect((JSON.parse(env.KV.store.get('rt:snapshot')!) as { revision: number }).revision).toBe(revisionBefore)
+  })
+
   it('凭证来自 Worker Secret 时拒绝切换', async () => {
     const env = createEnv()
     env.KV.store.set('rt:bot_saved', JSON.stringify([{ appId: '111', secret: 'secret-111', savedAt: 1 }]))

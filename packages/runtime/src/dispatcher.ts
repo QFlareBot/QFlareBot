@@ -469,9 +469,11 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
   }
 
   if (deps.prepare) {
-    await Promise.all(
-      [...plugins, ...providers].map((p) => deps.prepare!(p.registered, p.def).catch((e) => fail(p.def.name, 'prepare', e))),
-    )
+    // 先准备服务提供者再准备命中插件，配合 ContextFactory.readyTasks 避免冷启动同请求并发重复跑提供者的生命周期钩子
+    const prepareGroup = (list: Array<{ registered: RegisteredPlugin; def: PluginDefinition<unknown> }>) =>
+      Promise.all(list.map((p) => deps.prepare!(p.registered, p.def).catch((e) => fail(p.def.name, 'prepare', e))))
+    if (providers.length) await prepareGroup(providers)
+    if (plugins.length) await prepareGroup(plugins)
   }
 
   const runMatchers = async () => {

@@ -147,6 +147,31 @@ describe('路由先判定、后建 scope', () => {
     )
     expect(manifest.status).toBe(200)
   })
+
+  it('未知插件的 /p/<name>/* 在建 scope 前直接 404（带 CORS 头，零 KV 读）；已注册插件仍受 safeMode 503 约束', async () => {
+    const runtime = createRuntime({ plugins: [good] })
+    const { env, reads } = countingEnv()
+
+    for (const [path, hasToken] of [
+      ['/p/nonexistent/foo', false],
+      ['/p/', false],
+      ['/p/nonexistent?token=abc', true],
+    ] as const) {
+      const res = await runtime.fetch!(new Request(`${BASE}${path}`), env, createExecutionContext())
+      expect(res.status, path).toBe(404)
+      expect(await res.json(), path).toEqual({ ok: false, error: '插件不存在或未启用' })
+      expect(res.headers.get('access-control-allow-origin'), path).toBe('*')
+      expect(res.headers.get('x-content-type-options'), path).toBe('nosniff')
+      expect(res.headers.get('referrer-policy'), path).toBe(hasToken ? 'no-referrer' : null)
+    }
+    expect(reads).toEqual([])
+
+    // 已注册插件照常建 scope 并执行安全模式检查
+    env.KV.store.set('rt:snapshot', JSON.stringify({ revision: 1, plugins: {}, safeMode: true }))
+    const safeRes = await runtime.fetch!(new Request(`${BASE}/p/good/any`), env, createExecutionContext())
+    expect(safeRes.status).toBe(503)
+    expect(reads).toContain('rt:snapshot')
+  })
 })
 
 describe('每个事件的 KV 读', () => {

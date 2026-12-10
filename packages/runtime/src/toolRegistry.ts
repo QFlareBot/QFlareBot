@@ -37,6 +37,7 @@ interface Options {
   registry: PluginRegistry
   snapshot: Snapshot
   refreshSnapshot?: () => Promise<Snapshot>
+  waitUntil?: (promise: Promise<unknown>) => void
   actor: () => ToolActor | undefined
   service: (
     plugin: RegisteredPlugin,
@@ -103,8 +104,7 @@ export class ToolRegistryHost {
       contractVersion: 1,
       capture: () => this.capture(consumer),
       list: invocation => this.list(consumer, invocation),
-      describe: async (id, invocation) =>
-        (await this.list(consumer, invocation)).find(t => t.id === id) ?? null,
+      describe: (id, invocation) => this.describe(consumer, id, invocation),
       invoke: (id, input, options) => this.invoke(consumer, id, input, options),
     }
   }
@@ -246,6 +246,18 @@ export class ToolRegistryHost {
     )
   }
 
+  private async describe(
+    consumer: string,
+    id: string,
+    invocation?: ToolInvocation,
+  ): Promise<PluginToolDescriptor | null> {
+    const actor = invocation ? (await this.verify(consumer, invocation)).actor : undefined
+    const tool = (await this.all()).find(t => t.id === id)
+    if (!tool) return null
+    if (invocation && !this.allowed(consumer, tool, actor)) return null
+    return structuredClone(tool)
+  }
+
   private async list(
     consumer: string,
     invocation?: ToolInvocation,
@@ -360,6 +372,7 @@ export class ToolRegistryHost {
         onAbort = () => interrupt('cancelled')
         options.signal?.addEventListener('abort', onAbort, { once: true })
       })
+      let executionSettled = false
       const execution = (async (): Promise<ExecutedResult> => {
         const provider = this.options.registry.get(tool.owner)!
         const { def, ctx } = await this.options.prepare(provider, actor)
@@ -446,16 +459,28 @@ export class ToolRegistryHost {
           return asExecuted(result)
         }
         return asExecuted(result, json)
-      })().catch((error: unknown) =>
-        asExecuted(
-          failure(
-            invoked && tool.sideEffect !== 'none' ? 'outcome_unknown' : 'tool_failed',
-            error instanceof Error ? error.message : String(error),
-            invoked && tool.sideEffect !== 'none' ? 'unknown' : 'failed',
+      })()
+        .catch((error: unknown) =>
+          asExecuted(
+            failure(
+              invoked && tool.sideEffect !== 'none' ? 'outcome_unknown' : 'tool_failed',
+              error instanceof Error ? error.message : String(error),
+              invoked && tool.sideEffect !== 'none' ? 'unknown' : 'failed',
+            ),
           ),
-        ),
-      )
+        )
+        .finally(() => {
+          // 丢失执行结果时保持禁止递归，直到底层 handler 真正结束；不把超时误认为取消成功。
+          executionSettled = true
+          const count = (this.executingProviders.get(tool.owner) ?? 1) - 1
+          if (count) this.executingProviders.set(tool.owner, count)
+          else this.executingProviders.delete(tool.owner)
+        })
       const outcome = await Promise.race([execution, interrupted])
+      if (!executionSettled) {
+        // 超时或取消后底层 handler 仍在收尾时交由 waitUntil 托底，避免 workerd 出现悬空 Promise。
+        this.options.waitUntil?.(execution)
+      }
       logger.info('工具调用完成', {
         caller: consumer,
         provider: tool.owner,
@@ -464,12 +489,6 @@ export class ToolRegistryHost {
         status: outcome.value.status,
         code: outcome.value.error?.code,
         durationMs: Date.now() - startedAt,
-      })
-      // 丢失执行结果时保持禁止递归，直到底层 handler 真正结束；不把超时误认为取消成功。
-      void execution.finally(() => {
-        const count = (this.executingProviders.get(tool.owner) ?? 1) - 1
-        if (count) this.executingProviders.set(tool.owner, count)
-        else this.executingProviders.delete(tool.owner)
       })
       return outcome
     } finally {

@@ -1,8 +1,8 @@
 import type { HttpMethod, Logger } from '@qqbot/sdk'
 import { authenticateWithRateLimit } from './adminLogin.js'
+import { constantTimeEqual, tokenOf, verifyToken } from './auth.js'
 import { isEnabled } from './dispatcher.js'
 import { error, matchPath } from './http.js'
-import { ensureReady } from './lifecycle.js'
 import { errorInfo } from './logger.js'
 import type { PluginRegistry } from './registry.js'
 import type { RequestScope } from './scope.js'
@@ -88,15 +88,41 @@ export async function handlePluginRoute(
     const params = matchPath(route.path, subPath)
     if (!params) continue
 
-    const { auth, rateLimited } = await authenticateWithRateLimit(request, scope.env)
-    if (rateLimited) return withCors(rateLimited, hasQueryToken)
-    const authenticated = auth.admin || auth.bridgePlugin === name
-    if (route.auth === 'admin' && !authenticated) return withCors(error('需要登录', 401), hasQueryToken)
+    let authenticated = false
+    if (route.auth === 'admin') {
+      const { auth, rateLimited } = await authenticateWithRateLimit(request, scope.env)
+      if (rateLimited) return withCors(rateLimited, hasQueryToken)
+      authenticated = auth.admin || auth.bridgePlugin === name
+      if (!authenticated) return withCors(error('需要登录', 401), hasQueryToken)
+    } else if (scope.env.ADMIN_TOKEN) {
+      const candidate = tokenOf(request)
+      if (candidate) {
+        const claims = await verifyToken(candidate, scope.env.ADMIN_TOKEN)
+        if (claims) {
+          authenticated = claims.kind === 'session' || claims.plugin === name
+        } else {
+          // 公开路由可能收到第三方 Webhook 的 Authorization / ?token=，不能消耗管理登录限流额度，也不能回 429；
+          // 仅对原始 ADMIN_TOKEN 比对施加独立限流键，超限时视为未登录继续放行，兼顾防暴力猜测与向后兼容。
+          let allowed = true
+          if (scope.env.ADMIN_LOGIN_RATE_LIMIT) {
+            const worker = scope.env.CF_WORKER_NAME || scope.env.WORKER_NAME || ''
+            const ip = request.headers.get('cf-connecting-ip') || 'unknown'
+            const { success } = await scope.env.ADMIN_LOGIN_RATE_LIMIT.limit({
+              key: `qflarebot:public-auth:${worker}:${ip}`,
+            })
+            allowed = success
+          }
+          if (allowed) {
+            authenticated = await constantTimeEqual(candidate, scope.env.ADMIN_TOKEN)
+          }
+        }
+      }
+    }
 
     try {
       // 与事件分发一样先跑生命周期钩子：新装的插件第一次被访问的可能是页面，onInstall 没跑过表就不存在。
       // 放在鉴权之后，匿名请求碰不到 admin 路由的钩子
-      await ensureReady(plugin, def, scope.env, scope.contexts, logger)
+      await scope.contexts.ensureReady(plugin, def, logger)
       const ctx = await scope.contexts.prepare(plugin)
       const res = withCors(await route.handler({ ctx, request, params, authenticated }), hasQueryToken)
       if (needsSandboxCsp(res.headers.get('content-type'))) {

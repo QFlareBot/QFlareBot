@@ -699,12 +699,15 @@ export async function handleAdmin(request: Request, scope: RequestScope, deps: A
   const savedRemove = matchPath('/bot/saved/:appId', sub)
   if (savedRemove && method === 'DELETE') {
     const appId = savedRemove.appId!
-    const saved = await readSavedBots(scope.env)
-    const rest = saved.filter((b) => b.appId !== appId)
-    if (rest.length === saved.length) return error(`已保存的机器人里没有 ${appId}`, 404)
-    await writeSavedBots(scope.env, rest)
-    deps.logger.info('已删除保存的机器人', { appId })
-    return json({ ok: true, appId })
+    // 与换号共用同一 isolate 写锁，避免并发删除或边删边换号导致 rt:bot_saved 丢失更新；不调用 save()，不递增快照 revision
+    return withSnapshotWrite(scope.env, async () => {
+      const saved = await readSavedBots(scope.env)
+      const rest = saved.filter((b) => b.appId !== appId)
+      if (rest.length === saved.length) return error(`已保存的机器人里没有 ${appId}`, 404)
+      await writeSavedBots(scope.env, rest)
+      deps.logger.info('已删除保存的机器人', { appId })
+      return json({ ok: true, appId })
+    })
   }
 
   if (sub === '/bot/switch' && method === 'POST') {

@@ -47,6 +47,42 @@ it('迟到的 KV 读取保留读取期间已经提交的快照', async () => {
   expect(await readSnapshot(env)).toEqual(current)
 })
 
+it('本地写入后 65 秒内拒绝被更低 revision 的陈旧 KV 读取回滚，等/高版本与超时后正常放行', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  const { env, kv, reads } = countingEnv()
+  const written = await writeSnapshot(env, { revision: 0, plugins: {}, safeMode: true })
+  expect(written.revision).toBe(1)
+
+  // 超过 10 秒读缓存、仍在 65 秒 KV 最终一致保护窗口内：陈旧 KV（低 revision）不能回滚本地写入
+  vi.setSystemTime(Date.now() + 15_000)
+  kv.store.set('rt:snapshot', JSON.stringify({ revision: 0, plugins: {} }))
+  expect(await readSnapshot(env, true)).toEqual(written)
+  reads.length = 0
+  // 非强制读取撞到陈旧 KV 时也不回滚，且顺带延后下次轮询避免每请求反复回源
+  expect(await readSnapshot(env)).toEqual(written)
+  expect(await readSnapshot(env)).toEqual(written)
+  expect(reads).toEqual(['rt:snapshot'])
+
+  // 读到相同 revision 仍保留原 writtenAt，后续若命中落后边缘节点仍不回滚
+  kv.store.set('rt:snapshot', JSON.stringify(written))
+  expect(await readSnapshot(env, true)).toEqual(written)
+  vi.setSystemTime(Date.now() + 20_000)
+  kv.store.set('rt:snapshot', JSON.stringify({ revision: 0, plugins: {} }))
+  expect(await readSnapshot(env, true)).toEqual(written)
+
+  // 超过 65 秒保护窗口后允许接受更低 revision（如人工重置 KV）
+  vi.setSystemTime(Date.now() + 30_000)
+  expect(await readSnapshot(env, true)).toEqual({ revision: 0, plugins: {} })
+
+  // 保护窗口内更高 revision 立即生效
+  const written2 = await writeSnapshot(env, { revision: 0, plugins: {}, safeMode: true })
+  expect(written2.revision).toBe(1)
+  vi.setSystemTime(Date.now() + 15_000)
+  const newer = { revision: 2, plugins: {}, logContent: true }
+  kv.store.set('rt:snapshot', JSON.stringify(newer))
+  expect(await readSnapshot(env, true)).toEqual(newer)
+})
+
 describe('面板保存的凭证（rt:bot）', () => {
   it('10 秒内只读一次 KV，没配凭证（null）也缓存', async () => {
     vi.useFakeTimers({ toFake: ['Date'] })
@@ -151,6 +187,21 @@ describe('token 的 isolate 内副本', () => {
     const { env } = countingEnv()
     await kvTokenCache(env, '111').set({ token: 't1', expiresAt: now() + 7200 })
     await writeBotConfig(env, { appId: '111', secret: 'reset' })
+    expect(await kvTokenCache(env, '111').get()).toBeNull()
+  })
+
+  it('writeBotConfig 删除 rt:token 遇 KV 限流/失败时不抛错，凭证照常生效且内存 token 已清空', async () => {
+    const { env, kv } = countingEnv()
+    await kvTokenCache(env, '111').set({ token: 't1', expiresAt: now() + 7200 })
+    vi.spyOn(kv, 'delete').mockRejectedValueOnce(new Error('KV delete() rate limit exceeded'))
+
+    await expect(writeBotConfig(env, { appId: '222', secret: 's2' })).resolves.toBeUndefined()
+    expect(JSON.parse(kv.store.get('rt:bot')!)).toEqual({ appId: '222', secret: 's2' })
+    expect(await readStoredBotConfig(env)).toEqual({ appId: '222', secret: 's2' })
+    // 新号忽略 KV 里残留的旧号 token
+    expect(await kvTokenCache(env, '222').get()).toBeNull()
+    // 旧号的内存副本也已清空（删掉 KV 中的残余后不会再从内存读出）
+    kv.store.delete('rt:token')
     expect(await kvTokenCache(env, '111').get()).toBeNull()
   })
 

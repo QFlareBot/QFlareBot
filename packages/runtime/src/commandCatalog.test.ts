@@ -1437,4 +1437,296 @@ describe('core.commands 命令目录服务', () => {
       output: { prefixes: ['!'], names: ['ping', 'sign'] },
     })
   })
+
+  it('快照刷新后服务提供者配置变更时，resolveProviderService 按快照版本重建服务并传入新快照上下文，不复用旧版本实例', async () => {
+    let factoryCalls = 0
+    const cfgService = definePlugin({
+      name: 'cfg-svc',
+      version: '1.0.0',
+      defaultConfig: { label: 'default' },
+      services: {
+        greeter: (ctx) => {
+          factoryCalls += 1
+          const label = (ctx.config as { label: string }).label
+          return { greet: () => label }
+        },
+      },
+    })
+    const toolHost = definePlugin({
+      name: 'cfg-tool-host',
+      version: '1.0.0',
+      depends: { greeter: '*' },
+      tools: {
+        read: {
+          description: '通过依赖服务读取配置',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => ({
+            status: 'success',
+            output: { label: ctx.service<{ greet(): string }>('greeter').greet() },
+          }),
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*', greeter: '*' },
+    })
+    let currentSnapshot: Snapshot = {
+      revision: 1,
+      plugins: { 'cfg-svc': { enabled: true, config: { label: 'v1' } } },
+    }
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([cfgService, toolHost, consumer])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: currentSnapshot,
+      refreshSnapshot: async () => currentSnapshot,
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+
+    // 先按 v1 预热普通上下文与服务实例
+    const ordinary = await factory.prepare(registry.get('agent')!)
+    expect(ordinary.service<{ greet(): string }>('greeter').greet()).toBe('v1')
+    expect(factoryCalls).toBe(1)
+
+    const tools = ordinary.service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const descriptor = (await tools.describe('cfg-tool-host.read'))!
+
+    // 快照升级到 v2 后调用工具：不应复用 v1 的服务实例或把旧 this.for(provider) 传给工厂
+    currentSnapshot = {
+      revision: 2,
+      plugins: { 'cfg-svc': { enabled: true, config: { label: 'v2' } } },
+    }
+    const res = await tools.invoke(descriptor.id, {}, {
+      invocation,
+      callId: 'rev-2',
+      expectedRevision: descriptor.revision,
+    })
+    expect(res).toEqual({ status: 'success', output: { label: 'v2' } })
+    expect(factoryCalls).toBe(2)
+  })
+
+  it('forWithActor 与 snapshot-scoped prepare 在依赖不可用或被跳过时绝不回落读取旧版 base.service()', async () => {
+    const optProvider = definePlugin({
+      name: 'opt-svc-prov',
+      version: '1.0.0',
+      services: { optSvc: () => ({ tag: 'from-v1' }) },
+    })
+    const scopedProv = definePlugin({
+      name: 'scoped-helper',
+      version: '1.0.0',
+      apiVersion: 7,
+      depends: { [CORE_COMMANDS_SERVICE]: '*' },
+      services: {
+        scopedCmds: (ctx) => ({
+          count: ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list().commands.length,
+        }),
+      },
+    })
+    let bootSawScopedError = ''
+    const toolHost = definePlugin({
+      name: 'strict-scope-tool',
+      version: '1.0.0',
+      depends: { optSvc: 'optional', scopedCmds: '*' },
+      hooks: {
+        onBoot(ctx) {
+          try {
+            ctx.service('scopedCmds')
+          } catch (err) {
+            bootSawScopedError = err instanceof Error ? err.message : String(err)
+          }
+        },
+      },
+      tools: {
+        check: {
+          description: '检查可选依赖是否回落到旧缓存',
+          permission: 'member',
+          sideEffect: 'none',
+          inputSchema: { type: 'object', additionalProperties: false, properties: {} },
+          handler: ({ ctx }) => {
+            try {
+              return { status: 'success', output: { opt: ctx.service('optSvc') } }
+            } catch (err) {
+              return {
+                status: 'success',
+                output: { optError: err instanceof Error ? err.message : String(err) },
+              }
+            }
+          },
+        },
+      },
+    })
+    const consumer = definePlugin({
+      name: 'agent',
+      version: '1.0.0',
+      depends: { [CORE_TOOLS_SERVICE]: '*', optSvc: 'optional', scopedCmds: '*' },
+    })
+    let currentSnapshot: Snapshot = {
+      revision: 1,
+      plugins: { 'opt-svc-prov': { enabled: true } },
+    }
+    const env = createEnv({ BOT_APPID: 'test-bot', BOT_SECRET: 'secret-1' })
+    const registry = new PluginRegistry([alpha, optProvider, scopedProv, toolHost, consumer])
+    const factory = new ContextFactory({
+      env,
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: currentSnapshot,
+      refreshSnapshot: async () => currentSnapshot,
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+
+    // 先在未绑定 actor、v1 快照下把 optSvc 与 scopedCmds 写进普通缓存
+    const warmCtx = await factory.prepare(registry.get('agent')!)
+    expect(warmCtx.service('optSvc')).toEqual({ tag: 'from-v1' })
+    expect(warmCtx.service<{ count: number }>('scopedCmds').count).toBe(2)
+
+    factory.bindSession(createMockSession({ scene: 'group', targetId: 'G1', userId: 'U1' }))
+    const tools = warmCtx.service<PluginToolRegistry>(CORE_TOOLS_SERVICE)
+    const invocation = await tools.capture()
+    const descriptor = (await tools.describe('strict-scope-tool.check'))!
+
+    // 快照切到 v2 并停用 opt-svc-prov：forWithActor 与 onBoot 均不能回落读到 v1 的普通缓存
+    currentSnapshot = {
+      revision: 2,
+      plugins: { 'opt-svc-prov': { enabled: false } },
+    }
+    const res = await tools.invoke(descriptor.id, {}, {
+      invocation,
+      callId: 'no-stale-fallback',
+      expectedRevision: descriptor.revision,
+    })
+    expect(res).toMatchObject({
+      status: 'success',
+      output: { optError: expect.stringContaining('未启用') },
+    })
+    expect(bootSawScopedError).toContain('不可用')
+  })
+
+  it('无环并发 prepare 不误判成环：两个并发分支均等待共享提供者完成 onInstall 后再实例化服务', async () => {
+    let releaseInstall!: () => void
+    const installGate = new Promise<void>((r) => {
+      releaseInstall = r
+    })
+    let installEntered!: () => void
+    const entered = new Promise<void>((r) => {
+      installEntered = r
+    })
+    let installCompleted = false
+    let installCount = 0
+    const sawInstalledInFactory: boolean[] = []
+
+    const sharedProvider = definePlugin({
+      name: 'shared-db',
+      version: '1.0.0',
+      hooks: {
+        onInstall: async () => {
+          installCount += 1
+          installEntered()
+          await installGate
+          installCompleted = true
+        },
+      },
+      services: {
+        dbSvcA: () => {
+          sawInstalledInFactory.push(installCompleted)
+          return { ok: installCompleted }
+        },
+        dbSvcB: () => {
+          sawInstalledInFactory.push(installCompleted)
+          return { ok: installCompleted }
+        },
+      },
+    })
+    const consumerA = definePlugin({ name: 'consumer-a', version: '1.0.0', depends: { dbSvcA: '*' } })
+    const consumerB = definePlugin({ name: 'consumer-b', version: '1.0.0', depends: { dbSvcB: '*' } })
+
+    const registry = new PluginRegistry([sharedProvider, consumerA, consumerB])
+    const factory = new ContextFactory({
+      env: createEnv(),
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: { revision: 1, plugins: {} },
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+
+    // 两个无环并发分支同时请求同一提供者的不同服务（同时并发 prepare 提供者自身）
+    const pSelf = factory.prepare(registry.get('shared-db')!)
+    const pA = factory.prepare(registry.get('consumer-a')!)
+    const pB = factory.prepare(registry.get('consumer-b')!)
+    await entered
+    // onInstall 尚未完成，工厂绝不应被提前执行
+    expect(sawInstalledInFactory).toEqual([])
+    releaseInstall()
+
+    const [, ctxA, ctxB] = await Promise.all([pSelf, pA, pB])
+    expect(installCount).toBe(1)
+    expect(sawInstalledInFactory).toEqual([true, true])
+    expect(ctxA.service('dbSvcA')).toEqual({ ok: true })
+    expect(ctxB.service('dbSvcB')).toEqual({ ok: true })
+  })
+
+  it('并发 strict=false 与 strict=true 解析成环依赖时 inResolve 引用计数不提前清空、不死锁', async () => {
+    let releaseBoot!: () => void
+    const bootGate = new Promise<void>((r) => {
+      releaseBoot = r
+    })
+    let bootStarted!: () => void
+    const started = new Promise<void>((r) => {
+      bootStarted = r
+    })
+
+    const ping = definePlugin({
+      name: 'cyc-ping',
+      version: '1.0.0',
+      depends: { cycPong: '*' },
+      hooks: {
+        onBoot: async () => {
+          bootStarted()
+          await bootGate
+        },
+      },
+      services: {
+        cycPing: (ctx) => ({ call: () => `ping->${ctx.service<{ tag: string }>('cycPong').tag}` }),
+      },
+    })
+    const pong = definePlugin({
+      name: 'cyc-pong',
+      version: '1.0.0',
+      depends: { cycPing: '*' },
+      services: {
+        cycPong: () => ({ tag: 'pong' }),
+      },
+    })
+    const user = definePlugin({ name: 'cyc-user', version: '1.0.0', depends: { cycPing: '*' } })
+
+    const registry = new PluginRegistry([ping, pong, user])
+    const factory = new ContextFactory({
+      env: createEnv(),
+      execCtx: createExecutionContext(),
+      registry,
+      snapshot: { revision: 1, plugins: {} },
+      botId: 'test-bot',
+      api: createRecordingApi(),
+    })
+
+    const loose = factory.prepare(registry.get('cyc-user')!, { strict: false })
+    const strict = factory.prepare(registry.get('cyc-user')!, { strict: true })
+    await started
+    releaseBoot()
+
+    const [ctxLoose, ctxStrict] = await Promise.all([loose, strict])
+    expect(ctxLoose.service<{ call(): string }>('cycPing').call()).toBe('ping->pong')
+    expect(ctxStrict.service<{ call(): string }>('cycPing').call()).toBe('ping->pong')
+  })
 })

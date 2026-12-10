@@ -206,6 +206,104 @@ describe('插件路由', () => {
     expect(limit).toHaveBeenCalledTimes(1)
   })
 
+  it('公开路由带第三方 Bearer 或 ?token= 时不触发 429、不消耗管理登录限流桶，且仍识别有效 HMAC 与限流内的原始密钥', async () => {
+    const plugin = definePlugin({
+      name: 'hook',
+      version: '1.0.0',
+      routes: [
+        {
+          method: 'POST',
+          path: '/webhook',
+          handler: async ({ authenticated }) => Response.json({ ok: true, authenticated }),
+        },
+        {
+          method: 'GET',
+          path: '/admin-only',
+          auth: 'admin',
+          handler: async () => Response.json({ ok: true }),
+        },
+      ],
+    })
+    const runtime = createRuntime({ plugins: [plugin] })
+    const seenKeys: string[] = []
+    let allowPublicAuth = false
+    const limit = vi.fn<RateLimit['limit']>(async ({ key }) => {
+      seenKeys.push(key)
+      if (key.startsWith('qflarebot:public-auth:')) return { success: allowPublicAuth }
+      return { success: true }
+    })
+    const env = createEnv({ ADMIN_LOGIN_RATE_LIMIT: { limit }, ADMIN_LOGIN_RATE_LIMIT_PERIOD: '60' })
+
+    // 1. 第三方 Bearer 与 ?token=：即使 public-auth 限流桶已满也不回 429，不碰 login 桶，authenticated 为 false
+    const thirdPartyBearer = await runtime.fetch!(
+      new Request(`${BASE}/p/hook/webhook`, {
+        method: 'POST',
+        headers: { authorization: 'Bearer third-party-secret' },
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(thirdPartyBearer.status).toBe(200)
+    expect(await thirdPartyBearer.json()).toEqual({ ok: true, authenticated: false })
+
+    const thirdPartyQuery = await runtime.fetch!(
+      new Request(`${BASE}/p/hook/webhook?token=ext-token`, { method: 'POST' }),
+      env,
+      createExecutionContext(),
+    )
+    expect(thirdPartyQuery.status).toBe(200)
+    expect(await thirdPartyQuery.json()).toEqual({ ok: true, authenticated: false })
+    expect(seenKeys.every((k) => k.startsWith('qflarebot:public-auth:'))).toBe(true)
+    expect(seenKeys.some((k) => k.startsWith('qflarebot:login:'))).toBe(false)
+
+    // 2. 公开路由超限时原始 ADMIN_TOKEN 也不给暴力试出（按未登录放行而非 429）
+    const rawBlocked = await runtime.fetch!(
+      new Request(`${BASE}/p/hook/webhook`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${SECRET}` },
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(rawBlocked.status).toBe(200)
+    expect(await rawBlocked.json()).toEqual({ ok: true, authenticated: false })
+
+    // 3. 公开路由独立桶未满时，原始 ADMIN_TOKEN 保持向后兼容（authenticated: true）
+    allowPublicAuth = true
+    const rawAllowed = await runtime.fetch!(
+      new Request(`${BASE}/p/hook/webhook`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${SECRET}` },
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(rawAllowed.status).toBe(200)
+    expect(await rawAllowed.json()).toEqual({ ok: true, authenticated: true })
+
+    // 4. 有效 HMAC 会话/桥接令牌直接识别为 authenticated: true，完全不消耗任何限流额度
+    limit.mockClear()
+    const sessionRes = await runtime.fetch!(
+      new Request(`${BASE}/p/hook/webhook`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${await issueSession(SECRET)}` },
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(sessionRes.status).toBe(200)
+    expect(await sessionRes.json()).toEqual({ ok: true, authenticated: true })
+
+    const bridgeRes = await runtime.fetch!(
+      new Request(`${BASE}/p/hook/webhook?token=${await issueBridge(SECRET, 'hook')}`, { method: 'POST' }),
+      env,
+      createExecutionContext(),
+    )
+    expect(bridgeRes.status).toBe(200)
+    expect(await bridgeRes.json()).toEqual({ ok: true, authenticated: true })
+    expect(limit).not.toHaveBeenCalled()
+  })
+
   describe('/p/* 的 CSP sandbox、nosniff 与 Referrer-Policy', () => {
     const plugin = definePlugin({
       name: 'paged',

@@ -107,8 +107,18 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
           }
           const rejected = await authorizeAdminRequest(request, env, resolved.adminPath)
           if (rejected) return rejected
-        } else if (isPluginRoute && request.method === 'OPTIONS') {
-          return pluginCorsPreflight(url.searchParams.has('token'))
+        } else if (isPluginRoute) {
+          const hasQueryToken = url.searchParams.has('token')
+          if (request.method === 'OPTIONS') return pluginCorsPreflight(hasQueryToken)
+          const rest = pathname.slice(PLUGIN_ROUTE_PREFIX.length)
+          const slash = rest.indexOf('/')
+          const name = slash === -1 ? rest : rest.slice(0, slash)
+          if (!registry.get(name)) {
+            const res = error('插件不存在或未启用', 404)
+            // 复用 pluginCorsPreflight 的 CORS / nosniff / Referrer-Policy 头，与 routes.ts:withCors 保持一致
+            for (const [k, v] of pluginCorsPreflight(hasQueryToken).headers) res.headers.set(k, v)
+            return res
+          }
         }
 
         const scope = await RequestScope.create(env, execCtx, registry, resolved, logger, url.origin)

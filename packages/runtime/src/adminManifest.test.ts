@@ -996,6 +996,51 @@ describe('插件检查更新与一键更新', () => {
     expect(data.build).toBeUndefined()
   })
 
+  it('短 SHA 与上游 40 位 SHA 指向同一提交（含大小写差异）：check-update 与 update 均判为最新、不误触发构建', async () => {
+    let manifestFetches = 0
+    const fetchImpl = createFetchMock(
+      {
+        'raw.githubusercontent.com/me/qqbot-plugin-hello/f6a7b8c9d0/manifest.json': declaredManifest({ version: '2.0.0' }),
+        [`raw.githubusercontent.com/me/qqbot-plugin-hello/${NEW_SHA.toUpperCase()}/manifest.json`]: declaredManifest({ version: '2.0.0' }),
+      },
+      undefined,
+      NEW_SHA.toUpperCase(),
+    )
+    const countingFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).includes('manifest.json')) manifestFetches += 1
+      return fetchImpl(input, init)
+    }) as typeof fetch
+    const runtime = createRuntime({ plugins: [], fetchImpl: countingFetch })
+    const env = createEnv({
+      DB: createManifestD1(),
+      CF_ACCOUNT_ID: 'acc',
+      CF_BUILDS_TOKEN: 'tok',
+      CF_WORKER_TAG: 'tag',
+      CF_TRIGGER_UUID: 'trig-1',
+    })
+    const call = (path: string, init: RequestInit = {}) =>
+      runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
+
+    await post(call, '/admin/manifest/plugins', { source: 'git:me/qqbot-plugin-hello@f6a7b8c9d0', build: false })
+    manifestFetches = 0
+
+    const checked = (await (await post(call, '/admin/manifest/plugins/hello/check-update')).json()) as {
+      upToDate: boolean
+      latestVersion: string | null
+    }
+    expect(checked.upToDate).toBe(true)
+    expect(checked.latestVersion).toBeNull()
+    expect(manifestFetches).toBe(0)
+
+    const updated = (await (await post(call, '/admin/manifest/plugins/hello/update')).json()) as {
+      upToDate: boolean
+      build?: unknown
+    }
+    expect(updated.upToDate).toBe(true)
+    expect(updated.build).toBeUndefined()
+    expect(manifestFetches).toBe(0)
+  })
+
   it('内置插件返回 404 与专门提示', async () => {
     const { call } = setup({}, [{ name: 'echo', version: '1.0.0' }])
     const res = await post(call, '/admin/manifest/plugins/echo/check-update')
@@ -2100,6 +2145,32 @@ describe('卸载清数据：一次删一批，删不完或出错都不再是 500
     await cronTick(emptyDeployment(), env, t0 + 180_000)
     expect(kvList.mock.calls.length).toBe(listsAfterThree + 1)
   })
+
+  it('报错里只是恰好含普通单词 limit（如 SQL LIMIT / 长度限制）不当作配额限流：不中断同轮其他清理，也不单次退避', async () => {
+    const { env, db } = setup()
+    await addPendingCleanup(db, 'bad', true, 1)
+    await addPendingCleanup(db, 'good', false, 2)
+    await env.KV.put('p:bad:a', '1')
+    await env.KV.put('rt:installed:good', '1.0.0')
+
+    const del = env.KV.delete.bind(env.KV)
+    env.KV.delete = (async (key: string) => {
+      if (key.startsWith('p:bad:')) throw new Error('SQLITE_ERROR: near "LIMIT": syntax error')
+      return del(key)
+    }) as typeof env.KV.delete
+
+    const t0 = syncMinute() + 60_000
+    await cronTick(emptyDeployment(), env, t0)
+    // 未命中配额错：good 在同一轮里仍被收尾，不会因为 bad 含 "LIMIT" 而被提前中断
+    expect(db.cleanups.has('good')).toBe(false)
+    expect(env.KV.store.has('rt:installed:good')).toBe(false)
+    expect(db.cleanups.has('bad')).toBe(true)
+
+    // 下一分钟仍会继续重试 bad（未进入 30 分钟退避）
+    const kvList = vi.spyOn(env.KV, 'list')
+    await cronTick(emptyDeployment(), env, t0 + 60_000)
+    expect(kvList).toHaveBeenCalled()
+  })
 })
 
 /**
@@ -2130,6 +2201,42 @@ describe('卸载带 DO 的插件：记录退役类', () => {
     await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', build: false })
 
     const remove = await call('/admin/manifest/plugins/hello', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
+    expect(remove.status).toBe(200)
+    expect(await listRetiredDoClasses(db)).toEqual([])
+  })
+
+  it('老部署 D1 记录 manifest 为 null 时，从线上注册表补齐退役 DO 类，避免下次部署报 10064', async () => {
+    const { call, db } = setup({}, [
+      deployed('my-game', { source: 'git:me/qqbot-plugin-game@e5f6a7b8c9', manifest: { durableObjects: ['Room', 'Lobby'] } }),
+    ])
+    // 模拟老版本 D1 行：没有存 manifest 列（null）
+    await upsertManifestPlugin(db, { name: 'my-game', version: '1.0.0', source: 'git:me/qqbot-plugin-game@e5f6a7b8c9', manifest: null })
+
+    const remove = await call('/admin/manifest/plugins/my-game?build=false', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
+    expect(remove.status).toBe(200)
+    expect((await listRetiredDoClasses(db)).map((r) => r.className).sort()).toEqual(['P_my_game_Lobby', 'P_my_game_Room'])
+  })
+
+  it('未上线的 D1 升级删掉了某个 DO 类，卸载时仍合并线上注册表里的 DO 类并去重', async () => {
+    const { call, db } = setup({}, [
+      deployed('game', { source: 'git:me/qqbot-plugin-game@e5f6a7b8d1', manifest: { durableObjects: ['Room', 'Lobby', 'Arena'] } }),
+    ])
+    // D1 里的新版本只有 Room 和 Lobby（未上线），线上还有 Arena
+    await install(call, { source: 'git:me/qqbot-plugin-game@e5f6a7b8d0', build: false })
+
+    const remove = await call('/admin/manifest/plugins/game?build=false', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
+    expect(remove.status).toBe(200)
+    expect((await listRetiredDoClasses(db)).map((r) => r.className).sort()).toEqual(['P_game_Arena', 'P_game_Lobby', 'P_game_Room'])
+  })
+
+  it('撤掉覆盖同名仓库内置插件的 D1 条目时，不退役内置插件的 DO 类', async () => {
+    const { call, db } = setup({}, [
+      deployed('hello', { from: 'repo', source: 'file:../../plugins/hello/dist/plugin.js', manifest: { durableObjects: ['BuiltinRoom'] } }),
+    ])
+    // D1 里的覆盖版本（无 DO）从未上线
+    await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', build: false })
+
+    const remove = await call('/admin/manifest/plugins/hello?build=false', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
     expect(remove.status).toBe(200)
     expect(await listRetiredDoClasses(db)).toEqual([])
   })

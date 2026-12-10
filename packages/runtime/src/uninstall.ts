@@ -2,6 +2,7 @@
  * 卸载：DELETE /admin/manifest/plugins/:name 当场做完能做的（钩子、删清单、记账本、触发构建、尽力清数据），
  * 剩下的由 Cron 等插件真的不在部署里了再收尾（processPendingCleanups，待收尾记在 rt_pending_cleanups）。
  */
+import { doExportName } from '@qqbot/projector'
 import type { Manifest } from '@qqbot/sdk'
 import { requireDb } from './adminDb.js'
 import { BUILD_DEFERRED, buildAfterChange } from './buildTrigger.js'
@@ -90,8 +91,11 @@ export async function uninstallManifestPlugin(
   // 已经给它开了命名空间——平台会拒绝部署（10064），要求显式声明删除墓碑。
   // 构建机是全新容器、没有持久状态，只能靠这里记下来的名单生成墓碑。
   // 记录一删就再也拿不到类名了，所以必须排在 deleteManifestPlugin 之前。
-  // records 里是完整记录（含声明清单）；existing 只有 name/version/source 三个字段
-  const retiredDoClasses = doClassNamesOf(name, records.find((r) => r.name === name)?.manifest ?? null)
+  // records 里是完整记录（含声明清单）；existing 只有 name/version/source 三个字段。
+  // 同时合并线上注册表里的 manifest：老部署 D1 行 manifest 为 null、或未上线的 D1 升级删过 DO 类时，
+  // 线上仍导出着那些类，漏记墓碑会导致下次部署报 10064。线上是仓库内置插件时只看 D1 覆盖，不动内置插件的 DO 类。
+  const recordManifest = records.find((r) => r.name === name)?.manifest ?? null
+  const retiredDoClasses = doClassNamesOf(name, recordManifest, liveIsBuiltin ? null : registered?.manifest)
   if (retiredDoClasses.length > 0) {
     // 失败不回滚卸载：清单已经准备改了，回滚只会更乱。记不下来只影响下次构建——
     // 那种情况下部署会报 10064，届时按错误提示手动补墓碑即可。
@@ -183,7 +187,7 @@ export const CLEANUP_BACKOFF_MS = 30 * 60_000
 /** 连续多少轮非配额失败（且无任何进展）后触发退避 */
 const CLEANUP_FAILURE_THRESHOLD = 3
 /** 配额 / 限流类错误：命中即立刻退避 30 分钟，停止本轮剩余清理 */
-const QUOTA_ERROR_RE = /\b429\b|quota|too many|rate[\s-]*limit|limit/i
+const QUOTA_ERROR_RE = /\b429\b|quota|too many|rate[\s_-]*limit|daily[\s-]+limit|\blimit[\s-]+(?:exceeded|reached)\b|\bexceeded\b[^\n]{0,40}\blimit\b/i
 
 interface CleanupBackoffState {
   backoffUntil: number
@@ -331,15 +335,17 @@ export async function processPendingCleanups(
 
 
 /**
- * 声明清单里的 DO 类名 → Worker 实际导出的类名。
+ * 声明清单里的 DO 类名 → Worker 实际导出的类名（去重）。
  *
- * 投影器按 `P_<插件名>_<类名>` 生成导出名（见 projector 的 `doExportName`），
+ * 投影器按 `P_<插件名>_<类名>` 生成导出名（复用 projector 的 `doExportName`），
  * 平台记的是导出名，所以墓碑也必须用导出名。
- * 插件名里的非字母数字会被替换成下划线，这里保持一致。
  */
-function doClassNamesOf(plugin: string, manifest: Manifest | null): string[] {
-  const objects = manifest?.durableObjects ?? []
-  if (objects.length === 0) return []
-  const prefix = `P_${plugin.replace(/[^a-zA-Z0-9]/g, '_')}_`
-  return objects.map((className: string) => `${prefix}${className}`)
+function doClassNamesOf(plugin: string, ...manifests: ReadonlyArray<Manifest | null | undefined>): string[] {
+  const classes = new Set<string>()
+  for (const manifest of manifests) {
+    for (const className of manifest?.durableObjects ?? []) {
+      classes.add(doExportName(plugin, className))
+    }
+  }
+  return [...classes]
 }

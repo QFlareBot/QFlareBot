@@ -199,6 +199,11 @@ function gitSourceAt(git: GitSource, sha: string): string {
   return `git:${git.owner}/${git.repo}@${sha}${git.subdir ? `#${git.subdir}` : ''}`
 }
 
+/** 上游 40 位 SHA 与已装的 7~40 位（短或完整）SHA 是否指向同一个提交 */
+function sameCommit(latestSha: string, installedSha: string): boolean {
+  return installedSha.length >= 7 && latestSha.toLowerCase().startsWith(installedSha.toLowerCase())
+}
+
 /** POST /admin/manifest/plugins/:name/check-update —— 解析上游最新 commit，只查不装 */
 export async function checkPluginUpdate(name: string, scope: RequestScope, deps: AdminDeps): Promise<Response> {
   const db = await requireDb(scope)
@@ -215,7 +220,7 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
     return error((err as Error).message, 502)
   }
   const latestSource = gitSourceAt(git, latestSha)
-  const upToDate = latestSha === git.sha
+  const upToDate = sameCommit(latestSha, git.sha)
   let latestVersion: string | null = null
   // 批量更新前让人看见新增权限与新增 DO 类。
   let newPermissions: string[] = []
@@ -261,7 +266,7 @@ export async function updatePlugin(name: string, scope: RequestScope, deps: Admi
   } catch (err) {
     return error((err as Error).message, 502)
   }
-  if (latestSha === git.sha) return json({ ok: true, name, upToDate: true, current: existing.source })
+  if (sameCommit(latestSha, git.sha)) return json({ ok: true, name, upToDate: true, current: existing.source })
 
   const latestSource = gitSourceAt(git, latestSha)
   const outcome = await installFromSource(latestSource, scope, deps)

@@ -11,7 +11,25 @@ import type { RuntimeEnv } from './types.js'
  * 冷启动瞬间的并发请求各自在自己的 IoContext 里跑完幂等的 onInstall 与 onBoot 再进处理器，之后都直接命中 ready。
  */
 const ready = new Set<string>()
-const failed = new Map<string, string>()
+/** 生命周期失败退避时间：防止单次瞬时 D1/KV 故障或未完成配置永久毒化整个 isolate，同时避免连续请求反复轰炸失败钩子 */
+const FAILURE_COOLDOWN_MS = 30_000
+const failed = new Map<string, { message: string; retryAt: number }>()
+
+function activeFailure(name: string, now = Date.now()): string | undefined {
+  const entry = failed.get(name)
+  if (!entry) return undefined
+  if (now >= entry.retryAt) {
+    failed.delete(name)
+    return undefined
+  }
+  return entry.message
+}
+
+function recordFailure(name: string, message: string): void {
+  if (!ready.has(name)) {
+    failed.set(name, { message, retryAt: Date.now() + FAILURE_COOLDOWN_MS })
+  }
+}
 
 /**
  * 首次触及插件时执行生命周期钩子：
@@ -47,17 +65,17 @@ export async function ensureReady(
         : undefined
       : strictOrOptions
   const { name } = plugin.manifest
-  if (!ready.has(name) && !failed.has(name)) {
+  if (!ready.has(name) && !activeFailure(name)) {
     const error = await runHooks(plugin, def, env, contexts, logger, prepareOptions)
     if (!error) {
       failed.delete(name)
       ready.add(name)
-    } else if (!ready.has(name)) {
-      failed.set(name, error)
+    } else {
+      recordFailure(name, error)
     }
   }
   if (strict) {
-    const error = failed.get(name)
+    const error = activeFailure(name)
     if (error) throw new Error(error)
   }
 }
@@ -86,7 +104,7 @@ async function runHooks(
         logger.info('插件初始化完成', { plugin: name, version, upgrade: Boolean(seen) })
       } catch (err) {
         error = `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`
-        if (!ready.has(name)) failed.set(name, error)
+        recordFailure(name, error)
         logger.error('插件 onInstall 失败', { plugin: name, ...errorInfo(err) })
       }
     }
@@ -99,7 +117,7 @@ async function runHooks(
       )
     } catch (err) {
       error ??= `插件 ${name} 启动失败：${err instanceof Error ? err.message : String(err)}`
-      if (!ready.has(name)) failed.set(name, error)
+      recordFailure(name, error)
       logger.error('插件 onBoot 失败', { plugin: name, ...errorInfo(err) })
     }
   }
@@ -107,9 +125,9 @@ async function runHooks(
   return error
 }
 
-/** 返回该插件在本 isolate 内记录的生命周期失败原因（未失败或尚未执行为 undefined） */
+/** 返回该插件在本 isolate 内仍处于退避期的生命周期失败原因（未失败、尚未执行或已过退避期为 undefined） */
 export function lifecycleFailure(name: string): string | undefined {
-  return failed.get(name)
+  return activeFailure(name)
 }
 
 /** 测试与诊断用：仅在 onInstall / onBoot 均成功完成后才为 true */

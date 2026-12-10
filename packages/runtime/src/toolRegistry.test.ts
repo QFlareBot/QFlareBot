@@ -761,4 +761,78 @@ describe('工具目录缓存与序列化契约', () => {
     const huge = await call(api, invocation, 'huge.query', { callId: 'huge:1' })
     expect(huge).toMatchObject({ status: 'failed', error: { code: 'invalid_result' } })
   })
+
+  it('超时后仍在收尾的 handler 通过 waitUntil 托管，正常完成时不产生多余 waitUntil', async () => {
+    let releaseLate!: () => void
+    const lateGate = new Promise<void>(resolve => {
+      releaseLate = resolve
+    })
+    let lateFinished = false
+    const env = createEnv()
+    const registry = new PluginRegistry([
+      consumer('a'),
+      weather('fast'),
+      weather('slow', {
+        timeoutMs: 15,
+        handler: async () => {
+          await lateGate
+          lateFinished = true
+          return { status: 'success' as const, output: { ok: true } }
+        },
+      }),
+    ])
+    const execCtx = createExecutionContext()
+    const waitUntilSpy = vi.spyOn(execCtx, 'waitUntil')
+    const factory = new ContextFactory({
+      env,
+      registry,
+      snapshot: { revision: 1, plugins: {} },
+      api: unavailableApi(),
+      botId: env.BOT_APPID!,
+      execCtx,
+    })
+    factory.bindSession(createMockSession({ userId: 'user', targetId: 'g', scene: 'group' }))
+    const api = factory.for(registry.get('a')!).service<PluginToolRegistry>('core.tools')
+    const invocation = await api.capture()
+
+    // 正常完成的工具不会额外调用 waitUntil
+    expect(await call(api, invocation, 'fast.query')).toMatchObject({ status: 'success' })
+    expect(waitUntilSpy).not.toHaveBeenCalled()
+
+    // 超时后底层 handler 仍在收尾：交由 waitUntil 托管，待收尾完成后 flush 干净结束
+    const timedOut = await call(api, invocation, 'slow.query', { callId: 'slow:1' })
+    expect(timedOut.status).toBe('timeout')
+    expect(waitUntilSpy).toHaveBeenCalledTimes(1)
+    expect(lateFinished).toBe(false)
+    releaseLate()
+    await execCtx.flush()
+    expect(lateFinished).toBe(true)
+  })
+
+  it('describe() 仅克隆命中的单个工具描述符，并在无权限或不存在时返回 null', async () => {
+    const { service } = setup(
+      [consumer('a'), weather('weather'), weather('other'), weather('restricted', { permission: 'bot_admin' })],
+      { revision: 1, plugins: {} },
+    )
+    const api = service()
+    const invocation = await api.capture()
+
+    const cloneSpy = vi.spyOn(globalThis, 'structuredClone')
+    const desc = await api.describe('weather.query', invocation)
+    expect(desc?.id).toBe('weather.query')
+    // 仅克隆命中的单个描述符对象，而非整个工具目录数组
+    expect(cloneSpy).toHaveBeenCalledTimes(1)
+    expect(Array.isArray(cloneSpy.mock.calls[0]?.[0])).toBe(false)
+    // 修改返回值不污染目录缓存
+    desc!.description = 'mutated'
+    expect((await api.describe('weather.query', invocation))?.description).toBe('查询城市')
+
+    // 权限不足时带 invocation 返回 null（且不调用 structuredClone）；不带 invocation 仍可见（管理/迁移语义）
+    cloneSpy.mockClear()
+    expect(await api.describe('restricted.query', invocation)).toBeNull()
+    expect(await api.describe('missing.tool', invocation)).toBeNull()
+    expect(cloneSpy).not.toHaveBeenCalled()
+    expect((await api.describe('restricted.query'))?.id).toBe('restricted.query')
+    await expect(api.describe('weather.query', { token: 'invalid' })).rejects.toThrow()
+  })
 })
