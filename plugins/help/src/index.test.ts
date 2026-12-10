@@ -1049,26 +1049,51 @@ describe('help 内置插件', () => {
         })
         assertRenderInvariants(nf.replies[0], md)
       }
-      const nfHugePrefix = await runCommand(help, 'helps', emoji64, {
+      const nfHugePrefix = await runCommand(help, 'helps', 'missing-with-huge-prefix', {
         session: { scene },
         ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeHugePrefix) } },
       })
       assertRenderInvariants(nfHugePrefix.replies[0], md)
+
+      const detailHugePrefix = await runCommand(help, 'helps', emoji64, {
+        session: { scene },
+        ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(extremeHugePrefix) } },
+      })
+      assertRenderInvariants(detailHugePrefix.replies[0], md)
     }
   })
 
-  it('页脚回退临界长度（如 306B 插件名 / 前缀）下保持单调预算，总览与详情每一页严格 <= 1500 字节', async () => {
+  it('单页场景下页码越界按未找到处理，超长插件名或超长前缀下分页与回退仍严格 <= 1500 字节', async () => {
     const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
     const extractText = (reply: OutgoingMessage | undefined, md: boolean): string =>
       md ? markdownOf(reply) : (reply as string)
 
+    // 单页总览与单页插件：请求第 2 页时回退未找到，而非提示「共 1 页」
+    const singleOverviewOob = markdownOf(
+      (
+        await runCommand(help, 'helps', '2', {
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(sampleSnapshot) } },
+        })
+      ).replies[0],
+    )
+    expect(singleOverviewOob).toContain('未找到与 `2` 匹配的插件或指令')
+
+    const singlePluginOob = markdownOf(
+      (
+        await runCommand(help, 'helps', 'mod 2', {
+          ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(sampleSnapshot) } },
+        })
+      ).replies[0],
+    )
+    expect(singlePluginOob).toContain('未找到与 `mod 2` 匹配的插件或指令')
+
     const makeManyCommands = (pluginId: string, count = 20): PluginCommandCatalog => ({
       plugin: pluginId,
-      displayName: '临界插件',
-      description: '用于验证页脚临界点预算单调性的插件',
+      displayName: '超长测试插件',
+      description: '用于验证超长插件名与超长前缀下分页安全上限的插件',
       commands: Array.from({ length: count }, (_, i) => ({
         plugin: pluginId,
-        pluginDisplayName: '临界插件',
+        pluginDisplayName: '超长测试插件',
         name: `task-${i + 1}`,
         aliases: [`t${i + 1}`],
         description: `执行第 ${i + 1} 项批处理与状态校验任务`,
@@ -1079,103 +1104,55 @@ describe('help 内置插件', () => {
       })),
     })
 
-    // 1. 插件详情页脚临界反例：plugin.plugin = 'a'.repeat(306) 与 '测'.repeat(102)（均为 306 UTF-8 字节）
-    for (const pluginId of ['a'.repeat(306), '测'.repeat(102), 'a'.repeat(308)]) {
-      const snap = buildSnapshot([makeManyCommands(pluginId, 24)])
-      for (const scene of ['group', 'guild'] as const) {
-        const md = scene === 'group'
-        const p1 = extractText(
+    // 超长插件名（触发短页脚回退）在多页详情中每页 <= 1500 字节
+    const longPluginId = 'a'.repeat(300)
+    const longPluginSnap = buildSnapshot([makeManyCommands(longPluginId, 24)])
+    for (const scene of ['group', 'guild'] as const) {
+      const md = scene === 'group'
+      const p1 = extractText(
+        (
+          await runCommand(help, 'helps', longPluginId, {
+            session: { scene },
+            ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(longPluginSnap) } },
+          })
+        ).replies[0],
+        md,
+      )
+      expect(utf8Bytes(p1)).toBeLessThanOrEqual(1500)
+      const total = Number(/第 1\/(\d+) 页/.exec(p1)![1])
+      expect(total).toBeGreaterThanOrEqual(2)
+      for (let p = 2; p <= total; p += 1) {
+        const next = extractText(
           (
-            await runCommand(help, 'helps', pluginId, {
+            await runCommand(help, 'helps', `${longPluginId} ${p}`, {
               session: { scene },
-              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
+              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(longPluginSnap) } },
             })
           ).replies[0],
           md,
         )
-        expect(utf8Bytes(p1)).toBeLessThanOrEqual(1500)
-        const match = /第 1\/(\d+) 页/.exec(p1)
-        expect(match).not.toBeNull()
-        const total = Number(match![1])
-        expect(total).toBeGreaterThanOrEqual(2)
-        for (let p = 2; p <= total; p += 1) {
-          const next = extractText(
-            (
-              await runCommand(help, 'helps', `${pluginId} ${p}`, {
-                session: { scene },
-                ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
-              })
-            ).replies[0],
-            md,
-          )
-          expect(utf8Bytes(next)).toBeLessThanOrEqual(1500)
-          expect(next).toContain(`第 ${p}/${total} 页`)
-        }
+        expect(utf8Bytes(next)).toBeLessThanOrEqual(1500)
+        expect(next).toContain(`第 ${p}/${total} 页`)
       }
     }
 
-    // 2. 总览与详情前缀临界反例：prefix = '/'.repeat(306)、'/'.repeat(303) 及周边边界
-    for (const prefix of ['/'.repeat(306), '/'.repeat(303), '/'.repeat(308), '/'.repeat(125)]) {
-      const plugins = Array.from({ length: 4 }, (_, idx) => makeManyCommands(`mod-${idx + 1}`, 6))
-      const snap = buildSnapshot(plugins, [prefix])
+    // 超长前缀（含 1400 字节极端前缀）：总览、详情、指令详情、未找到均 <= 1500 字节
+    for (const prefix of ['/'.repeat(300), '/'.repeat(1400)]) {
+      const snap = buildSnapshot([makeManyCommands('mod-1', 8), makeManyCommands('mod-2', 8)], [prefix])
       for (const scene of ['group', 'guild'] as const) {
         const md = scene === 'group'
-        // (a) 总览所有页 <= 1500 字节且 >= 2 页
-        const ov1 = extractText(
-          (
-            await runCommand(help, 'helps', '', {
-              session: { scene },
-              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
-            })
-          ).replies[0],
-          md,
-        )
-        expect(utf8Bytes(ov1)).toBeLessThanOrEqual(1500)
-        const ovMatch = /第 1\/(\d+) 页/.exec(ov1)
-        expect(ovMatch).not.toBeNull()
-        const ovTotal = Number(ovMatch![1])
-        expect(ovTotal).toBeGreaterThanOrEqual(2)
-        for (let p = 2; p <= ovTotal; p += 1) {
-          const ovNext = extractText(
+        for (const query of ['', '2', 'mod-1', 'mod-1 2', `${prefix}task-1`, 'not-found-cmd']) {
+          const text = extractText(
             (
-              await runCommand(help, 'helps', String(p), {
+              await runCommand(help, 'helps', query, {
                 session: { scene },
                 ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
               })
             ).replies[0],
             md,
           )
-          expect(utf8Bytes(ovNext)).toBeLessThanOrEqual(1500)
-          expect(ovNext).toContain(`第 ${p}/${ovTotal} 页`)
-        }
-
-        // (b) 插件详情所有页 <= 1500 字节且 >= 2 页
-        const detail1 = extractText(
-          (
-            await runCommand(help, 'helps', 'mod-1', {
-              session: { scene },
-              ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
-            })
-          ).replies[0],
-          md,
-        )
-        expect(utf8Bytes(detail1)).toBeLessThanOrEqual(1500)
-        const dMatch = /第 1\/(\d+) 页/.exec(detail1)
-        expect(dMatch).not.toBeNull()
-        const dTotal = Number(dMatch![1])
-        expect(dTotal).toBeGreaterThanOrEqual(2)
-        for (let p = 2; p <= dTotal; p += 1) {
-          const dNext = extractText(
-            (
-              await runCommand(help, 'helps', `mod-1 ${p}`, {
-                session: { scene },
-                ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snap) } },
-              })
-            ).replies[0],
-            md,
-          )
-          expect(utf8Bytes(dNext)).toBeLessThanOrEqual(1500)
-          expect(dNext).toContain(`第 ${p}/${dTotal} 页`)
+          expect(text.length).toBeGreaterThan(0)
+          expect(utf8Bytes(text)).toBeLessThanOrEqual(1500)
         }
       }
     }

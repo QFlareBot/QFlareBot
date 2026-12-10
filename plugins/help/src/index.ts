@@ -31,74 +31,31 @@ const SCENE_LABEL: Record<Scene, string> = {
 
 /** QQ 原生 Markdown 单条消息上限约 2,000 字节；留足余量，保证每页/详情稳定送达 */
 const MAX_MESSAGE_BYTES = 1500
+const MAX_FOOTER_BYTES = 300
 const OVERVIEW_DESC_MAX_CHARS = 60
 const DETAIL_DESC_MAX_CHARS = 240
 const DETAIL_USAGE_MAX_CHARS = 120
 const NOT_FOUND_QUERY_MAX_CHARS = 64
-const OVERVIEW_HEADING_MAX_BYTES = 240
-const OVERVIEW_HINT_MAX_BYTES = 180
-const OVERVIEW_FOOTER_MAX_BYTES = 360
-const DETAIL_HEADING_MAX_BYTES = 200
-const DETAIL_DESC_MAX_BYTES = 480
-const DETAIL_FOOTER_MAX_BYTES = 360
-const PLUGIN_LABEL_MAX_BYTES = 200
 
 const encoder = new TextEncoder()
 const byteLength = (text: string): number => encoder.encode(text).length
+const joinParts = (parts: readonly string[]): string => parts.filter(Boolean).join('\n\n')
 
-/** 折叠换行（含 CR/LF 与 Unicode 行分隔符）并压缩多余空白，防止多行文本破坏列表或逃逸行内代码 */
-const normalizeSingleLine = (text: string): string =>
+/** 折叠换行（含 CR/LF 与 Unicode 行分隔符）并压缩多余空白，防止破坏列表或逃逸行内代码 */
+const singleLine = (text: string): string =>
   text.replace(/[\r\n\u2028\u2029]+/g, ' ').replace(/\s+/g, ' ').trim()
 
-/** 按 Unicode 码点截断，避免劈开代理对/emoji */
-function truncateChars(text: string, maxChars: number): string {
-  if (maxChars <= 0) return ''
-  const chars = Array.from(text)
-  if (chars.length <= maxChars) return text
-  return `${chars.slice(0, Math.max(0, maxChars - 1)).join('')}…`
-}
-
+/** 按 Unicode 码点规范化并截断，避免劈开代理对/emoji */
 function cleanText(text: string | undefined, maxChars?: number): string {
   if (!text) return ''
-  const single = normalizeSingleLine(text)
-  if (!single) return ''
-  return maxChars !== undefined ? truncateChars(single, maxChars) : single
+  const s = singleLine(text)
+  if (!s || maxChars === undefined) return s
+  if (maxChars <= 0) return ''
+  const chars = Array.from(s)
+  return chars.length <= maxChars ? s : `${chars.slice(0, maxChars - 1).join('')}…`
 }
 
-/**
- * 在格式化（转义 / 行内代码包裹）之前按目标 UTF-8 字节预算二分裁剪原文，
- * 避免直接截断已转义的 Markdown 产生悬挂反斜杠或未闭合反引号。
- */
-function fitFormattedText(
-  raw: string,
-  maxBytes: number,
-  format: (text: string) => string,
-): string {
-  if (maxBytes <= 0) return ''
-  if (byteLength(format(raw)) <= maxBytes) return raw
-  const chars = Array.from(raw)
-  let lo = 0
-  let hi = chars.length - 1
-  let best = ''
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1
-    const candidate = mid === 0 ? '' : `${chars.slice(0, mid).join('')}…`
-    if (byteLength(format(candidate)) <= maxBytes) {
-      best = candidate
-      lo = mid + 1
-    } else {
-      hi = mid - 1
-    }
-  }
-  return best
-}
-
-/**
- * 转义插件名、描述中的 Markdown 语法字符：
- * - 行内语法字符全局转义；
- * - 列表 / Setext 标题 / 分隔线触发符（- / + / =）仅在行首或整行仅由其组成时转义，
- *   避免误伤行内的常规标识、参数与表达式（如 my-plugin、a=1、c++）。
- */
+/** 转义 Markdown 行内语法字符，以及行首或整行触发列表/Setext 标题/分隔线的 - / + / = */
 function escapeMarkdown(text: string): string {
   return text
     .replace(/[\\`*_~[\]()#>|<]/g, '\\$&')
@@ -110,13 +67,54 @@ function escapeMarkdown(text: string): string {
     )
 }
 
-/** 安全的行内代码包裹，折叠换行并兼容内容里本身出现反引号的情况 */
+/** 安全的行内代码包裹，折叠换行并兼容内容本身出现反引号的情况 */
 function inlineCode(text: string): string {
   const safe = text.replace(/\s*[\r\n\u2028\u2029]+\s*/g, ' ')
-  const matches = safe.match(/`+/g)
-  const fence = '`'.repeat((matches ? Math.max(...matches.map((m) => m.length)) : 0) + 1)
+  const maxTicks = Math.max(0, ...(safe.match(/`+/g) ?? []).map((m) => m.length))
+  const fence = '`'.repeat(maxTicks + 1)
   const padded = safe.startsWith('`') || safe.endsWith('`') ? ` ${safe} ` : safe
   return `${fence}${padded}${fence}`
+}
+
+const fmtText = (text: string, md: boolean): string => (md ? escapeMarkdown(text) : text)
+const fmtCode = (text: string, md: boolean): string => (md ? inlineCode(text) : text)
+
+/** 在格式化前按码点裁剪原文，确保格式化后不超 UTF-8 字节上限且不破坏转义/围栏 */
+function fitText(raw: string, maxBytes: number, format: (s: string) => string = (s) => s): string {
+  if (maxBytes <= 0 || !raw) return ''
+  const full = format(raw)
+  if (byteLength(full) <= maxBytes) return full
+  const chars = Array.from(raw)
+  let lo = 1
+  let hi = chars.length - 1
+  let best = ''
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1
+    const candidate = format(`${chars.slice(0, mid).join('')}…`)
+    if (byteLength(candidate) <= maxBytes) {
+      best = candidate
+      lo = mid + 1
+    } else {
+      hi = mid - 1
+    }
+  }
+  return best
+}
+
+/** 兜底保护：极端输入下按完整行截断，保证最终消息 <= MAX_MESSAGE_BYTES 且 Markdown 闭合 */
+function clampMessage(content: string, fallback = '内容过长，无法完整显示。'): string {
+  if (byteLength(content) <= MAX_MESSAGE_BYTES) return content
+  const kept: string[] = []
+  for (const line of content.split('\n')) {
+    if (byteLength([...kept, line, '…'].join('\n')) > MAX_MESSAGE_BYTES) break
+    kept.push(line)
+  }
+  return kept.length > 0 ? `${kept.join('\n')}\n…` : fallback
+}
+
+function reply(content: string, markdown: boolean): OutgoingMessage {
+  const safe = clampMessage(content)
+  return markdown ? { markdown: { content: safe } } : safe
 }
 
 /**
@@ -139,101 +137,69 @@ export default definePlugin({
         const catalog = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list()
         const prefix = catalog.prefixes[0] ?? ''
         // 群聊、单聊的原生 markdown 对所有机器人开放；频道与频道私聊需单独开通，统一发纯文本
-        const useMarkdown = session.scene === 'group' || session.scene === 'c2c'
+        const md = session.scene === 'group' || session.scene === 'c2c'
         const query = argText.trim()
 
-        if (!query) {
-          return renderOverviewPage(catalog.plugins, 1, prefix, useMarkdown)
-        }
+        if (!query) return renderOverview(catalog.plugins, 1, prefix, md)
 
-        const stripped = stripLeadingPrefix(query, catalog.prefixes)
-        if (stripped.hadPrefix) {
-          const commands = findCommands(catalog.commands, query, catalog.prefixes)
-          if (commands.length > 0) {
-            return renderCommandDetails(commands, prefix, useMarkdown)
-          }
-          return renderNotFound(query, prefix, useMarkdown)
+        if (stripLeadingPrefix(query, catalog.prefixes).hadPrefix) {
+          const cmds = findCommands(catalog.commands, query, catalog.prefixes)
+          return cmds.length > 0
+            ? renderCommandDetails(cmds, prefix, md)
+            : renderNotFound(query, prefix, md)
         }
 
         const plugin = findPlugin(catalog.plugins, query)
         const commands = findCommands(catalog.commands, query, catalog.prefixes)
         if (plugin) {
-          const otherCommands = commands.filter((cmd) => cmd.plugin !== plugin.plugin)
-          return renderPluginDetailPage(plugin, 1, prefix, useMarkdown, otherCommands, query)
+          const others = commands.filter((c) => c.plugin !== plugin.plugin)
+          return renderPluginDetail(plugin, 1, prefix, md, others, query)
         }
-
-        if (commands.length > 0) {
-          return renderCommandDetails(commands, prefix, useMarkdown)
-        }
+        if (commands.length > 0) return renderCommandDetails(commands, prefix, md)
 
         // 未命中任何插件或指令时，再按页码翻页，避免遮挡数字命名的插件或指令
         const page = parsePositivePage(query)
-        if (page !== null) {
-          return renderOverviewPage(catalog.plugins, page, prefix, useMarkdown, query)
-        }
+        if (page !== null) return renderOverview(catalog.plugins, page, prefix, md, query)
 
         const pluginPage = parsePluginPageQuery(query)
-        if (pluginPage) {
-          const pagedPlugin = findPlugin(catalog.plugins, pluginPage.pluginQuery)
-          if (pagedPlugin) {
-            const otherCommands = findCommands(
-              catalog.commands,
-              pluginPage.pluginQuery,
-              catalog.prefixes,
-            ).filter((cmd) => cmd.plugin !== pagedPlugin.plugin)
-            return renderPluginDetailPage(
-              pagedPlugin,
-              pluginPage.page,
-              prefix,
-              useMarkdown,
-              otherCommands,
-              pluginPage.pluginQuery,
-              query,
-            )
-          }
+        const pagedPlugin = pluginPage && findPlugin(catalog.plugins, pluginPage.pluginQuery)
+        if (pluginPage && pagedPlugin) {
+          const others = findCommands(catalog.commands, pluginPage.pluginQuery, catalog.prefixes)
+            .filter((c) => c.plugin !== pagedPlugin.plugin)
+          return renderPluginDetail(
+            pagedPlugin, pluginPage.page, prefix, md, others, pluginPage.pluginQuery, query,
+          )
         }
 
-        return renderNotFound(query, prefix, useMarkdown)
+        return renderNotFound(query, prefix, md)
       },
     },
   },
 })
 
-function reply(content: string, markdown: boolean): OutgoingMessage {
-  return markdown ? { markdown: { content } } : content
-}
-
-function parsePositivePage(text: string): number | null {
-  if (!/^[1-9]\d{0,3}$/.test(text)) return null
-  return Number(text)
-}
+const parsePositivePage = (text: string): number | null =>
+  /^[1-9]\d{0,3}$/.test(text) ? Number(text) : null
 
 function parsePluginPageQuery(query: string): { pluginQuery: string; page: number } | null {
   const match = /^(.+?)[ \t]+([1-9]\d{0,3})$/.exec(query)
-  if (!match) return null
-  const pluginQuery = match[1]!.trim()
-  if (!pluginQuery) return null
-  return { pluginQuery, page: Number(match[2]) }
+  const pluginQuery = match?.[1]?.trim()
+  return match && pluginQuery ? { pluginQuery, page: Number(match[2]) } : null
 }
 
 function findPlugin(
   plugins: readonly PluginCommandCatalog[],
   query: string,
 ): PluginCommandCatalog | undefined {
-  const lower = normalizeSingleLine(query).toLowerCase()
+  const lower = singleLine(query).toLowerCase()
   if (!lower) return undefined
   return (
-    plugins.find((p) => normalizeSingleLine(p.plugin).toLowerCase() === lower) ??
-    plugins.find((p) => normalizeSingleLine(p.displayName).toLowerCase() === lower)
+    plugins.find((p) => singleLine(p.plugin).toLowerCase() === lower) ??
+    plugins.find((p) => singleLine(p.displayName).toLowerCase() === lower)
   )
 }
 
-function stripLeadingPrefix(
-  query: string,
-  prefixes: readonly string[],
-): { text: string; hadPrefix: boolean } {
-  const sorted = [...prefixes].filter((p) => p.length > 0).sort((a, b) => b.length - a.length)
-  for (const prefix of sorted) {
+function stripLeadingPrefix(query: string, prefixes: readonly string[]) {
+  for (const prefix of prefixes.filter(Boolean).sort((a, b) => b.length - a.length)) {
     if (!query.startsWith(prefix)) continue
     const rest = query.slice(prefix.length).trim()
     if (rest) return { text: rest, hadPrefix: true }
@@ -255,872 +221,328 @@ function findCommands(
   )
 }
 
-function pluginHeading(plugin: string, displayName: string, markdown: boolean): string {
-  const safePlugin = normalizeSingleLine(plugin)
-  const safeDisplay = normalizeSingleLine(displayName)
-  if (markdown) {
-    const title = `**${escapeMarkdown(safeDisplay)}**`
-    return safeDisplay !== safePlugin ? `${title}（${escapeMarkdown(safePlugin)}）` : title
-  }
-  return safeDisplay !== safePlugin ? `${safeDisplay}（${safePlugin}）` : safeDisplay
-}
-
-function pluginLabel(plugin: string, displayName: string, markdown: boolean): string {
-  const safePlugin = normalizeSingleLine(plugin)
-  const safeDisplay = normalizeSingleLine(displayName)
-  const formattedDisplay = markdown ? escapeMarkdown(safeDisplay) : safeDisplay
-  const formattedPlugin = markdown ? escapeMarkdown(safePlugin) : safePlugin
-  return safeDisplay !== safePlugin ? `${formattedDisplay}（${formattedPlugin}）` : formattedDisplay
-}
-
-function formatPluginLabel(
+function formatPluginTitle(
   plugin: string,
   displayName: string,
-  markdown: boolean,
-  maxBytes: number,
+  md: boolean,
+  opts: { bold?: boolean; bracket?: boolean; continuation?: boolean; maxBytes?: number } = {},
 ): string {
-  const full = pluginLabel(plugin, displayName, markdown)
-  if (byteLength(full) <= maxBytes) return full
-  const safeDisplay = normalizeSingleLine(displayName)
-  const fitted = fitFormattedText(safeDisplay, maxBytes, (s) => pluginLabel(s, s, markdown))
-  if (!fitted) return ''
-  const candidate = pluginLabel(fitted, fitted, markdown)
-  return byteLength(candidate) <= maxBytes ? candidate : ''
+  const safeId = singleLine(plugin)
+  const safeName = singleLine(displayName)
+  const maxBytes = opts.maxBytes ?? 200
+  const suffix = opts.continuation ? '（续）' : ''
+  const wrap = (name: string, id?: string) => {
+    const head = opts.bold && md ? `**${escapeMarkdown(name)}**` : fmtText(name, md)
+    const body = `${head}${id && id !== name ? `（${fmtText(id, md)}）` : ''}${suffix}`
+    return opts.bracket && !md ? `【${body}】` : body
+  }
+  const full = wrap(safeName, safeId)
+  return byteLength(full) <= maxBytes ? full : fitText(safeName, maxBytes, (s) => wrap(s))
 }
 
-function formatBoundedHeading(
-  plugin: PluginCommandCatalog,
-  continuation: boolean,
-  maxBytes: number,
-  build: (displayName: string, pluginId: string, suffix: string) => string,
-): string {
-  const suffix = continuation ? '（续）' : ''
-  const safePlugin = normalizeSingleLine(plugin.plugin)
-  const safeDisplay = normalizeSingleLine(plugin.displayName)
-  const full = build(safeDisplay, safePlugin, suffix)
-  if (byteLength(full) <= maxBytes) return full
-  const fittedDisplay = fitFormattedText(safeDisplay, maxBytes, (s) => build(s, s, suffix))
-  if (!fittedDisplay) return ''
-  const candidate = build(fittedDisplay, fittedDisplay, suffix)
-  return byteLength(candidate) <= maxBytes ? candidate : ''
-}
-
-function formatOverviewHeading(
-  plugin: PluginCommandCatalog,
-  markdown: boolean,
-  continuation: boolean,
-  maxBytes: number,
-): string {
-  return formatBoundedHeading(plugin, continuation, maxBytes, (displayName, pluginId, suffix) =>
-    markdown
-      ? `${pluginHeading(pluginId, displayName, true)}${suffix}`
-      : `【${pluginHeading(pluginId, displayName, false)}${suffix}】`,
-  )
-}
-
-function formatDetailHeading(
-  plugin: PluginCommandCatalog,
-  markdown: boolean,
-  continuation: boolean,
-  maxBytes: number,
-): string {
-  return formatBoundedHeading(
-    plugin,
-    continuation,
-    maxBytes,
-    (displayName, pluginId, suffix) => `${pluginHeading(pluginId, displayName, markdown)}${suffix}`,
-  )
-}
-
-function formatOverviewCommandLine(
+function formatCommandLine(
   cmd: CommandCatalogEntry,
   prefix: string,
-  markdown: boolean,
-  maxBytes: number,
+  md: boolean,
+  owner?: string,
+  maxBytes = 400,
 ): string {
-  if (maxBytes <= 0) return ''
-  const fullName = `${prefix}${normalizeSingleLine(cmd.name)}`
-  const badge = PERMISSION_BADGE[cmd.permission]
-  const badgePart = badge ? ` ${badge}` : ''
-  const formatName = (value: string) => (markdown ? inlineCode(value) : value)
-  const formatDesc = (value: string) => (markdown ? escapeMarkdown(value) : value)
-  const rawDesc = cleanText(cmd.description, OVERVIEW_DESC_MAX_CHARS)
-
-  const build = (nameStr: string, descStr: string) => {
-    const descPart = descStr ? ` — ${formatDesc(descStr)}` : ''
-    return `- ${formatName(nameStr)}${badgePart}${descPart}`
-  }
-
-  let line = build(fullName, rawDesc)
-  if (byteLength(line) <= maxBytes) return line
-
-  if (rawDesc) {
-    const fittedDesc = fitFormattedText(rawDesc, maxBytes, (descStr) => build(fullName, descStr))
-    if (fittedDesc) {
-      line = build(fullName, fittedDesc)
-      if (byteLength(line) <= maxBytes) return line
-    }
-    line = build(fullName, '')
-    if (byteLength(line) <= maxBytes) return line
-  }
-
-  const fittedName = fitFormattedText(fullName, maxBytes, (nameStr) => build(nameStr, ''))
-  if (fittedName) {
-    line = build(fittedName, '')
-    if (byteLength(line) <= maxBytes) return line
-  }
-
-  const bareBuild = (nameStr: string) => `- ${formatName(nameStr)}`
-  const fittedBare = fitFormattedText(fullName, maxBytes, bareBuild)
-  if (fittedBare) {
-    line = bareBuild(fittedBare)
-    if (byteLength(line) <= maxBytes) return line
-  }
-
-  return ''
-}
-
-function overviewHint(prefix: string, markdown: boolean): string {
-  const hintCmd = `${prefix}helps <插件名或指令名>`
-  const full = markdown
-    ? `发送 ${inlineCode(hintCmd)} 查看详细用法`
-    : `发送 ${hintCmd} 查看详细用法`
-  return byteLength(full) <= OVERVIEW_HINT_MAX_BYTES ? full : ''
-}
-
-const shortPageFooter = (page: number, totalPages: number): string =>
-  `（第 ${page}/${totalPages} 页）`
-
-function selectBoundedFooter(
-  full: string,
-  page: number,
-  totalPages: number,
-  maxBytes: number,
-): string {
-  if (maxBytes <= 0) return ''
+  const fullName = `${prefix}${singleLine(cmd.name)}`
+  const badge = PERMISSION_BADGE[cmd.permission] ? ` ${PERMISSION_BADGE[cmd.permission]}` : ''
+  const desc = cleanText(cmd.description, OVERVIEW_DESC_MAX_CHARS)
+  const head = `- ${fmtCode(fullName, md)}${badge}${owner ? ` · ${owner}` : ''}`
+  const full = desc ? `${head} — ${fmtText(desc, md)}` : head
   if (byteLength(full) <= maxBytes) return full
-  const short = shortPageFooter(page, totalPages)
-  if (byteLength(short) <= maxBytes) return short
-  const compact = `(${page}/${totalPages})`
-  return byteLength(compact) <= maxBytes ? compact : ''
+  if (desc) {
+    const trimmed = fitText(desc, maxBytes, (s) => `${head} — ${fmtText(s, md)}`)
+    if (trimmed) return trimmed
+  }
+  return byteLength(head) <= maxBytes
+    ? head
+    : fitText(fullName, maxBytes, (s) => `- ${fmtCode(s, md)}`)
 }
 
-function estimateMaxFooterBytes(
-  buildFull: (page: number, totalPages: number) => string,
-  footerMaxBytes: number,
-): number {
-  const shortMax = Math.max(
-    byteLength(shortPageFooter(9998, 9999)),
-    byteLength(shortPageFooter(9999, 9999)),
-  )
-  // 用最短页码 (1/2, 2/2) 判断完整页脚是否可能命中：只有连最短页码都超限时，
-  // 所有页才都会回退到短页脚，避免高页码跃迁回退导致低估实际首页页脚字节数。
-  const minFull = Math.min(byteLength(buildFull(1, 2)), byteLength(buildFull(2, 2)))
-  if (minFull > footerMaxBytes) return shortMax
-  const maxRawFull = Math.max(
-    byteLength(buildFull(9998, 9999)),
-    byteLength(buildFull(9999, 9999)),
-  )
-  return Math.max(Math.min(maxRawFull, footerMaxBytes), shortMax)
-}
-
-function buildOverviewFooterFull(
-  page: number,
-  totalPages: number,
+function formatCommandBlock(
+  cmd: CommandCatalogEntry,
   prefix: string,
-  markdown: boolean,
+  md: boolean,
+  includePlugin: boolean,
+  maxBytes: number,
 ): string {
-  const targetCmd = `${prefix}helps ${page < totalPages ? page + 1 : 1}`
-  const action = page < totalPages ? '查看下一页' : '返回首页'
-  const nav = markdown
-    ? `（第 ${page}/${totalPages} 页，发送 ${inlineCode(targetCmd)} ${action}）`
-    : `（第 ${page}/${totalPages} 页，发送 ${targetCmd} ${action}）`
-  const hint = overviewHint(prefix, markdown)
-  return hint ? `${nav}\n${hint}` : nav
+  const fullName = `${prefix}${singleLine(cmd.name)}`
+  const badge = PERMISSION_BADGE[cmd.permission] ? ` ${PERMISSION_BADGE[cmd.permission]}` : ''
+  const bullet = md ? '- ' : '  '
+  const desc = cleanText(cmd.description, DETAIL_DESC_MAX_CHARS)
+  const lines = [
+    includePlugin
+      ? `${fmtCode(fullName, md)}${badge}`
+      : `${fmtCode(fullName, md)}${badge}${desc ? ` — ${fmtText(desc, md)}` : ''}`,
+  ]
+  if (includePlugin) {
+    const owner = formatPluginTitle(cmd.plugin, cmd.pluginDisplayName, md)
+    if (owner) lines.push(`${bullet}所属插件：${owner}`)
+    if (desc) lines.push(`${bullet}说明：${fmtText(desc, md)}`)
+  }
+  const aliases = cmd.aliases.map(singleLine).filter(Boolean)
+  if (aliases.length > 0) {
+    lines.push(`${bullet}别名：${aliases.map((a) => fmtCode(`${prefix}${a}`, md)).join('、')}`)
+  }
+  const usage = cleanText(cmd.usage, DETAIL_USAGE_MAX_CHARS)
+  if (usage) lines.push(`${bullet}用法：${fmtCode(usage, md)}`)
+  lines.push(`${bullet}权限：${PERMISSION_LABEL[cmd.permission]}`)
+  if (cmd.scenes?.length) {
+    lines.push(`${bullet}场景：${cmd.scenes.map((s) => SCENE_LABEL[s] ?? s).join('、')}`)
+  }
+  if (cmd.bare) lines.push(`${bullet}触发：支持不带前缀直接触发`)
+  const block = lines.join('\n')
+  return byteLength(block) <= maxBytes
+    ? block
+    : formatCommandLine(cmd, prefix, md, undefined, maxBytes)
 }
 
-function overviewPageFooter(
-  page: number,
-  totalPages: number,
-  prefix: string,
-  markdown: boolean,
-  maxBytes = OVERVIEW_FOOTER_MAX_BYTES,
-): string {
-  const full = buildOverviewFooterFull(page, totalPages, prefix, markdown)
-  return selectBoundedFooter(full, page, totalPages, Math.min(OVERVIEW_FOOTER_MAX_BYTES, maxBytes))
-}
-
-function buildOverviewPages(
-  plugins: readonly PluginCommandCatalog[],
-  prefix: string,
-  markdown: boolean,
+function packWithOmit(
+  items: readonly string[],
+  sep: string,
+  maxBytes: number,
+  omitLabel: (omitted: number, kept: number) => string,
 ): string[] {
-  if (plugins.length === 0) return []
+  const reserve = byteLength(sep) + byteLength(omitLabel(items.length, 1))
+  const kept: string[] = []
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]
+    if (!item) continue
+    const next = [...kept, item].join(sep)
+    if (byteLength(next) + (i + 1 < items.length ? reserve : 0) > maxBytes) break
+    kept.push(item)
+  }
+  const omitted = items.length - kept.length
+  if (omitted > 0) {
+    const label = omitLabel(omitted, kept.length)
+    if (byteLength([...kept, label].join(sep)) <= maxBytes) kept.push(label)
+  }
+  return kept
+}
 
-  const header = markdown ? '**可用指令**' : '可用指令'
-  const singleFooter = overviewHint(prefix, markdown)
-  const singleFooterReserve = singleFooter ? byteLength(singleFooter) + 2 : 0
-  const singleBodyBudget = Math.max(
-    0,
-    MAX_MESSAGE_BYTES - byteLength(header) - singleFooterReserve - 2,
+function formatOtherCommandsSection(
+  commands: readonly CommandCatalogEntry[],
+  query: string,
+  prefix: string,
+  md: boolean,
+  maxBytes: number,
+): string {
+  const heading = md ? '**其他插件中的同名指令**' : '【其他插件中的同名指令】'
+  const availAfterHeading = maxBytes - byteLength(heading) - 1
+  if (availAfterHeading < 0) return ''
+  const q = cleanText(query, NOT_FOUND_QUERY_MAX_CHARS)
+  const rawHint = prefix && q ? `发送 ${fmtCode(`${prefix}helps ${prefix}${q}`, md)} 查看指令详情` : ''
+  const hint = rawHint && byteLength(rawHint) <= Math.floor(availAfterHeading / 2) ? rawHint : ''
+  const budget = Math.max(0, availAfterHeading - (hint ? byteLength(hint) + 1 : 0))
+  const lineMax = Math.min(300, Math.max(0, commands.length > 1 ? budget - 40 : budget))
+  const lines = commands.map((cmd) => {
+    const owner = formatPluginTitle(cmd.plugin, cmd.pluginDisplayName, md, { maxBytes: 120 })
+    return formatCommandLine(cmd, prefix, md, owner, lineMax)
+  })
+  const packed = packWithOmit(lines, '\n', budget, (n, kept) =>
+    kept > 0 ? `… 其余 ${n} 条同名指令已省略` : `… 共 ${n} 条同名指令已省略`,
   )
+  return [heading, ...packed, ...(hint ? [hint] : [])].join('\n')
+}
 
-  const singleSections: string[] = []
-  let fitsSingle = true
-  for (const plugin of plugins) {
-    const heading = formatOverviewHeading(
-      plugin,
-      markdown,
-      false,
-      Math.min(OVERVIEW_HEADING_MAX_BYTES, Math.floor(singleBodyBudget / 2)),
-    )
-    const lines = heading ? [heading] : []
-    const maxLineBytes = Math.max(0, singleBodyBudget - byteLength(heading) - (heading ? 1 : 0))
-    for (const cmd of plugin.commands) {
-      const line = formatOverviewCommandLine(cmd, prefix, markdown, maxLineBytes)
-      if (line) lines.push(line)
-    }
-    if (lines.length > 0) singleSections.push(lines.join('\n'))
-    if (byteLength(singleSections.join('\n\n')) > singleBodyBudget) {
-      fitsSingle = false
-      break
+function chunkLinesWithHeading(
+  lines: readonly string[],
+  heading: string,
+  contHeading: string,
+  budget: number,
+): string[] {
+  const chunks: string[] = []
+  let cur: string[] = []
+  for (const line of lines) {
+    const next = cur.length === 0 ? [heading, line].filter(Boolean) : [...cur, line]
+    if (cur.length > 0 && byteLength(next.join('\n')) > budget) {
+      chunks.push(cur.join('\n'))
+      cur = [contHeading, line].filter(Boolean)
+    } else {
+      cur = next
     }
   }
+  if (cur.length > 0) chunks.push(cur.join('\n'))
+  return chunks
+}
 
-  if (fitsSingle) {
-    const parts = [header, ...singleSections, ...(singleFooter ? [singleFooter] : [])]
-    const singlePage = parts.join('\n\n')
-    if (byteLength(singlePage) <= MAX_MESSAGE_BYTES) {
-      return [singlePage]
+function paginateBlocks(
+  blocks: readonly string[],
+  opts: {
+    firstHeader: string
+    contHeader: string
+    singleFooter?: string
+    pageCmd: (nextPage: number) => string
+    footerExtra?: string
+    md: boolean
+  },
+): string[] {
+  const single = joinParts([opts.firstHeader, ...blocks, opts.singleFooter ?? ''])
+  if (byteLength(single) <= MAX_MESSAGE_BYTES) return [single]
+
+  const buildNav = (page: number, total: number) => {
+    const target = opts.pageCmd(page < total ? page + 1 : 1)
+    const action = page < total ? '查看下一页' : '返回首页'
+    const nav = `（第 ${page}/${total} 页，发送 ${fmtCode(target, opts.md)} ${action}）`
+    return opts.footerExtra ? `${nav}\n${opts.footerExtra}` : nav
+  }
+  const sampleBytes = byteLength(buildNav(1, 2)) + 16
+  const useFullFooter = sampleBytes <= MAX_FOOTER_BYTES
+  const footerReserve = useFullFooter ? sampleBytes : 32
+
+  const pages: string[][] = []
+  let current: string[] = []
+  for (const block of blocks) {
+    if (!block) continue
+    const header = pages.length === 0 ? opts.firstHeader : opts.contHeader
+    const budget = MAX_MESSAGE_BYTES - byteLength(header) - footerReserve - (header ? 4 : 2)
+    if (current.length > 0 && byteLength(joinParts([...current, block])) > budget) {
+      pages.push(current)
+      current = [block]
+    } else {
+      current.push(block)
     }
   }
+  if (current.length > 0) pages.push(current)
 
-  const maxFooterBytes = estimateMaxFooterBytes(
-    (page, totalPages) => buildOverviewFooterFull(page, totalPages, prefix, markdown),
-    OVERVIEW_FOOTER_MAX_BYTES,
-  )
-  const bodyBudget = Math.max(0, MAX_MESSAGE_BYTES - byteLength(header) - maxFooterBytes - 4)
-
-  const pageBodies: string[][] = []
-  let currentPage: string[] = []
-  let currentBytes = 0
-
-  const flushPage = () => {
-    if (currentPage.length > 0) {
-      pageBodies.push(currentPage)
-      currentPage = []
-      currentBytes = 0
-    }
+  if (pages.length <= 1) {
+    const body = joinParts([opts.firstHeader, ...(pages[0] ?? [])])
+    const withFooter = joinParts([body, opts.singleFooter ?? ''])
+    return [byteLength(withFooter) <= MAX_MESSAGE_BYTES ? withFooter : clampMessage(body)]
   }
 
-  const pushSection = (section: string) => {
-    const sep = currentPage.length > 0 ? 2 : 0
-    currentPage.push(section)
-    currentBytes += sep + byteLength(section)
-  }
-
-  for (const plugin of plugins) {
-    const headingLimit = Math.min(OVERVIEW_HEADING_MAX_BYTES, Math.floor(bodyBudget / 2))
-    const heading = formatOverviewHeading(plugin, markdown, false, headingLimit)
-    const contHeading = formatOverviewHeading(plugin, markdown, true, headingLimit)
-    const maxHeadingBytes = Math.max(byteLength(heading), byteLength(contHeading))
-    const maxLineBytes = Math.max(0, bodyBudget - maxHeadingBytes - (maxHeadingBytes > 0 ? 1 : 0))
-    const cmdLines = plugin.commands
-      .map((cmd) => formatOverviewCommandLine(cmd, prefix, markdown, maxLineBytes))
-      .filter(Boolean)
-    const wholeLines = [...(heading ? [heading] : []), ...cmdLines]
-    if (wholeLines.length === 0) continue
-    const wholeSection = wholeLines.join('\n')
-    const wholeBytes = byteLength(wholeSection)
-    const sepBytes = currentPage.length > 0 ? 2 : 0
-
-    if (currentBytes + sepBytes + wholeBytes <= bodyBudget) {
-      pushSection(wholeSection)
-      continue
-    }
-
-    if (currentPage.length > 0 && wholeBytes <= bodyBudget) {
-      flushPage()
-      pushSection(wholeSection)
-      continue
-    }
-
-    // 单个插件命令数过多超过单页预算：按命令边界拆页，并在续页保留插件标题
-    let idx = 0
-    let continuation = false
-    while (idx < cmdLines.length) {
-      const secHeading = continuation ? contHeading : heading
-      const headingBytes = byteLength(secHeading)
-      const headingOverhead = secHeading ? headingBytes + 1 : 0
-      const firstLineBytes = byteLength(cmdLines[idx]!)
-      const activeSep = currentPage.length > 0 ? 2 : 0
-      if (currentPage.length > 0 && currentBytes + activeSep + headingOverhead + firstLineBytes > bodyBudget) {
-        flushPage()
-      }
-
-      const startSep = currentPage.length > 0 ? 2 : 0
-      const chunkLines = secHeading ? [secHeading, cmdLines[idx]!] : [cmdLines[idx]!]
-      let chunkBytes = headingOverhead + firstLineBytes
-      idx += 1
-
-      while (idx < cmdLines.length) {
-        const nextLine = cmdLines[idx]!
-        const nextBytes = 1 + byteLength(nextLine)
-        if (currentBytes + startSep + chunkBytes + nextBytes > bodyBudget) break
-        chunkLines.push(nextLine)
-        chunkBytes += nextBytes
-        idx += 1
-      }
-
-      pushSection(chunkLines.join('\n'))
-      if (idx < cmdLines.length) {
-        flushPage()
-        continuation = true
-      }
-    }
-  }
-
-  flushPage()
-
-  const totalPages = pageBodies.length
-  if (totalPages === 0) return [header]
-  if (totalPages === 1) {
-    const withHint = [header, ...pageBodies[0]!, ...(singleFooter ? [singleFooter] : [])].join('\n\n')
-    if (byteLength(withHint) <= MAX_MESSAGE_BYTES) return [withHint]
-    return [[header, ...pageBodies[0]!].join('\n\n')]
-  }
-  return pageBodies.map((sections, index) => {
-    const pagePrefix = [header, ...sections].join('\n\n')
-    const maxFooterForPage = Math.min(
-      OVERVIEW_FOOTER_MAX_BYTES,
-      Math.max(0, MAX_MESSAGE_BYTES - byteLength(pagePrefix) - 2),
-    )
-    const footer = overviewPageFooter(index + 1, totalPages, prefix, markdown, maxFooterForPage)
-    if (!footer) return pagePrefix
-    const rendered = `${pagePrefix}\n\n${footer}`
-    return byteLength(rendered) <= MAX_MESSAGE_BYTES ? rendered : pagePrefix
+  return pages.map((sections, i) => {
+    const page = i + 1
+    const header = i === 0 ? opts.firstHeader : opts.contHeader
+    const body = joinParts([header, ...sections])
+    const full = useFullFooter ? joinParts([body, buildNav(page, pages.length)]) : ''
+    if (full && byteLength(full) <= MAX_MESSAGE_BYTES) return full
+    const short = joinParts([body, `（第 ${page}/${pages.length} 页）`])
+    return byteLength(short) <= MAX_MESSAGE_BYTES ? short : clampMessage(body)
   })
 }
 
-function renderOverviewPage(
+function renderPagedBlocks(
+  blocks: readonly string[],
+  page: number,
+  opts: Parameters<typeof paginateBlocks>[1] & { rawQuery: string; prefix: string },
+): OutgoingMessage {
+  const pages = paginateBlocks(blocks, opts)
+  if (page >= 1 && page <= pages.length) return reply(pages[page - 1]!, opts.md)
+  if (pages.length <= 1) return renderNotFound(opts.rawQuery, opts.prefix, opts.md)
+  const full = `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${fmtCode(opts.pageCmd(1), opts.md)} 查看首页。`
+  const short = `页码 ${page} 超出范围（共 ${pages.length} 页）。`
+  return reply(byteLength(full) <= MAX_MESSAGE_BYTES ? full : short, opts.md)
+}
+
+function renderOverview(
   plugins: readonly PluginCommandCatalog[],
   page: number,
   prefix: string,
-  markdown: boolean,
+  md: boolean,
   rawQuery?: string,
 ): OutgoingMessage {
   if (plugins.length === 0) {
     return page === 1
-      ? reply('当前会话没有可用的指令。', markdown)
-      : renderNotFound(rawQuery ?? String(page), prefix, markdown)
+      ? reply('当前会话没有可用的指令。', md)
+      : renderNotFound(rawQuery ?? String(page), prefix, md)
   }
 
-  const pages = buildOverviewPages(plugins, prefix, markdown)
-  if (page >= 1 && page <= pages.length) {
-    return reply(pages[page - 1]!, markdown)
-  }
+  const header = md ? '**可用指令**' : '可用指令'
+  const rawHint = `发送 ${fmtCode(`${prefix}helps <插件名或指令名>`, md)} 查看详细用法`
+  const hint = byteLength(rawHint) <= 180 ? rawHint : ''
+  const chunkBudget = MAX_MESSAGE_BYTES - byteLength(header) - MAX_FOOTER_BYTES - 4
+  const splitLimit =
+    plugins.length === 1
+      ? MAX_MESSAGE_BYTES - byteLength(header) - (hint ? byteLength(hint) + 2 : 0) - 2
+      : chunkBudget
 
-  if (pages.length === 1) {
-    return renderNotFound(rawQuery ?? String(page), prefix, markdown)
-  }
+  const blocks = plugins.flatMap((plugin) => {
+    const heading = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true, bracket: true })
+    const contHeading = formatPluginTitle(plugin.plugin, plugin.displayName, md, {
+      bold: true, bracket: true, continuation: true,
+    })
+    const lines = plugin.commands.map((cmd) => formatCommandLine(cmd, prefix, md)).filter(Boolean)
+    if (lines.length === 0) return heading ? [heading] : []
+    const whole = [heading, ...lines].filter(Boolean).join('\n')
+    return byteLength(whole) <= splitLimit
+      ? [whole]
+      : chunkLinesWithHeading(lines, heading, contHeading, chunkBudget)
+  })
 
-  const firstPageCmd = `${prefix}helps 1`
-  const msg = markdown
-    ? `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${inlineCode(firstPageCmd)} 查看首页。`
-    : `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${firstPageCmd} 查看首页。`
-  return reply(
-    byteLength(msg) <= MAX_MESSAGE_BYTES ? msg : `页码 ${page} 超出范围（共 ${pages.length} 页）。`,
-    markdown,
-  )
-}
-
-function renderCommandMetaLines(
-  cmd: CommandCatalogEntry,
-  prefix: string,
-  markdown: boolean,
-  options: {
-    includePlugin?: boolean
-    includeDescription?: boolean
-    descMaxChars?: number
-    usageMaxChars?: number
-    maxAliases?: number
-  },
-): string[] {
-  const lines: string[] = []
-  const bullet = markdown ? '- ' : '  '
-  if (options.includePlugin) {
-    const ownerLabel = formatPluginLabel(
-      cmd.plugin,
-      cmd.pluginDisplayName,
-      markdown,
-      PLUGIN_LABEL_MAX_BYTES,
-    )
-    if (ownerLabel) {
-      lines.push(`${bullet}所属插件：${ownerLabel}`)
-    }
-  }
-  const desc = options.includeDescription
-    ? cleanText(cmd.description, options.descMaxChars ?? DETAIL_DESC_MAX_CHARS)
-    : ''
-  if (desc) {
-    lines.push(`${bullet}说明：${markdown ? escapeMarkdown(desc) : desc}`)
-  }
-  const normalizedAliases = cmd.aliases.map((alias) => normalizeSingleLine(alias)).filter(Boolean)
-  if (normalizedAliases.length > 0 && options.maxAliases !== 0) {
-    const visibleAliases =
-      options.maxAliases !== undefined
-        ? normalizedAliases.slice(0, options.maxAliases)
-        : normalizedAliases
-    const formatted = visibleAliases
-      .map((alias) => {
-        const full = `${prefix}${alias}`
-        return markdown ? inlineCode(full) : full
-      })
-      .join('、')
-    const omitted = normalizedAliases.length - visibleAliases.length
-    const suffix = omitted > 0 ? ` 等 ${normalizedAliases.length} 个` : ''
-    lines.push(`${bullet}别名：${formatted}${suffix}`)
-  }
-  const usage = cleanText(cmd.usage, options.usageMaxChars ?? DETAIL_USAGE_MAX_CHARS)
-  if (usage) {
-    lines.push(`${bullet}用法：${markdown ? inlineCode(usage) : usage}`)
-  }
-  lines.push(`${bullet}权限：${PERMISSION_LABEL[cmd.permission]}`)
-  if (cmd.scenes && cmd.scenes.length > 0) {
-    const scenes = cmd.scenes.map((scene) => SCENE_LABEL[scene] ?? scene).join('、')
-    lines.push(`${bullet}场景：${scenes}`)
-  }
-  if (cmd.bare) {
-    lines.push(`${bullet}触发：支持不带前缀直接触发`)
-  }
-  return lines
-}
-
-function formatPluginCommandBlock(
-  cmd: CommandCatalogEntry,
-  prefix: string,
-  markdown: boolean,
-  maxBytes: number,
-): string {
-  const full = `${prefix}${normalizeSingleLine(cmd.name)}`
-  const formattedName = markdown ? inlineCode(full) : full
-  const badge = PERMISSION_BADGE[cmd.permission]
-
-  const build = (descMaxChars: number, usageMaxChars: number, maxAliases?: number) => {
-    const desc = cleanText(cmd.description, descMaxChars)
-    const title = `${formattedName}${badge ? ` ${badge}` : ''}${desc ? ` — ${markdown ? escapeMarkdown(desc) : desc}` : ''}`
-    return [
-      title,
-      ...renderCommandMetaLines(cmd, prefix, markdown, {
-        usageMaxChars,
-        ...(maxAliases !== undefined ? { maxAliases } : {}),
-      }),
-    ].join('\n')
-  }
-
-  let block = build(DETAIL_DESC_MAX_CHARS, DETAIL_USAGE_MAX_CHARS)
-  if (byteLength(block) <= maxBytes) return block
-
-  block = build(OVERVIEW_DESC_MAX_CHARS, 60, 3)
-  if (byteLength(block) <= maxBytes) return block
-
-  block = build(30, 0, 0)
-  if (byteLength(block) <= maxBytes) return block
-
-  return formatOverviewCommandLine(cmd, prefix, markdown, maxBytes)
-}
-
-function formatCommandDetailBlock(
-  cmd: CommandCatalogEntry,
-  prefix: string,
-  markdown: boolean,
-  maxBytes: number,
-): string {
-  const full = `${prefix}${normalizeSingleLine(cmd.name)}`
-  const formattedName = markdown ? inlineCode(full) : full
-  const badge = PERMISSION_BADGE[cmd.permission]
-  const title = `${formattedName}${badge ? ` ${badge}` : ''}`
-
-  const build = (descMaxChars: number, usageMaxChars: number, maxAliases?: number) =>
-    [
-      title,
-      ...renderCommandMetaLines(cmd, prefix, markdown, {
-        includePlugin: true,
-        includeDescription: true,
-        descMaxChars,
-        usageMaxChars,
-        ...(maxAliases !== undefined ? { maxAliases } : {}),
-      }),
-    ].join('\n')
-
-  let block = build(DETAIL_DESC_MAX_CHARS, DETAIL_USAGE_MAX_CHARS)
-  if (byteLength(block) <= maxBytes) return block
-
-  block = build(OVERVIEW_DESC_MAX_CHARS, 60, 3)
-  if (byteLength(block) <= maxBytes) return block
-
-  block = build(30, 0, 0)
-  if (byteLength(block) <= maxBytes) return block
-
-  return formatOverviewCommandLine(cmd, prefix, markdown, maxBytes)
-}
-
-function formatOtherCommandsSection(
-  otherCommands: readonly CommandCatalogEntry[],
-  query: string,
-  prefix: string,
-  markdown: boolean,
-  maxBytes: number,
-): string {
-  const heading = markdown ? '**其他插件中的同名指令**' : '【其他插件中的同名指令】'
-  const headingBytes = byteLength(heading)
-  if (maxBytes < headingBytes) return ''
-
-  const rawQuery = truncateChars(normalizeSingleLine(query), NOT_FOUND_QUERY_MAX_CHARS)
-  const buildHint = (q: string) => {
-    const detailCmd = `${prefix}helps ${prefix}${q}`
-    return markdown
-      ? `发送 ${inlineCode(detailCmd)} 查看指令详情`
-      : `发送 ${detailCmd} 查看指令详情`
-  }
-
-  let hint = ''
-  if (prefix && rawQuery) {
-    const availAfterHeading = maxBytes - headingBytes - 1
-    // 预留大部分预算给命令列表与省略提示，防止超长查询挤占条目空间
-    const hintCap = Math.min(availAfterHeading, Math.max(0, Math.floor(availAfterHeading * 0.45)))
-    if (byteLength(buildHint(rawQuery)) <= hintCap) {
-      hint = buildHint(rawQuery)
-    } else {
-      const fittedQuery = fitFormattedText(rawQuery, hintCap, buildHint)
-      if (fittedQuery) {
-        const candidateHint = buildHint(fittedQuery)
-        if (byteLength(candidateHint) <= hintCap) {
-          hint = candidateHint
-        }
-      }
-    }
-  }
-
-  const lines = [heading]
-  let currentBytes = headingBytes
-  let hintReserve = hint ? 1 + byteLength(hint) : 0
-  const omitTextOf = (omittedCount: number) => `… 其余 ${omittedCount} 条同名指令已省略`
-
-  let shown = 0
-  for (let i = 0; i < otherCommands.length; i += 1) {
-    const cmd = otherCommands[i]!
-    const remainingAfter = otherCommands.length - (i + 1)
-    const extraReserve = remainingAfter > 0 ? 1 + byteLength(omitTextOf(remainingAfter)) : 0
-
-    const full = `${prefix}${normalizeSingleLine(cmd.name)}`
-    const formattedName = markdown ? inlineCode(full) : full
-    const badge = PERMISSION_BADGE[cmd.permission]
-    const owner = formatPluginLabel(cmd.plugin, cmd.pluginDisplayName, markdown, PLUGIN_LABEL_MAX_BYTES)
-    const ownerPart = owner ? ` · ${owner}` : ''
-    const rawDesc = cleanText(cmd.description, OVERVIEW_DESC_MAX_CHARS)
-    const desc = rawDesc ? ` — ${markdown ? escapeMarkdown(rawDesc) : rawDesc}` : ''
-    const rawLine = `- ${formattedName}${badge ? ` ${badge}` : ''}${ownerPart}${desc}`
-
-    const formatCandidate = (cap: number) =>
-      cap <= 0
-        ? ''
-        : byteLength(rawLine) <= cap
-          ? rawLine
-          : formatOverviewCommandLine(cmd, prefix, markdown, cap)
-
-    const availForLine = maxBytes - currentBytes - 1 - hintReserve - extraReserve
-    let line = formatCandidate(
-      shown === 0 ? availForLine : Math.max(0, maxBytes - headingBytes - 1 - hintReserve),
-    )
-
-    // 首条指令在保留末尾提示行时放不下：优先舍弃提示行，尽量保证至少展示一条同名指令
-    if (
-      shown === 0 &&
-      hint &&
-      (!line || currentBytes + 1 + byteLength(line) + hintReserve + extraReserve > maxBytes)
-    ) {
-      hint = ''
-      hintReserve = 0
-      line = formatCandidate(maxBytes - currentBytes - 1 - extraReserve)
-    }
-
-    if (!line) break
-    const nextBytes = currentBytes + 1 + byteLength(line)
-    if (nextBytes + hintReserve + extraReserve > maxBytes) {
-      break
-    }
-    lines.push(line)
-    currentBytes = nextBytes
-    shown += 1
-  }
-
-  const omitted = otherCommands.length - shown
-  if (omitted > 0) {
-    const omitLine = shown > 0 ? omitTextOf(omitted) : `… 共 ${omitted} 条同名指令已省略`
-    const omitBytes = 1 + byteLength(omitLine)
-    if (currentBytes + omitBytes + hintReserve <= maxBytes) {
-      lines.push(omitLine)
-      currentBytes += omitBytes
-    } else if (hint && currentBytes + omitBytes <= maxBytes) {
-      hint = ''
-      hintReserve = 0
-      lines.push(omitLine)
-      currentBytes += omitBytes
-    }
-  }
-
-  if (hint && currentBytes + 1 + byteLength(hint) <= maxBytes) {
-    lines.push(hint)
-  }
-  return lines.join('\n')
-}
-
-function buildPluginDetailFooterFull(
-  pluginId: string,
-  page: number,
-  totalPages: number,
-  prefix: string,
-  markdown: boolean,
-): string {
-  const safePlugin = normalizeSingleLine(pluginId)
-  const targetCmd = `${prefix}helps ${safePlugin} ${page < totalPages ? page + 1 : 1}`
-  const action = page < totalPages ? '查看下一页' : '返回首页'
-  return markdown
-    ? `（第 ${page}/${totalPages} 页，发送 ${inlineCode(targetCmd)} ${action}）`
-    : `（第 ${page}/${totalPages} 页，发送 ${targetCmd} ${action}）`
-}
-
-function pluginDetailFooter(
-  pluginId: string,
-  page: number,
-  totalPages: number,
-  prefix: string,
-  markdown: boolean,
-  maxBytes = DETAIL_FOOTER_MAX_BYTES,
-): string {
-  const full = buildPluginDetailFooterFull(pluginId, page, totalPages, prefix, markdown)
-  return selectBoundedFooter(full, page, totalPages, Math.min(DETAIL_FOOTER_MAX_BYTES, maxBytes))
-}
-
-function buildPluginDetailPages(
-  plugin: PluginCommandCatalog,
-  prefix: string,
-  markdown: boolean,
-  otherCommands: readonly CommandCatalogEntry[],
-  query: string,
-): string[] {
-  const heading = formatDetailHeading(plugin, markdown, false, DETAIL_HEADING_MAX_BYTES)
-  const contHeader = formatDetailHeading(plugin, markdown, true, DETAIL_HEADING_MAX_BYTES)
-  const maxFooterBytes = estimateMaxFooterBytes(
-    (page, totalPages) =>
-      buildPluginDetailFooterFull(plugin.plugin, page, totalPages, prefix, markdown),
-    DETAIL_FOOTER_MAX_BYTES,
-  )
-
-  const headerLines = heading ? [heading] : []
-  const rawPluginDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
-  if (rawPluginDesc) {
-    const descMaxBytes = Math.min(
-      DETAIL_DESC_MAX_BYTES,
-      Math.max(0, MAX_MESSAGE_BYTES - byteLength(heading) - maxFooterBytes - 400),
-    )
-    const formatDesc = (text: string) => (markdown ? escapeMarkdown(text) : text)
-    const fittedDesc = fitFormattedText(rawPluginDesc, descMaxBytes, formatDesc)
-    if (fittedDesc) {
-      headerLines.push(formatDesc(fittedDesc))
-    }
-  }
-  const firstHeader = headerLines.join('\n')
-
-  const singlePageBodyBudget = Math.max(
-    0,
-    MAX_MESSAGE_BYTES - byteLength(firstHeader) - (firstHeader ? 2 : 0),
-  )
-  const firstBodyBudget = Math.max(
-    0,
-    MAX_MESSAGE_BYTES - byteLength(firstHeader) - maxFooterBytes - (firstHeader ? 4 : 2),
-  )
-  const contBodyBudget = Math.max(
-    0,
-    MAX_MESSAGE_BYTES - byteLength(contHeader) - maxFooterBytes - (contHeader ? 4 : 2),
-  )
-  const expectedSections = plugin.commands.length + (otherCommands.length > 0 ? 1 : 0)
-  const sectionBudget =
-    expectedSections <= 1 ? singlePageBodyBudget : Math.min(firstBodyBudget, contBodyBudget)
-
-  const sections = plugin.commands
-    .map((cmd) => formatPluginCommandBlock(cmd, prefix, markdown, sectionBudget))
-    .filter(Boolean)
-  if (otherCommands.length > 0) {
-    const otherSection = formatOtherCommandsSection(
-      otherCommands,
-      query,
-      prefix,
-      markdown,
-      sectionBudget,
-    )
-    if (otherSection) sections.push(otherSection)
-  }
-
-  const singleParts = [...(firstHeader ? [firstHeader] : []), ...sections]
-  const singlePage = singleParts.join('\n\n')
-  if (byteLength(singlePage) <= MAX_MESSAGE_BYTES) {
-    return [singlePage]
-  }
-
-  const pageBodies: string[][] = []
-  let current: string[] = []
-  let currentBytes = 0
-
-  for (const section of sections) {
-    const budget = pageBodies.length === 0 ? firstBodyBudget : contBodyBudget
-    const sectionBytes = byteLength(section)
-    const sepBytes = current.length > 0 ? 2 : 0
-    if (current.length > 0 && currentBytes + sepBytes + sectionBytes > budget) {
-      pageBodies.push(current)
-      current = [section]
-      currentBytes = sectionBytes
-    } else {
-      current.push(section)
-      currentBytes += sepBytes + sectionBytes
-    }
-  }
-  if (current.length > 0) pageBodies.push(current)
-
-  const totalPages = pageBodies.length
-  if (totalPages <= 1) {
-    // 单页绝不附加「第 1/1 页」页脚；极端情况下单块已按 singlePageBodyBudget 裁剪
-    const onlyBody = pageBodies[0] ?? []
-    const fallback = [...(firstHeader ? [firstHeader] : []), ...onlyBody].join('\n\n')
-    if (byteLength(fallback) <= MAX_MESSAGE_BYTES) return [fallback]
-    return [firstHeader]
-  }
-
-  return pageBodies.map((body, index) => {
-    const pageHeader = index === 0 ? firstHeader : contHeader
-    const pagePrefix = [...(pageHeader ? [pageHeader] : []), ...body].join('\n\n')
-    const sepBytes = pagePrefix ? 2 : 0
-    const maxFooterForPage = Math.min(
-      DETAIL_FOOTER_MAX_BYTES,
-      Math.max(0, MAX_MESSAGE_BYTES - byteLength(pagePrefix) - sepBytes),
-    )
-    const footer = pluginDetailFooter(
-      plugin.plugin,
-      index + 1,
-      totalPages,
-      prefix,
-      markdown,
-      maxFooterForPage,
-    )
-    if (!footer) return pagePrefix
-    const rendered = pagePrefix ? `${pagePrefix}\n\n${footer}` : footer
-    return byteLength(rendered) <= MAX_MESSAGE_BYTES ? rendered : pagePrefix
+  return renderPagedBlocks(blocks, page, {
+    firstHeader: header,
+    contHeader: header,
+    singleFooter: hint,
+    pageCmd: (p) => `${prefix}helps ${p}`,
+    footerExtra: hint,
+    rawQuery: rawQuery ?? String(page),
+    prefix,
+    md,
   })
 }
 
-function renderPluginDetailPage(
+function renderPluginDetail(
   plugin: PluginCommandCatalog,
   page: number,
   prefix: string,
-  markdown: boolean,
+  md: boolean,
   otherCommands: readonly CommandCatalogEntry[],
   query: string,
   rawQuery?: string,
 ): OutgoingMessage {
-  const pages = buildPluginDetailPages(plugin, prefix, markdown, otherCommands, query)
-  if (page >= 1 && page <= pages.length) {
-    return reply(pages[page - 1]!, markdown)
+  const heading = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true })
+  const contHeader = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true, continuation: true })
+  const rawDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
+  const desc = rawDesc ? fitText(rawDesc, 360, (s) => fmtText(s, md)) : ''
+  const firstHeader = [heading, desc].filter(Boolean).join('\n')
+
+  const maxHeaderBytes = Math.max(byteLength(firstHeader), byteLength(contHeader))
+  const blockBudget =
+    plugin.commands.length + (otherCommands.length > 0 ? 1 : 0) <= 1
+      ? MAX_MESSAGE_BYTES - byteLength(firstHeader) - (firstHeader ? 2 : 0)
+      : MAX_MESSAGE_BYTES - maxHeaderBytes - MAX_FOOTER_BYTES - 4
+
+  const blocks = plugin.commands
+    .map((cmd) => formatCommandBlock(cmd, prefix, md, false, blockBudget))
+    .filter(Boolean)
+  if (otherCommands.length > 0) {
+    const other = formatOtherCommandsSection(otherCommands, query, prefix, md, blockBudget)
+    if (other) blocks.push(other)
   }
 
-  if (pages.length === 1) {
-    return renderNotFound(rawQuery ?? query, prefix, markdown)
-  }
-
-  const safePlugin = normalizeSingleLine(plugin.plugin)
-  const firstPageCmd = `${prefix}helps ${safePlugin} 1`
-  const msg = markdown
-    ? `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${inlineCode(firstPageCmd)} 查看首页。`
-    : `页码 ${page} 超出范围（共 ${pages.length} 页），发送 ${firstPageCmd} 查看首页。`
-  return reply(
-    byteLength(msg) <= MAX_MESSAGE_BYTES ? msg : `页码 ${page} 超出范围（共 ${pages.length} 页）。`,
-    markdown,
-  )
+  const pluginId = singleLine(plugin.plugin)
+  return renderPagedBlocks(blocks, page, {
+    firstHeader,
+    contHeader,
+    pageCmd: (p) => `${prefix}helps ${pluginId} ${p}`,
+    rawQuery: rawQuery ?? query,
+    prefix,
+    md,
+  })
 }
 
 function renderCommandDetails(
   commands: readonly CommandCatalogEntry[],
   prefix: string,
-  markdown: boolean,
+  md: boolean,
 ): OutgoingMessage {
-  const omitReserve = 2 + byteLength(`… 其余 ${commands.length} 条同名指令已省略`)
-  const singleBudget = MAX_MESSAGE_BYTES
-  const blocks = commands.map((cmd) =>
-    formatCommandDetailBlock(cmd, prefix, markdown, singleBudget),
-  )
-
-  const full = blocks.join('\n\n')
-  if (byteLength(full) <= MAX_MESSAGE_BYTES) {
-    return reply(full, markdown)
-  }
-
-  const kept: string[] = []
-  let usedBytes = 0
-  for (let i = 0; i < commands.length; i += 1) {
-    const remainingAfter = commands.length - (i + 1)
-    const reserve = remainingAfter > 0 ? omitReserve : 0
-    const block =
-      i === 0
-        ? formatCommandDetailBlock(commands[i]!, prefix, markdown, MAX_MESSAGE_BYTES - reserve)
-        : blocks[i]!
-    const sep = kept.length > 0 ? 2 : 0
-    if (!block) continue
-    if (kept.length > 0 && usedBytes + sep + byteLength(block) + reserve > MAX_MESSAGE_BYTES) {
-      break
-    }
-    kept.push(block)
-    usedBytes += sep + byteLength(block)
-  }
-
-  const omitted = commands.length - kept.length
-  if (omitted > 0) {
-    kept.push(`… 其余 ${omitted} 条同名指令已省略`)
-  }
-  return reply(kept.join('\n\n'), markdown)
+  const cap = commands.length > 1 ? MAX_MESSAGE_BYTES - 48 : MAX_MESSAGE_BYTES
+  const blocks = commands.map((cmd) => formatCommandBlock(cmd, prefix, md, true, cap))
+  const kept = packWithOmit(blocks, '\n\n', MAX_MESSAGE_BYTES, (n) => `… 其余 ${n} 条同名指令已省略`)
+  return reply(kept.join('\n\n'), md)
 }
 
-function renderNotFound(query: string, prefix: string, markdown: boolean): OutgoingMessage {
-  const rawQuery = truncateChars(normalizeSingleLine(query), NOT_FOUND_QUERY_MAX_CHARS)
-  const helpsCmd = `${prefix}helps`
-  const buildWithHelps = (q: string) =>
-    markdown
-      ? `未找到与 ${inlineCode(q)} 匹配的插件或指令，发送 ${inlineCode(helpsCmd)} 查看全部可用指令。`
-      : `未找到与「${q}」匹配的插件或指令，发送 ${helpsCmd} 查看全部可用指令。`
-
-  const full = buildWithHelps(rawQuery)
-  if (byteLength(full) <= MAX_MESSAGE_BYTES) {
-    return reply(full, markdown)
-  }
-
-  const fitted = fitFormattedText(rawQuery, MAX_MESSAGE_BYTES, buildWithHelps)
-  if (fitted) {
-    const candidate = buildWithHelps(fitted)
-    if (byteLength(candidate) <= MAX_MESSAGE_BYTES) {
-      return reply(candidate, markdown)
-    }
-  }
-
-  const buildShort = (q: string) =>
-    markdown
-      ? `未找到与 ${inlineCode(q)} 匹配的插件或指令。`
-      : `未找到与「${q}」匹配的插件或指令。`
-  const fittedShort = fitFormattedText(rawQuery, MAX_MESSAGE_BYTES, buildShort)
-  if (fittedShort) {
-    const shortMsg = buildShort(fittedShort)
-    if (byteLength(shortMsg) <= MAX_MESSAGE_BYTES) {
-      return reply(shortMsg, markdown)
-    }
-  }
-
-  return reply('未找到匹配的插件或指令。', markdown)
+function renderNotFound(query: string, prefix: string, md: boolean): OutgoingMessage {
+  const q = cleanText(query, NOT_FOUND_QUERY_MAX_CHARS)
+  const head = md
+    ? `未找到与 ${inlineCode(q)} 匹配的插件或指令`
+    : `未找到与「${q}」匹配的插件或指令`
+  const full = `${head}，发送 ${fmtCode(`${prefix}helps`, md)} 查看全部可用指令。`
+  if (byteLength(full) <= MAX_MESSAGE_BYTES) return reply(full, md)
+  const short = `${head}。`
+  return reply(byteLength(short) <= MAX_MESSAGE_BYTES ? short : '未找到匹配的插件或指令。', md)
 }
