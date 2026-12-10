@@ -95,7 +95,7 @@ function update(r: Row, patch: Partial<Pick<Row, 'key' | 'value'>>) {
           </div>
           <button
             type="button"
-            class="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-subtle transition-colors duration-(--qb-duration) hover:bg-danger-bg hover:text-danger"
+            class="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-muted transition-colors duration-(--qb-duration) hover:bg-danger-bg hover:text-danger"
             :aria-label="`删除第 ${i + 1} 项`"
             @click="remove(i)"
           >
@@ -105,7 +105,7 @@ function update(r: Row, patch: Partial<Pick<Row, 'key' | 'value'>>) {
         <p v-if="problems.has(i)" :id="`${rowId(r)}-problem`" class="text-xs text-danger" role="alert">{{ problems.get(i) }}</p>
       </div>
     </TransitionGroup>
-    <p v-if="!rows.length" class="text-xs text-fg-subtle">还没有，点下面添加。</p>
+    <p v-if="!rows.length" class="text-xs text-fg-muted">还没有，点下面添加。</p>
     <div>
       <button
         type="button"

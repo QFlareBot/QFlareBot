@@ -10,7 +10,7 @@
 
 ## 颜色
 
-两套主题共用同一组语义变量，由 `<html data-theme>` 切换，未设置时跟随系统。
+两套主题共用同一组语义变量，侧栏提供「跟随系统 / 浅色 / 深色」三态循环切换，对应 `<html data-theme>`（跟随系统时不设该属性）。
 
 | 角色 | 变量 | 浅色 | 深色 |
 |------|------|------|------|
@@ -19,16 +19,19 @@
 | 次级填充（代码块、中性徽标） | `--qb-surface-muted` | `#F0F4F1` | `#1C231F` |
 | 输入框底 | `--qb-input` | `#F6F8F7` | `#111613` |
 | 正文 | `--qb-fg` | `#18211C` | `#E7EDE9` |
-| 次要文字 | `--qb-fg-muted` | `#5D6A63` | `#97A39C` |
-| 更弱的文字 | `--qb-fg-subtle` | `#8E9A93` | `#6A766F` |
+| 次要文字（辅助说明、元信息） | `--qb-fg-muted` | `#5D6A63` | `#97A39C` |
+| 弱文本（占位符、装饰性元素） | `--qb-fg-subtle` | `#8E9A93` | `#6A766F` |
 | 分隔线 | `--qb-border` | `#E6EBE7` | `#222A26` |
 | 控件边框 | `--qb-border-strong` | `#D2DAD4` | `#313B35` |
 | 主按钮（淡绿底深绿字） | `--qb-primary` / `--qb-on-primary` | `#D5EADC` / `#1B5A38` | 16% 透明绿 / `#A6E8C1` |
-| 强调色（开关、勾选、焦点、链接） | `--qb-accent` | `#34885A` | `#5FC58A` |
-| 焦点环 | `--qb-ring` | `#34885A` | `#7FD9A5` |
+| 强调色（开关、勾选、焦点、链接） | `--qb-accent` | `#277249` | `#5FC58A` |
+| 焦点环 | `--qb-ring` | `#277249` | `#7FD9A5` |
 | 品牌绿（只用于标志） | `--qb-brand` | `#16A34A` | `#22C55E` |
+| 危险色 / 实心危险按钮前景 | `--qb-danger` / `--qb-on-danger` | `#BE2727` / `#FFFFFF` | `#EF6B6B` / `#240808` |
 
-**状态色三档，旁边必须有文字或图标**，不靠颜色单独传达：成功 `--qb-success`、警告 `--qb-warning`、失败 `--qb-danger`，各有一个浅底 `*-bg` 用于徽标和提示条。浅色下三者都压到了 4.5:1 以上。
+**状态色三档，旁边必须有文字或图标**，不靠颜色单独传达：成功 `--qb-success`、警告 `--qb-warning`、失败 `--qb-danger`，各有一个浅底 `*-bg` 用于徽标和提示条；实心危险按钮（`destructive`）文字用 `--qb-on-danger`。浅色与深色下三档状态色、强调色及 `destructive` 按钮对比度均在 4.5:1 以上。
+
+文字层级上，`--qb-fg-subtle` 只用于占位符和装饰性元素，需要可读的辅助元信息一律用 `--qb-fg-muted`。
 
 绿色分三档：主按钮用最淡的一档（`--qb-primary`，文字对比度约 6.5:1），开关、勾选框、焦点用压低饱和度的 `--qb-accent`，鲜艳的品牌绿只留给标志。其余交互用前景色的深浅表达。
 
@@ -38,7 +41,8 @@
 |----|------|
 | 卡片 | `--qb-surface` + `--qb-shadow`（柔和两层阴影），边框只是极淡的 `--qb-card-border` |
 | 可点的卡片 | 悬停上移 2px，换 `--qb-shadow-hover`；不可点的卡片不做悬停效果 |
-| 侧栏、手机顶栏、抽屉 | 半透明 `--qb-glass` + `backdrop-filter` 模糊；不支持模糊或用户要求减少透明度时换成实色 |
+| 桌面侧栏、手机顶栏 | 半透明 `--qb-glass` + `backdrop-filter` 模糊；不支持模糊或用户要求减少透明度时换成实色 |
+| 手机抽屉 | 浮在页面卡片上方，改用不透明 `--qb-surface-muted` 配模糊遮罩，避免底层文字透出干扰可读性，同时保留白色选中块层次 |
 | 对话框、toast | `--qb-shadow-overlay`，遮罩 `--qb-overlay` |
 
 ## 字体与字号
@@ -89,9 +93,11 @@
 
 基础组件在 `packages/ui/src/components/ui/`：`QButton`（primary 淡绿 / secondary / ghost / danger 浅红 / destructive 实心红）、`QCard`、`QBadge`、`QInput` / `QSelect` / `QTextarea`（共用 `.qb-control`）、`QListInput`、`QSegmented`、`QSettingRow`、`QSwitch`、`StatusDot`、`QEmpty`（可带图标与下一步按钮）、`QSkeleton`、`QCollapse`、`QDialog`。
 
-- **确认一律用 `useConfirm()`**，不用浏览器的 `confirm()`：危险操作红色按钮、默认聚焦「取消」，可带一条警告和一个勾选项（如「同时清空数据」）。
+- **按钮与链接一体**：`QButton` 支持传 `to` 或 `href` 直接渲染为路由链接或 `<a>`，不要写 `<RouterLink><QButton>` 嵌套两个可交互元素；`destructive` 变体前景使用 `--qb-on-danger`。
+- **确认一律用 `useConfirm()`**，不用浏览器的 `confirm()`：危险操作用 `destructive` 按钮、默认聚焦「取消」，可带一条警告和一个勾选项（如「同时清空数据」）。危险确认里的勾选框加 `.qb-checkbox--danger`（勾选框是 `appearance: none` 自绘，通过 `--qb-check-bg` / `--qb-check-fg` 变量配色，不走 `accent-color`）。
 - **列表型的值用 `QListInput` 逐条输入**（管理员 openid、群 ID、插件配置里的字符串列表），不用「一行一个」的文本框：回车新增下一条，空行退格删掉，一次粘贴多行自动拆开。对外仍是 `string[]`。
-- **下拉框和勾选框统一画**：`QSelect` 仍是原生 select（键盘和手机选择器照旧），只换箭头；勾选框在 base 层统一样式。
+- **下拉框和勾选框统一画**：`QSelect` 是自定义 ARIA `combobox` 按钮加 `Teleport` 到 `body` 的 `listbox` 浮层（不用原生 `<select>`），通过监听外部 `pointerdown` / `focusin` 收起，避免手机端触摸滚动浮层时误收；勾选框在 base 层通过 `appearance: none` 统一样式。
+- **触控热区**：触屏设备（`pointer: coarse`）下交互热区通过 `.qb-touch` 伪元素或 `pointer-coarse:` 工具类扩展到 ≥ 44px，保持桌面端紧凑高度不变。
 - **设置项用 `QSettingRow`**：左边名称与说明，右边控件。
 
 ## 插件页面

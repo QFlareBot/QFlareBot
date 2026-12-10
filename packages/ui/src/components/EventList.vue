@@ -52,12 +52,12 @@ const rows = computed(() =>
     <li v-for="row in rows" :key="row.id" class="flex flex-col gap-1.5 px-4 py-3">
       <div class="flex items-center justify-between gap-3">
         <span class="font-mono text-xs text-fg">{{ row.name }}</span>
-        <span class="shrink-0 font-mono text-xs text-fg-subtle">{{ row.time }}</span>
+        <span class="shrink-0 font-mono text-xs text-fg-muted">{{ row.time }}</span>
       </div>
       <p v-if="showContent && row.content" class="truncate text-sm text-fg">{{ row.content }}</p>
       <div class="flex flex-wrap items-center gap-1.5 text-xs">
         <span class="text-fg-muted">{{ row.scene }}</span>
-        <QBadge v-for="m in row.matched" :key="m.plugin + m.name">{{ m.plugin }}<span class="text-fg-subtle">/{{ m.name }}</span></QBadge>
+        <QBadge v-for="m in row.matched" :key="m.plugin + m.name">{{ m.plugin }}<span class="text-fg-subtle">/</span>{{ m.name }}</QBadge>
         <StatusDot :tone="row.outcome.tone" :label="row.outcome.label" class="ml-auto text-xs" />
       </div>
     </li>
@@ -78,8 +78,8 @@ const rows = computed(() =>
           <td v-if="showContent" class="max-w-64 truncate" :title="row.content">{{ row.content || '—' }}</td>
           <td>
             <span class="flex flex-wrap gap-1">
-              <QBadge v-for="m in row.matched" :key="m.plugin + m.name">{{ m.plugin }}<span class="text-fg-subtle">/{{ m.name }}</span></QBadge>
-              <span v-if="!row.matched.length" class="text-xs text-fg-subtle">无</span>
+              <QBadge v-for="m in row.matched" :key="m.plugin + m.name">{{ m.plugin }}<span class="text-fg-subtle">/</span>{{ m.name }}</QBadge>
+              <span v-if="!row.matched.length" class="text-xs text-fg-muted">无</span>
             </span>
           </td>
           <td><StatusDot :tone="row.outcome.tone" :label="row.outcome.label" /></td>

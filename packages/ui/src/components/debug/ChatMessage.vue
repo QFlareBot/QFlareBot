@@ -24,14 +24,14 @@ const MEDIA: Record<string, string> = { video: '视频', voice: '语音', file: 
 <template>
   <div class="flex max-w-[min(34rem,100%)] flex-col gap-1.5">
     <div class="rounded-2xl rounded-tl-md border border-card-border bg-surface px-3.5 py-2.5 text-sm text-fg shadow-card">
-      <p v-if="view.quote" class="mb-1.5 flex items-center gap-1 text-xs text-fg-subtle"><Quote class="size-3" aria-hidden="true" />引用了收到的消息</p>
+      <p v-if="view.quote" class="mb-1.5 flex items-center gap-1 text-xs text-fg-muted"><Quote class="size-3" aria-hidden="true" />引用了收到的消息</p>
       <p v-if="view.text" class="break-words whitespace-pre-wrap">{{ view.text }}</p>
       <MarkdownView v-if="view.markdown" :source="view.markdown" :class="view.text && 'mt-2'" />
       <img v-if="view.image" :src="view.image" alt="插件回复的图片" referrerpolicy="no-referrer" class="mt-1 max-h-64 rounded-lg border border-border" />
       <p v-if="view.media" class="mt-1 flex items-center gap-1.5 text-xs text-fg-muted">
         <Image class="size-3.5" aria-hidden="true" />[{{ MEDIA[view.media.type] ?? view.media.type }}] <span class="truncate font-mono">{{ view.media.label }}</span>
       </p>
-      <p v-if="!view.text && !view.markdown && !view.image && !view.media && !view.keyboard.length" class="text-xs text-fg-subtle">（空消息）</p>
+      <p v-if="!view.text && !view.markdown && !view.image && !view.media && !view.keyboard.length" class="text-xs text-fg-muted">（空消息）</p>
     </div>
 
     <div v-if="view.keyboard.length" class="flex flex-col gap-1.5">
@@ -51,9 +51,9 @@ const MEDIA: Record<string, string> = { video: '视频', voice: '语音', file: 
         </button>
       </div>
     </div>
-    <p v-if="view.keyboardTemplate" class="text-xs text-fg-subtle">按键模板 {{ view.keyboardTemplate }}（内容由平台渲染，这里看不到）</p>
+    <p v-if="view.keyboardTemplate" class="text-xs text-fg-muted">按键模板 {{ view.keyboardTemplate }}（内容由平台渲染，这里看不到）</p>
 
-    <div class="flex items-center gap-2 text-xs text-fg-subtle">
+    <div class="flex items-center gap-2 text-xs text-fg-muted">
       <span v-if="label">{{ label }}</span>
       <button type="button" class="inline-flex cursor-pointer items-center gap-1 hover:text-fg" :aria-expanded="raw" @click="raw = !raw">
         <Braces class="size-3" aria-hidden="true" />{{ raw ? '收起原始数据' : '原始数据' }}

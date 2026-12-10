@@ -68,7 +68,7 @@ function onKeydown(e: KeyboardEvent) {
         role="tab"
         :aria-selected="modelValue === o.value"
         :tabindex="modelValue === o.value ? 0 : -1"
-        class="relative flex h-8 shrink-0 cursor-pointer items-center gap-1.5 rounded-full px-3.5 text-sm whitespace-nowrap transition-colors duration-(--qb-duration)"
+        class="relative flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-full px-3.5 text-sm whitespace-nowrap transition-colors duration-(--qb-duration) pointer-coarse:h-11 pointer-coarse:min-w-11"
         :class="modelValue === o.value ? 'font-medium text-fg' : 'text-fg-muted hover:text-fg'"
         @click="emit('update:modelValue', o.value)"
       >

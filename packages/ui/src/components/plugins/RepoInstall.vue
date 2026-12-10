@@ -99,7 +99,7 @@ onMounted(() => {
       <div v-if="preview" class="mt-4 rounded-lg border border-border p-4">
         <div class="mb-2 flex flex-wrap items-center gap-2 text-sm">
           <span class="font-medium text-fg">{{ preview.manifest.displayName ?? preview.plugin.name }}</span>
-          <span class="font-mono text-xs text-fg-subtle">{{ preview.plugin.name }}@{{ preview.plugin.version }}</span>
+          <span class="font-mono text-xs text-fg-muted">{{ preview.plugin.name }}@{{ preview.plugin.version }}</span>
           <QBadge v-if="preview.previous">升级自 {{ preview.previous.version }}</QBadge>
         </div>
         <PreviewDetails :preview="preview" />

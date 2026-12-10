@@ -98,7 +98,7 @@ const empty = computed(() => report.value && !report.value.plugins.length && !re
             <span class="font-mono text-sm font-medium text-fg">{{ u.plugin }}</span>
           </div>
           <p class="text-xs text-fg-muted">{{ summary(u) }}</p>
-          <p v-if="u.tables.length" class="mt-0.5 truncate font-mono text-xs text-fg-subtle">
+          <p v-if="u.tables.length" class="mt-0.5 truncate font-mono text-xs text-fg-muted">
             {{ u.tables.map((t) => `${t.name}(${t.rows})`).join('  ') }}
           </p>
         </li>

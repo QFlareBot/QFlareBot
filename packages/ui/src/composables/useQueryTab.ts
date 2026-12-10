@@ -13,6 +13,10 @@ export function useQueryTab<T extends string>(key: string, values: readonly T[],
       const v = String(route.query[key] ?? '')
       return (values as readonly string[]).includes(v) ? (v as T) : fallback
     },
-    set: (v) => void router.replace({ query: { ...route.query, [key]: v === fallback ? undefined : v } }),
+    set: (v) => {
+      const next = v === fallback ? undefined : v
+      if (route.query[key] === next) return
+      void router.replace({ query: { ...route.query, [key]: next } })
+    },
   })
 }

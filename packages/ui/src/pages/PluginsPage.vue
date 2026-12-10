@@ -46,7 +46,7 @@ async function toggle(p: PluginInfo, enabled: boolean) {
       <QButton size="sm" :loading="updates.checkingAll.value" :disabled="!updates.checkable.value.length || updates.updatingBatch.value" @click="updates.checkAll">
         <RefreshCw class="size-3.5" aria-hidden="true" />检查全部更新
       </QButton>
-      <RouterLink to="/market" tabindex="-1"><QButton size="sm" variant="primary"><Plus class="size-3.5" aria-hidden="true" />添加插件</QButton></RouterLink>
+      <QButton to="/market" size="sm" variant="primary"><Plus class="size-3.5" aria-hidden="true" />添加插件</QButton>
     </PageHeader>
 
     <QCollapse :open="build.building.value">
@@ -69,7 +69,7 @@ async function toggle(p: PluginInfo, enabled: boolean) {
       </template>
       <QSkeleton v-if="!status" :rows="3" label="正在读取插件列表" />
       <QEmpty v-else-if="!plugins.length" :icon="Blocks" title="还没有插件" description="从插件市场挑几个，或粘贴插件仓库的链接。">
-        <RouterLink to="/market" tabindex="-1"><QButton size="sm" variant="primary"><Plus class="size-3.5" aria-hidden="true" />添加插件</QButton></RouterLink>
+        <QButton to="/market" size="sm" variant="primary"><Plus class="size-3.5" aria-hidden="true" />添加插件</QButton>
       </QEmpty>
       <ul v-else class="divide-y divide-border">
         <PluginRow v-for="p in plugins" :key="p.name" :plugin="p" :build="build" :updates="updates" @toggle="toggle(p, $event)" />

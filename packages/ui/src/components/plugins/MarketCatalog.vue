@@ -93,28 +93,37 @@ function installOne(p: CatalogPlugin) {
   void install.startPreview([p])
 }
 
+let loadSeq = 0
 let disposed = false
 onBeforeUnmount(() => {
   disposed = true
+  // 卸载时推进序号，确保在途的目录请求或深链接预检回包全部丢弃
+  loadSeq += 1
 })
 
 // —— 加载；文档站「在我的机器人上安装」跳过来时带 ?install=a,b ——
-onMounted(async () => {
-  const managedReady = api
-    .managedPlugins()
-    .then((m) => {
-      if (!disposed) managed.value = m
-    })
-    .catch(() => {
-      if (!disposed) managed.value = null
-    })
+async function loadCatalog() {
+  const seq = ++loadSeq
+  loadState.value = 'loading'
+  loadError.value = ''
+  const managedReady = managed.value
+    ? Promise.resolve()
+    : api
+        .managedPlugins()
+        .then((m) => {
+          if (!disposed) managed.value = m
+        })
+        .catch(() => {
+          if (!disposed) managed.value = null
+        })
   const statusReady = status.value ? Promise.resolve() : refresh()
   try {
-    catalog.value = await fetchCatalog()
-    if (disposed) return
+    const list = await fetchCatalog()
+    if (seq !== loadSeq) return
+    catalog.value = list
     loadState.value = 'ready'
   } catch (e) {
-    if (disposed) return
+    if (seq !== loadSeq) return
     loadError.value = (e as Error).message
     loadState.value = 'error'
     return
@@ -126,7 +135,7 @@ onMounted(async () => {
   if (!wanted.length) return
   // 等线上 status 与 D1 清单都落稳再过滤，避免深链接冷启动把已装插件再次拉去预检
   await Promise.all([managedReady, statusReady])
-  if (disposed) return
+  if (seq !== loadSeq) return
   // 清掉参数：刷新页面不再自动预检一遍
   void router.replace({ query: { ...route.query, install: undefined } })
   const known = wanted.filter((n) => catalog.value.some((p) => p.name === n) && !installed.value.has(n))
@@ -134,7 +143,9 @@ onMounted(async () => {
   if (skipped.length) push(`${skipped.join('、')} 不在目录里或已经装了，跳过`, 'warning')
   for (const n of known) selected.value.add(n)
   if (known.length) previewSelected()
-})
+}
+
+onMounted(() => void loadCatalog())
 </script>
 
 <template>
@@ -151,23 +162,23 @@ onMounted(async () => {
       <div class="flex flex-col gap-2.5 border-b border-border px-4 py-3">
         <!-- 浏览器自带的清除叉号藏掉了（styles.css），这里画一个；Esc 也能清空 -->
         <div class="relative">
-          <QInput v-model="query" type="search" class="pr-9" placeholder="搜索名称、描述、作者、命令" aria-label="搜索插件" @keydown.esc="query = ''" />
+          <QInput v-model="query" type="search" class="pr-9 pointer-coarse:h-11 pointer-coarse:pr-11" placeholder="搜索名称、描述、作者、命令" aria-label="搜索插件" @keydown.esc="query = ''" />
           <button
             v-if="query"
             type="button"
-            class="absolute top-0 right-0 flex size-8 cursor-pointer items-center justify-center rounded-full text-fg-subtle transition-colors duration-(--qb-duration) hover:text-fg"
+            class="absolute top-1/2 right-0 flex size-8 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full text-fg-muted transition-colors duration-(--qb-duration) hover:text-fg pointer-coarse:size-11"
             aria-label="清空搜索"
             @click="query = ''"
           >
             <X class="size-3.5" aria-hidden="true" />
           </button>
         </div>
-        <div v-if="tags.length" class="flex flex-wrap gap-1.5" role="group" aria-label="按标签筛选">
+        <div v-if="tags.length" class="flex flex-wrap gap-1.5 pointer-coarse:gap-2" role="group" aria-label="按标签筛选">
           <button
             v-for="t in [null, ...tags]"
             :key="t ?? '全部'"
             type="button"
-            class="h-7 cursor-pointer rounded-full border px-3 text-xs transition-[background-color,border-color,color,transform] duration-(--qb-duration) active:scale-95"
+            class="inline-flex min-h-7 cursor-pointer items-center justify-center rounded-full border px-3 text-xs transition-[background-color,border-color,color,transform] duration-(--qb-duration) active:scale-95 pointer-coarse:min-h-11 pointer-coarse:min-w-11 pointer-coarse:px-3.5"
             :class="activeTag === t ? 'border-transparent bg-primary font-medium text-on-primary' : 'border-border-strong text-fg-muted hover:bg-surface-muted hover:text-fg'"
             :aria-pressed="activeTag === t"
             @click="activeTag = activeTag === t ? null : t"
@@ -178,7 +189,9 @@ onMounted(async () => {
       </div>
 
       <QSkeleton v-if="loadState === 'loading'" :rows="4" label="正在读取插件目录" />
-      <QEmpty v-else-if="loadState === 'error'" :icon="PackageSearch" title="读不到插件目录" :description="`${loadError}。目录地址：${CATALOG_INDEX_URL}`" />
+      <QEmpty v-else-if="loadState === 'error'" :icon="PackageSearch" title="读不到插件目录" :description="`${loadError}。目录地址：${CATALOG_INDEX_URL}`">
+        <QButton size="sm" @click="loadCatalog">重试</QButton>
+      </QEmpty>
       <QEmpty v-else-if="!shown.length" :icon="PackageSearch" title="没有符合条件的插件" description="换个关键词或标签试试。" />
       <ul v-else class="divide-y divide-border">
         <CatalogItem

@@ -14,7 +14,7 @@ defineProps<{ plugin: PluginInfo }>()
         <dt class="mb-1 text-xs text-fg-muted">命令</dt>
         <dd class="flex flex-col gap-1">
           <div v-for="c in plugin.commands" :key="c.name" class="flex items-baseline gap-2">
-            <code class="shrink-0 font-mono text-xs">/{{ c.name }}<span v-if="c.aliases?.length" class="text-fg-subtle"> · {{ c.aliases.join(' · ') }}</span></code>
+            <code class="shrink-0 font-mono text-xs">/{{ c.name }}<span v-if="c.aliases?.length" class="text-fg-muted"> · {{ c.aliases.join(' · ') }}</span></code>
             <span class="truncate text-xs text-fg-muted">{{ c.description }}</span>
           </div>
         </dd>

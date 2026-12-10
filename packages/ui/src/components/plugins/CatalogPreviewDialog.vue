@@ -18,7 +18,7 @@ const emit = defineEmits<{ cancel: []; confirm: [] }>()
       <li v-for="row in rows" :key="row.plugin.name" class="rounded-lg border border-border p-3">
         <div class="mb-1.5 flex flex-wrap items-center gap-2 text-sm">
           <span class="font-medium text-fg">{{ row.preview?.manifest.displayName ?? row.plugin.displayName ?? row.plugin.name }}</span>
-          <span class="font-mono text-xs text-fg-subtle">{{ row.preview?.plugin.name ?? row.plugin.name }}@{{ row.preview?.plugin.version ?? row.plugin.version }}</span>
+          <span class="font-mono text-xs text-fg-muted">{{ row.preview?.plugin.name ?? row.plugin.name }}@{{ row.preview?.plugin.version ?? row.plugin.version }}</span>
           <QBadge v-if="row.error || blocked.has(row.plugin.name)" tone="danger">暂不可安装</QBadge>
           <QBadge v-else-if="row.deferred || row.preview?.missingDependencies?.length">依赖本批插件</QBadge>
           <QBadge v-else-if="row.preview?.previous">升级自 {{ row.preview.previous.version }}</QBadge>

@@ -20,7 +20,7 @@ const model = defineModel<string>({ required: true })
         <input v-model="model" type="radio" name="account" :value="a.id" class="size-4 shrink-0 cursor-pointer" />
         <span class="min-w-0 flex-1">
           <span class="block truncate text-sm text-fg">{{ a.name }}</span>
-          <span class="block truncate font-mono text-xs text-fg-subtle">{{ a.id }}</span>
+          <span class="block truncate font-mono text-xs text-fg-muted">{{ a.id }}</span>
         </span>
       </label>
     </div>

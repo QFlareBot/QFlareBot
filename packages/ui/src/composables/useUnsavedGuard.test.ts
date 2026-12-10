@@ -40,13 +40,50 @@ describe('页面自身草稿守卫', () => {
     expect(hooks.confirm).toHaveBeenCalledTimes(2)
   })
 
-  it('切换插件路径检查草稿，同一路径切换查询参数不拦截', async () => {
+  it('切换插件路径检查草稿，同一路径切换查询参数默认不拦截', async () => {
     provideUnsavedGuard(() => true)
     const update = hooks.update.mock.calls[0]![0]
     hooks.confirm.mockResolvedValue(false)
     expect(await update({ path: '/plugin-ui/llm' }, { path: '/plugin-ui/agent' })).toBe(false)
-    expect(await update({ path: '/plugin-ui/llm' }, { path: '/plugin-ui/llm' })).toBe(true)
+    expect(await update({ path: '/plugin-ui/llm', query: { section: 'runtime' } }, { path: '/plugin-ui/llm', query: { section: 'bot' } })).toBe(true)
     expect(hooks.confirm).toHaveBeenCalledTimes(1)
+  })
+
+  it('传了 watchQuery 时，该查询参数变化也拦截，无关参数变化不拦截', async () => {
+    let dirty = true
+    provideUnsavedGuard(() => dirty, { watchQuery: 'section' })
+    const update = hooks.update.mock.calls[0]![0]
+    hooks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+
+    // 默认页签（无 section 参数）切到 runtime，点击「留下」中止切换
+    expect(await update({ path: '/settings', query: { section: 'runtime' } }, { path: '/settings', query: {} })).toBe(false)
+    // runtime 切回默认页签，确认离开后放行
+    expect(await update({ path: '/settings', query: {} }, { path: '/settings', query: { section: 'runtime' } })).toBe(true)
+    // 无关查询参数变化不拦截
+    expect(await update({ path: '/settings', query: { section: 'runtime', tab: '2' } }, { path: '/settings', query: { section: 'runtime', tab: '1' } })).toBe(true)
+    // 没有未保存修改时直接放行
+    dirty = false
+    expect(await update({ path: '/settings', query: { section: 'permission' } }, { path: '/settings', query: { section: 'runtime' } })).toBe(true)
+    expect(hooks.confirm).toHaveBeenCalledTimes(2)
+  })
+
+  it('watchQuery 传入 normalize 时，归一化后相同的默认页签切换不误弹，切到其他页签才拦截', async () => {
+    provideUnsavedGuard(() => true, {
+      watchQuery: { key: 'section', normalize: (raw) => (['bot', 'runtime'].includes(raw) ? raw : 'bot') },
+    })
+    const update = hooks.update.mock.calls[0]![0]
+    hooks.confirm.mockResolvedValueOnce(false).mockResolvedValueOnce(true)
+
+    // ?section=bot、无参数、非法值都归一化成 bot，互相切换不提示
+    expect(await update({ path: '/settings', query: {} }, { path: '/settings', query: { section: 'bot' } })).toBe(true)
+    expect(await update({ path: '/settings', query: { section: 'bot' } }, { path: '/settings', query: {} })).toBe(true)
+    expect(await update({ path: '/settings', query: {} }, { path: '/settings', query: { section: 'invalid' } })).toBe(true)
+    expect(hooks.confirm).not.toHaveBeenCalled()
+
+    // 真正切到 runtime 时拦截
+    expect(await update({ path: '/settings', query: { section: 'runtime' } }, { path: '/settings', query: { section: 'bot' } })).toBe(false)
+    expect(await update({ path: '/settings', query: { section: 'runtime' } }, { path: '/settings', query: { section: 'bot' } })).toBe(true)
+    expect(hooks.confirm).toHaveBeenCalledTimes(2)
   })
 
   it('在顶层窗口拦截刷新，并在清除草稿或卸载后释放', () => {

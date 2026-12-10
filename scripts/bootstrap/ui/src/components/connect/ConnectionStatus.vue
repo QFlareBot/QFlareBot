@@ -31,7 +31,7 @@ const waitedLong = computed(() => localNow.value - props.since > 45_000)
         <Callout v-if="waitedLong && c?.maybeMissingPermission" tone="warning" class="mt-4">
           已经连好了还停在这里的话：{{ c.maybeMissingPermission }}。补完这里会自动继续。
         </Callout>
-        <p v-if="c?.detectError" class="mt-3 text-xs break-words text-fg-subtle">检测出错，会继续重试：{{ c.detectError }}</p>
+        <p v-if="c?.detectError" class="mt-3 text-xs break-words text-fg-muted">检测出错，会继续重试：{{ c.detectError }}</p>
       </div>
 
       <div v-else key="connected">
@@ -50,7 +50,7 @@ const waitedLong = computed(() => localNow.value - props.since > 45_000)
           />
           <CheckRow v-if="build" :state="build.state" :title="build.title" :detail="build.detail" :href="c.buildsUrl" />
         </ul>
-        <p class="mt-4 text-xs text-fg-subtle">连接那一刻 Cloudflare 自己跑的那次构建如果失败了，不用管。</p>
+        <p class="mt-4 text-xs text-fg-muted">连接那一刻 Cloudflare 自己跑的那次构建如果失败了，不用管。</p>
       </div>
     </Transition>
   </StepCard>

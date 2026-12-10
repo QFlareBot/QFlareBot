@@ -4,6 +4,7 @@ import { computed, onMounted, ref } from 'vue'
 import { api } from '../../api/client.js'
 import { useSettingsPatch } from '../../composables/useSettingsPatch.js'
 import { useStatus } from '../../composables/useStatus.js'
+import { trackUnsaved } from '../../composables/useUnsavedGuard.js'
 import { normalizePublicUrl } from '../../lib/publicUrl.js'
 import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
@@ -18,19 +19,25 @@ const loaded = ref(false)
 /** 读不到现有快照就不开放提交：不然会把原有的命令前缀或公开地址覆盖成默认/空值 */
 const loadError = ref('')
 const prefixes = ref('')
+const savedPrefixes = ref('')
 const publicUrl = ref('')
+const savedPublicUrl = ref('')
 const publicUrlTouched = ref(false)
 
 onMounted(async () => {
   try {
     const { snapshot } = await api.snapshot()
-    prefixes.value = (snapshot.commandPrefixes ?? ['/']).join(' ')
-    publicUrl.value = snapshot.publicUrl ?? ''
+    prefixes.value = savedPrefixes.value = (snapshot.commandPrefixes ?? ['/']).join(' ')
+    publicUrl.value = savedPublicUrl.value = snapshot.publicUrl ?? ''
     loaded.value = true
   } catch (e) {
     loadError.value = (e as Error).message
   }
 })
+
+const prefixesDirty = computed(() => loaded.value && prefixes.value !== savedPrefixes.value)
+const publicUrlDirty = computed(() => loaded.value && publicUrl.value !== savedPublicUrl.value)
+trackUnsaved(() => prefixesDirty.value || publicUrlDirty.value)
 
 /** 空着就是清掉，回到「用请求进来的域名」 */
 const normalized = computed(() => normalizePublicUrl(publicUrl.value))
@@ -38,7 +45,8 @@ const publicUrlError = computed(() => (publicUrlTouched.value && normalized.valu
 
 async function savePrefixes() {
   if (!loaded.value) return
-  await save({ commandPrefixes: prefixes.value.split(/\s+/).filter(Boolean) })
+  const list = prefixes.value.split(/\s+/).filter(Boolean)
+  if (await save({ commandPrefixes: list })) prefixes.value = savedPrefixes.value = list.join(' ')
 }
 
 async function savePublicUrl() {
@@ -46,7 +54,7 @@ async function savePublicUrl() {
   publicUrlTouched.value = true
   if (normalized.value === null) return
   if (await save({ publicUrl: normalized.value || null })) {
-    publicUrl.value = normalized.value
+    publicUrl.value = savedPublicUrl.value = normalized.value
     publicUrlTouched.value = false
   }
 }
@@ -81,7 +89,7 @@ async function savePublicUrl() {
         <QSettingRow title="命令前缀" for="prefixes" description="空格分隔，如「/ ! 。」；消息以任一前缀开头才会当命令解析">
           <form class="flex items-center gap-2" @submit.prevent="savePrefixes">
             <QInput id="prefixes" v-model="prefixes" mono class="w-32" />
-            <QButton type="submit" size="sm" :loading="saving">保存</QButton>
+            <QButton type="submit" size="sm" :variant="prefixesDirty ? 'primary' : 'secondary'" :disabled="!prefixesDirty" :loading="saving">保存</QButton>
           </form>
         </QSettingRow>
         <QSettingRow
@@ -102,7 +110,7 @@ async function savePublicUrl() {
               :invalid="!!publicUrlError"
               :described-by="publicUrlError ? 'public-url-error' : undefined"
             />
-            <QButton type="submit" size="sm" :loading="saving">保存</QButton>
+            <QButton type="submit" size="sm" :variant="publicUrlDirty ? 'primary' : 'secondary'" :disabled="!publicUrlDirty" :loading="saving">保存</QButton>
           </form>
         </QSettingRow>
       </template>

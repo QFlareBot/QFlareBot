@@ -39,9 +39,9 @@ watch(pending, (p) => {
     <label
       v-if="view.checkbox"
       class="mt-4 flex cursor-pointer items-start gap-2.5 rounded-md border px-3 py-2.5 transition-colors duration-(--qb-duration)"
-      :class="checked ? 'border-danger/40 bg-danger-bg' : 'border-border'"
+      :class="checked ? (view.danger ? 'border-danger/40 bg-danger-bg' : 'border-accent/40 bg-surface-muted') : 'border-border'"
     >
-      <input v-model="checked" type="checkbox" class="mt-0.5 size-4 shrink-0" :class="view.danger && 'accent-(--qb-danger)'" />
+      <input v-model="checked" type="checkbox" class="mt-0.5 size-4 shrink-0" :class="view.danger && 'qb-checkbox--danger'" />
       <span class="text-sm text-fg">
         {{ view.checkbox.label }}
         <span v-if="view.checkbox.hint" class="mt-0.5 block text-xs text-fg-muted">{{ view.checkbox.hint }}</span>

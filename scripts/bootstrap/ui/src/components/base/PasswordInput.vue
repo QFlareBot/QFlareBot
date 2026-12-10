@@ -38,7 +38,7 @@ const shown = ref(false)
     />
     <button
       type="button"
-      class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-md text-fg-subtle transition-colors duration-(--qb-duration) hover:text-fg"
+      class="absolute inset-y-0 right-0 flex w-11 cursor-pointer items-center justify-center rounded-r-md text-fg-muted transition-colors duration-(--qb-duration) hover:text-fg"
       :aria-label="shown ? '隐藏' : '显示'"
       :aria-pressed="shown"
       :disabled="disabled"

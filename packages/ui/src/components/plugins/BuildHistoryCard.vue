@@ -47,11 +47,11 @@ function formatTs(ts: number): string {
           <div class="min-w-0 flex-1">
             <p class="flex flex-wrap items-center gap-2 text-sm">
               <span class="font-medium text-fg">{{ ACTION[b.action] }}{{ b.name ? ` ${b.name}` : '' }}</span>
-              <span v-if="b.commitHash" class="font-mono text-xs text-fg-subtle">{{ b.commitHash.slice(0, 7) }}</span>
+              <span v-if="b.commitHash" class="font-mono text-xs text-fg-muted">{{ b.commitHash.slice(0, 7) }}</span>
             </p>
             <p class="truncate text-xs" :class="b.status === 'failed' && b.error ? 'text-danger' : 'text-fg-muted'">{{ b.error ?? b.source ?? '' }}</p>
           </div>
-          <span class="shrink-0 text-xs text-fg-subtle tabular-nums">{{ formatTs(b.ts) }}</span>
+          <span class="shrink-0 text-xs text-fg-muted tabular-nums">{{ formatTs(b.ts) }}</span>
         </li>
       </ul>
     </QCollapse>

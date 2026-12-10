@@ -56,7 +56,7 @@ function summary(item: unknown): string {
 }
 
 const iconBtn =
-  'flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-subtle transition-colors duration-(--qb-duration) disabled:pointer-events-none disabled:opacity-30'
+  'flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-muted transition-colors duration-(--qb-duration) disabled:pointer-events-none disabled:opacity-30'
 </script>
 
 <template>
@@ -65,7 +65,7 @@ const iconBtn =
       <div v-for="(item, i) in items" :key="keys[i] ?? `i${i}`" :data-key="keys[i]" class="rounded-md border border-border bg-surface p-3">
         <div class="-mt-1.5 -mr-1.5 mb-2 flex items-center gap-0.5">
           <p class="min-w-0 flex-1 truncate text-xs font-medium text-fg-muted" aria-hidden="true">
-            第 {{ i + 1 }} 项<span v-if="summary(item)" class="font-normal text-fg-subtle"> · {{ summary(item) }}</span>
+            第 {{ i + 1 }} 项<span v-if="summary(item)" class="font-normal"> · {{ summary(item) }}</span>
           </p>
           <button type="button" data-move="up" :class="[iconBtn, 'hover:bg-surface-muted hover:text-fg']" :disabled="i === 0" :aria-label="`上移第 ${i + 1} 项`" @click="move(i, i - 1)">
             <ChevronUp class="size-4" aria-hidden="true" />
@@ -96,7 +96,7 @@ const iconBtn =
         />
       </div>
     </TransitionGroup>
-    <p v-if="!items.length" class="text-xs text-fg-subtle">还没有，点下面添加。</p>
+    <p v-if="!items.length" class="text-xs text-fg-muted">还没有，点下面添加。</p>
     <div>
       <button
         type="button"

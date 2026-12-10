@@ -95,7 +95,7 @@ function toggleRow(key: string, open: boolean) {
           />
           <button type="button" class="flex min-w-0 flex-1 items-center gap-2 text-left" :aria-expanded="expanded.has(g.id)" @click="toggleGroup(g.id)">
             <span class="truncate text-sm font-medium text-fg">{{ g.label }}</span>
-            <span class="shrink-0 text-xs text-fg-subtle tabular-nums">已选 {{ g.selected }}/{{ g.items.length }}</span>
+            <span class="shrink-0 text-xs text-fg-muted tabular-nums">已选 {{ g.selected }}/{{ g.items.length }}</span>
             <ChevronDown class="ml-auto size-4 shrink-0 text-fg-subtle transition-transform duration-(--qb-duration-slow)" :class="expanded.has(g.id) && 'rotate-180'" aria-hidden="true" />
           </button>
         </div>

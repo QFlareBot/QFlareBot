@@ -9,7 +9,23 @@ import { useConfirm } from './useConfirm.js'
 
 const KEY: InjectionKey<Set<() => boolean>> = Symbol('unsaved')
 
-export function provideUnsavedGuard(ownCheck?: () => boolean): void {
+export interface WatchQueryConfig {
+  key: string
+  normalize?: (raw: string) => string
+}
+
+export type WatchQueryOption = string | WatchQueryConfig
+
+export interface UnsavedGuardOptions {
+  /** 同路径下某个查询参数（如页内标签 ?section=）变化时也拦截，避免切标签冲掉未保存的草稿 */
+  watchQuery?: WatchQueryOption
+}
+
+// 拆出重载避免 string.prototype.normalize 与 WatchQueryConfig.normalize 在联合成员上下文推断时冲突
+export function provideUnsavedGuard(ownCheck?: () => boolean, options?: { watchQuery?: string }): void
+export function provideUnsavedGuard(ownCheck?: () => boolean, options?: { watchQuery?: WatchQueryConfig }): void
+export function provideUnsavedGuard(ownCheck?: () => boolean, options?: UnsavedGuardOptions): void
+export function provideUnsavedGuard(ownCheck?: () => boolean, options?: UnsavedGuardOptions): void {
   const checks = new Set<() => boolean>(ownCheck ? [ownCheck] : [])
   provide(KEY, checks)
   const confirm = useConfirm()
@@ -21,8 +37,17 @@ export function provideUnsavedGuard(ownCheck?: () => boolean): void {
     return !!ok
   }
   onBeforeRouteLeave(guard)
-  // 从一个插件的详情页跳到另一个插件：同一个页面组件复用，走的是 update
-  onBeforeRouteUpdate((to, from) => (to.path === from.path ? true : guard()))
+  // 从一个插件的详情页跳到另一个插件，或同页切查询标签：同一个页面组件复用，走的是 update
+  onBeforeRouteUpdate((to, from) => {
+    if (to.path !== from.path) return guard()
+    const wq = options?.watchQuery
+    if (wq) {
+      const key = typeof wq === 'string' ? wq : wq.key
+      const normalize = typeof wq === 'string' ? (s: string) => s : (wq.normalize ?? ((s: string) => s))
+      if (normalize(String(to.query?.[key] ?? '')) !== normalize(String(from.query?.[key] ?? ''))) return guard()
+    }
+    return true
+  })
 
   function onBeforeUnload(e: BeforeUnloadEvent) {
     if (!dirty()) return

@@ -46,13 +46,13 @@ async function toggle(enabled: boolean) {
     <RouterLink to="/plugins" class="mb-3 inline-flex items-center gap-1 text-sm text-fg-muted hover:text-fg"><ArrowLeft class="size-4" aria-hidden="true" />插件列表</RouterLink>
     <div v-if="!status" class="rounded-lg border border-card-border bg-surface shadow-card"><QSkeleton :rows="3" label="正在读取插件" /></div>
     <QEmpty v-else-if="!plugin" :icon="SearchX" title="插件不存在" description="它可能已经卸载了。">
-      <RouterLink to="/plugins" tabindex="-1"><QButton size="sm">回到插件列表</QButton></RouterLink>
+      <QButton to="/plugins" size="sm">回到插件列表</QButton>
     </QEmpty>
     <template v-else>
       <PageHeader :title="plugin.displayName" :description="plugin.description || undefined">
-        <RouterLink v-if="plugin.ui && plugin.enabled" :to="`/plugin-ui/${plugin.name}`" tabindex="-1">
-          <QButton size="sm"><PanelsTopLeft class="size-3.5" aria-hidden="true" />打开页面</QButton>
-        </RouterLink>
+        <QButton v-if="plugin.ui && plugin.enabled" :to="`/plugin-ui/${plugin.name}`" size="sm">
+          <PanelsTopLeft class="size-3.5" aria-hidden="true" />打开页面
+        </QButton>
         <div class="-mr-3 flex items-center gap-1">
           <span class="text-sm text-fg-muted">{{ plugin.enabled ? '已启用' : '已禁用' }}</span>
           <QSwitch :model-value="plugin.enabled" label="启用插件" :disabled="!!plugin.error" @update:model-value="toggle" />
@@ -76,7 +76,7 @@ async function toggle(enabled: boolean) {
                 <dt class="text-fg-muted">声明的权限</dt>
                 <dd class="flex flex-wrap justify-end gap-1">
                   <QBadge v-for="perm in plugin.permissions" :key="perm">{{ perm }}</QBadge>
-                  <span v-if="!plugin.permissions?.length" class="text-fg-subtle">未声明</span>
+                  <span v-if="!plugin.permissions?.length" class="text-fg-muted">未声明</span>
                 </dd>
               </div>
             </dl>

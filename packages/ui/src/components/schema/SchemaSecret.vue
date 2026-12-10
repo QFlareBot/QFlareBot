@@ -85,7 +85,7 @@ function undo() {
       />
       <button
         type="button"
-        class="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-subtle transition-colors duration-(--qb-duration) hover:bg-surface-muted hover:text-fg"
+        class="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-muted transition-colors duration-(--qb-duration) hover:bg-surface-muted hover:text-fg"
         :aria-label="revealed ? `隐藏${label}` : `显示${label}`"
         :aria-pressed="revealed"
         @click="revealed = !revealed"

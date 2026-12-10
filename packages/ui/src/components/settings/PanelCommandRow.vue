@@ -36,14 +36,14 @@ const descInvalid = computed(() => props.item.selected && (!props.item.desc.trim
     <div v-if="open" class="mt-3 grid gap-3 pl-6 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <div>
         <QInput v-model="item.name" :invalid="nameInvalid" :aria-label="`指令名称 ${index + 1}`" @update:model-value="emit('touch')" />
-        <p class="mt-1 text-xs" :class="displayWidth(item.name) > NAME_MAX ? 'text-danger' : 'text-fg-subtle'">
+        <p class="mt-1 text-xs" :class="displayWidth(item.name) > NAME_MAX ? 'text-danger' : 'text-fg-muted'">
           <template v-if="item.tooWide">命令名和别名都太长，放不进面板；名称要和命令对得上，不能截断</template>
           <template v-else>名称宽度 {{ displayWidth(item.name) }}/{{ NAME_MAX }}</template>
         </p>
       </div>
       <div>
         <QInput v-model="item.desc" :invalid="descInvalid" :aria-label="`指令描述 ${index + 1}`" @update:model-value="emit('touch')" />
-        <p class="mt-1 text-xs" :class="displayWidth(item.desc) > DESC_MAX ? 'text-danger' : 'text-fg-subtle'">描述宽度 {{ displayWidth(item.desc) }}/{{ DESC_MAX }}</p>
+        <p class="mt-1 text-xs" :class="displayWidth(item.desc) > DESC_MAX ? 'text-danger' : 'text-fg-muted'">描述宽度 {{ displayWidth(item.desc) }}/{{ DESC_MAX }}</p>
       </div>
     </div>
   </li>

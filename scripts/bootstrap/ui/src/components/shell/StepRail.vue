@@ -81,7 +81,7 @@ onBeforeUnmount(() => observer?.disconnect())
           <StepNode :state="s.state" :n="i + 1" :current="s.current" />
           <span class="min-w-0 flex-1 pt-1">
             <span class="block text-sm leading-tight" :class="s.current ? 'font-medium text-fg' : s.state === 'todo' ? 'text-fg-muted' : 'text-fg'">{{ s.title }}</span>
-            <span class="mt-0.5 block min-h-4 truncate text-xs text-fg-subtle">{{ s.note }}</span>
+            <span class="mt-0.5 block min-h-4 truncate text-xs text-fg-muted">{{ s.note }}</span>
           </span>
         </component>
       </li>

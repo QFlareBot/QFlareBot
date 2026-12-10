@@ -45,16 +45,35 @@ function toggle() {
   show()
 }
 
-// 点到按钮和浮层以外就收起（Safari 里按钮可能没拿到焦点，光靠 blur 不够）
-function onPointerDown(e: PointerEvent) {
-  const t = e.target as Node
-  if (!trigger.value?.contains(t) && !panel.value?.contains(t)) hide()
+// 点到或聚焦到按钮与浮层以外就收起；不用按钮上的 @blur，避免手机端触摸滚动浮层时把列表收起
+function isOutside(target: EventTarget | null): boolean {
+  const node = target instanceof Node ? target : null
+  return !node || (!trigger.value?.contains(node) && !panel.value?.contains(node))
 }
-watch(open, (o) => {
-  if (o) document.addEventListener('pointerdown', onPointerDown, true)
-  else document.removeEventListener('pointerdown', onPointerDown, true)
-})
-onBeforeUnmount(() => document.removeEventListener('pointerdown', onPointerDown, true))
+function onPointerDown(e: PointerEvent) {
+  if (isOutside(e.target)) hide()
+}
+function onFocusIn(e: FocusEvent) {
+  if (isOutside(e.target)) hide()
+}
+function bindOutside(on: boolean) {
+  if (on) {
+    document.addEventListener('pointerdown', onPointerDown, true)
+    document.addEventListener('focusin', onFocusIn, true)
+  } else {
+    document.removeEventListener('pointerdown', onPointerDown, true)
+    document.removeEventListener('focusin', onFocusIn, true)
+  }
+}
+watch(open, bindOutside)
+// 展开期间被禁用时立即收起浮层，避免弹出列表滞留在屏幕上
+watch(
+  () => rest.value.disabled,
+  (d) => {
+    if (d === '' || Boolean(d)) hide()
+  },
+)
+onBeforeUnmount(() => bindOutside(false))
 
 // 高亮项滚进浮层可见范围
 watch([active, open], async () => {
@@ -76,11 +95,10 @@ watch([active, open], async () => {
       :aria-expanded="open"
       :aria-controls="listId"
       :aria-activedescendant="open && active >= 0 ? optId(active) : undefined"
-      class="qb-control flex h-8 w-full cursor-pointer items-center pr-8 pl-3 text-left text-sm"
+      class="qb-control flex h-8 w-full cursor-pointer items-center pr-8 pl-3 text-left text-sm pointer-coarse:min-h-11"
       :class="invalid && 'qb-control--invalid'"
       @click="toggle"
       @keydown="onKeydown"
-      @blur="hide"
     >
       <span class="min-w-0 truncate">{{ current?.label ?? '' }}</span>
     </button>
@@ -108,7 +126,7 @@ watch([active, open], async () => {
             :key="o.value"
             role="option"
             :aria-selected="o.value === modelValue"
-            class="flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2.5 text-sm text-fg sm:min-h-8"
+            class="flex min-h-10 cursor-pointer items-center gap-2 rounded-md px-2.5 text-sm text-fg sm:min-h-8 pointer-coarse:min-h-11"
             :class="i === active && 'bg-surface-muted'"
             @pointermove="active = i"
             @click="choose(i)"

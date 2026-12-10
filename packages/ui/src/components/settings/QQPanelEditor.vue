@@ -9,6 +9,7 @@ import { api } from '../../api/client.js'
 import type { PluginInfo } from '../../api/types.js'
 import { useConfirm } from '../../composables/useConfirm.js'
 import { useToast } from '../../composables/useToast.js'
+import { trackUnsaved } from '../../composables/useUnsavedGuard.js'
 import {
   DESC_MAX,
   displayWidth,
@@ -25,6 +26,7 @@ import {
   type SavedPanel,
   type SavedPanelItem,
 } from '../../lib/qqPanel.js'
+import QBadge from '../ui/QBadge.vue'
 import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
 import QCollapse from '../ui/QCollapse.vue'
@@ -126,6 +128,7 @@ async function send(body: unknown, fromList = true) {
       : { ok: false, text: explainPlatformError(res.status, res.data) }
     push(res.ok ? '指令面板已创建' : '创建失败', res.ok ? 'success' : 'error')
     if (res.ok && snapshot) {
+      if (scope.value === currentScope) touched.value = false
       const stored = await api.saveQQPanel(currentScope, snapshot).catch(() => null)
       if (scope.value === currentScope) {
         persist.value = stored?.persist ?? persist.value
@@ -135,6 +138,7 @@ async function send(body: unknown, fromList = true) {
         removed.value = []
       }
     }
+    if (res.ok && !fromList) rawSnapshot.value = rawBody.value
     if (res.ok && scope.value === currentScope) void loadPanels()
   } catch (e) {
     result.value = { ok: false, text: (e as Error).message }
@@ -169,6 +173,9 @@ watch(scope, () => {
   panelsBusy.value = false
   panels.value = null
   panelsError.value = ''
+  rawOpen.value = false
+  rawBody.value = ''
+  rawSnapshot.value = ''
 })
 
 async function removePanel(p: PanelSummary) {
@@ -190,10 +197,28 @@ async function removePanel(p: PanelSummary) {
 
 /** 高级：直接编辑请求体。展开时按当前勾选生成一份 */
 const rawBody = ref('')
+const rawSnapshot = ref('')
 const rawOpen = ref(false)
 function toggleRaw() {
   rawOpen.value = !rawOpen.value
-  if (rawOpen.value) rawBody.value = JSON.stringify(panelBody(scope.value, items.value), null, 2)
+  if (rawOpen.value) rawBody.value = rawSnapshot.value = JSON.stringify(panelBody(scope.value, items.value), null, 2)
+}
+const dirty = computed(() => touched.value || (rawOpen.value && rawBody.value !== rawSnapshot.value))
+trackUnsaved(() => dirty.value)
+
+async function switchScope(next: string) {
+  if (next === scope.value) return
+  if (dirty.value) {
+    const ok = await confirm({
+      title: '有修改还没保存',
+      message: '切换场景后这些修改会丢掉。',
+      confirmText: '不保存，切换',
+      cancelText: '留下',
+      danger: true,
+    })
+    if (!ok) return
+  }
+  scope.value = next
 }
 function sendRaw() {
   let body: unknown
@@ -210,10 +235,11 @@ function sendRaw() {
 <template>
   <QCard title="QQ 指令面板" description="群友点机器人的指令入口时弹出的可点列表，点一下就发出对应指令，不用记命令名">
     <template #actions>
+      <QBadge v-if="dirty" tone="warning">未保存</QBadge>
       <QButton size="sm" variant="ghost" @click="regenerate">按插件重新生成</QButton>
     </template>
     <div class="flex flex-col gap-4">
-      <QSegmented v-model="scope" :options="[{ value: 'group', label: '群聊' }, { value: 'c2c', label: '单聊' }]" label="面板用在哪里" />
+      <QSegmented :model-value="scope" :options="[{ value: 'group', label: '群聊' }, { value: 'c2c', label: '单聊' }]" label="面板用在哪里" @update:model-value="switchScope" />
 
       <p
         v-if="saved !== undefined"
@@ -229,7 +255,7 @@ function sendRaw() {
 
       <PanelCommandList :items="items" @touch="touched = true" />
 
-      <p class="text-xs text-fg-subtle">名称要和命令名或别名一致；宽度按汉字算 2、英文算 1。声明了权限的命令会设成「仅管理员可点」。每分钟最多创建 10 次。</p>
+      <p class="text-xs text-fg-muted">名称要和命令名或别名一致；宽度按汉字算 2、英文算 1。声明了权限的命令会设成「仅管理员可点」。每分钟最多创建 10 次。</p>
 
       <div class="flex flex-wrap items-center gap-2">
         <QButton variant="primary" :loading="busy" :disabled="!!problems" @click="send(panelBody(scope, items))">发送到 QQ</QButton>
@@ -259,7 +285,7 @@ function sendRaw() {
       <div class="text-sm">
         <button
           type="button"
-          class="inline-flex cursor-pointer items-center gap-1 text-left text-xs text-fg-muted transition-colors duration-(--qb-duration) hover:text-fg"
+          class="inline-flex cursor-pointer items-center gap-1 text-left text-xs text-fg-muted transition-colors duration-(--qb-duration) hover:text-fg pointer-coarse:min-h-11"
           :aria-expanded="rawOpen"
           aria-controls="panel-raw-box"
           @click="toggleRaw"

@@ -34,7 +34,7 @@ const rows = computed(() => {
       <dl class="mt-4 divide-y divide-border rounded-md border border-border">
         <div v-for="r in rows" :key="r.label" class="flex items-center gap-3 px-3 py-2.5 text-sm">
           <dt class="w-16 shrink-0 text-xs text-fg-muted">{{ r.label }}</dt>
-          <dd class="min-w-0 flex-1 truncate font-mono text-xs" :class="r.name ? 'text-fg' : 'text-fg-subtle'">{{ r.name ?? '不启用' }}</dd>
+          <dd class="min-w-0 flex-1 truncate font-mono text-xs" :class="r.name ? 'text-fg' : 'text-fg-muted'">{{ r.name ?? '不启用' }}</dd>
           <QBadge v-if="r.badge" :tone="r.badge === '新建' ? 'accent' : 'neutral'">{{ r.badge }}</QBadge>
         </div>
       </dl>

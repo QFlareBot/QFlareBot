@@ -13,7 +13,7 @@ const SCENE: Record<string, string> = { group: '群聊', c2c: '单聊', guild: '
 
 <template>
   <div class="max-w-[min(34rem,100%)] text-xs">
-    <button type="button" class="inline-flex cursor-pointer items-center gap-1 text-fg-subtle hover:text-fg" :aria-expanded="open" @click="emit('toggle')">
+    <button type="button" class="inline-flex cursor-pointer items-center gap-1 text-fg-muted hover:text-fg" :aria-expanded="open" @click="emit('toggle')">
       <ChevronDown class="size-3 transition-transform duration-(--qb-duration-slow)" :class="open && 'rotate-180'" aria-hidden="true" />
       {{ result.matched.length }} 个处理器命中<template v-if="result.errors.length"> · <span class="text-danger">{{ result.errors.length }} 个错误</span></template>
     </button>

@@ -41,7 +41,7 @@ const opened = ref(false)
             <CopyField label="Build command" :value="buildCommand" />
             <CopyField label="Deploy command" :value="deployCommand" />
           </div>
-          <p class="mt-2.5 text-xs text-pretty text-fg-subtle">表单默认的 npx wrangler deploy 在这个仓库里跑不通。填错了也不要紧，检测到连接后向导会自动改正。</p>
+          <p class="mt-2.5 text-xs text-pretty text-fg-muted">表单默认的 npx wrangler deploy 在这个仓库里跑不通。填错了也不要紧，检测到连接后向导会自动改正。</p>
         </SubStep>
       </div>
     </QCollapse>

@@ -67,7 +67,7 @@ async function retry() {
           <CircleX v-else key="fail" class="size-5 text-danger" aria-hidden="true" />
         </Transition>
         <p class="text-sm font-medium text-fg">{{ (redeploy ? '重新' : '') + { running: '部署中', ok: '部署完成', fail: '部署失败' }[phase] }}</p>
-        <span v-if="total" class="ml-auto font-mono text-xs text-fg-subtle tabular-nums">{{ phase === 'running' ? '已用' : '用时' }} {{ total }}</span>
+        <span v-if="total" class="ml-auto font-mono text-xs text-fg-muted tabular-nums">{{ phase === 'running' ? '已用' : '用时' }} {{ total }}</span>
       </div>
       <StepTimeline :steps="p?.steps ?? []" />
     </StepCard>

@@ -60,18 +60,19 @@
   --qb-border-strong: #d2dad4;
   --qb-card-border: rgb(255 255 255 / 0.9);
   /* 强调色（开关、选中、焦点）：压低了饱和度的绿；主按钮用更淡的一档，品牌绿只留给标志 */
-  --qb-accent: #34885a;
+  --qb-accent: #277249;
   --qb-on-accent: #ffffff;
   --qb-primary: #d5eadc;
   --qb-primary-hover: #c8e2d1;
   --qb-on-primary: #1b5a38;
   --qb-brand: #16a34a;
-  --qb-ring: #34885a;
+  --qb-ring: #277249;
 
   /* 状态色：三档，旁边必须有文字或图标 */
-  --qb-success: #15803d;
-  --qb-warning: #b45309;
-  --qb-danger: #c42b2b;
+  --qb-success: #147838;
+  --qb-warning: #a84b06;
+  --qb-danger: #be2727;
+  --qb-on-danger: #ffffff;
   --qb-success-bg: #e8f5ec;
   --qb-warning-bg: #fbf1e2;
   --qb-danger-bg: #fbeaea;
@@ -118,6 +119,7 @@
   --qb-success: #3ccf78;
   --qb-warning: #eab04c;
   --qb-danger: #ef6b6b;
+  --qb-on-danger: #240808;
   --qb-success-bg: rgb(60 207 120 / 0.12);
   --qb-warning-bg: rgb(234 176 76 / 0.12);
   --qb-danger-bg: rgb(239 107 107 / 0.12);
@@ -158,6 +160,7 @@
     --qb-success: #3ccf78;
     --qb-warning: #eab04c;
     --qb-danger: #ef6b6b;
+    --qb-on-danger: #240808;
     --qb-success-bg: rgb(60 207 120 / 0.12);
     --qb-warning-bg: rgb(234 176 76 / 0.12);
     --qb-danger-bg: rgb(239 107 107 / 0.12);

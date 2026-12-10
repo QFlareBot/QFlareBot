@@ -76,7 +76,7 @@ onBeforeUnmount(() => window.removeEventListener('focus', onFocus))
         <div class="min-w-0 flex-1">
           <p class="text-sm font-medium text-fg">已连接 Cloudflare</p>
           <p class="truncate text-xs text-fg-muted">
-            账户 {{ w.account.value?.name ?? '' }} <span class="font-mono text-fg-subtle">{{ w.account.value?.id }}</span>
+            账户 {{ w.account.value?.name ?? '' }} <span class="font-mono">{{ w.account.value?.id }}</span>
           </p>
         </div>
         <QButton v-if="!w.deployLocked.value" size="sm" variant="ghost" @click="editing = true">换一个 Token</QButton>

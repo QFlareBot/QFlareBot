@@ -11,8 +11,8 @@ import SecuritySection from '../components/settings/SecuritySection.vue'
 import QSegmented from '../components/ui/QSegmented.vue'
 import { useQueryTab } from '../composables/useQueryTab.js'
 import { useStatus } from '../composables/useStatus.js'
+import { provideUnsavedGuard } from '../composables/useUnsavedGuard.js'
 
-const { status } = useStatus()
 const SECTIONS = [
   { value: 'bot', label: '机器人', icon: Bot },
   { value: 'runtime', label: '运行', icon: SlidersHorizontal },
@@ -20,7 +20,16 @@ const SECTIONS = [
   { value: 'commands', label: '指令与菜单', icon: ListChecks },
   { value: 'security', label: '安全', icon: ShieldCheck },
 ] as const
-const section = useQueryTab('section', SECTIONS.map((s) => s.value), 'bot')
+const SECTION_VALUES = SECTIONS.map((s) => s.value)
+// 切换设置分区（?section=）和离开设置页走同一套未保存提醒；缺失或非法值归到默认分区，避免同分区规范化误弹
+provideUnsavedGuard(undefined, {
+  watchQuery: {
+    key: 'section',
+    normalize: (raw) => ((SECTION_VALUES as readonly string[]).includes(raw) ? raw : 'bot'),
+  },
+})
+const { status } = useStatus()
+const section = useQueryTab('section', SECTION_VALUES, 'bot')
 </script>
 
 <template>

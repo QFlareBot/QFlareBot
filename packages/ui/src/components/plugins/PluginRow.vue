@@ -49,7 +49,7 @@ const summary = computed(() => {
       <div class="min-w-0 flex-1">
         <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
           <span class="text-sm font-medium text-fg">{{ p.displayName }}</span>
-          <span class="font-mono text-xs text-fg-subtle">{{ p.name }}@{{ p.version }}</span>
+          <span class="font-mono text-xs text-fg-muted">{{ p.name }}@{{ p.version }}</span>
           <QBadge v-if="p.error" tone="danger">加载失败</QBadge>
           <QBadge v-else-if="!p.enabled">已禁用</QBadge>
           <QBadge v-if="!p.installed">内置</QBadge>
@@ -66,7 +66,7 @@ const summary = computed(() => {
           新版本新增 Durable Object 类（{{ update.newDurableObjects.join('、') }}），要先往仓库补 migrations，不能批量更新
         </p>
       </div>
-      <span class="hidden shrink-0 text-xs text-fg-subtle lg:block">{{ summary }}</span>
+      <span class="hidden shrink-0 text-xs text-fg-muted lg:block">{{ summary }}</span>
     </RouterLink>
     <QButton
       v-if="update"

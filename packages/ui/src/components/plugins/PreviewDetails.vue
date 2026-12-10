@@ -14,7 +14,7 @@ defineProps<{ preview: InstallPreview; notice?: string | null }>()
         <dt class="mr-1 text-fg-muted">声明的权限</dt>
         <dd class="flex flex-wrap gap-1">
           <QBadge v-for="perm in preview.manifest.permissions" :key="perm">{{ perm }}</QBadge>
-          <span v-if="!preview.manifest.permissions?.length" class="text-fg-subtle">未声明</span>
+          <span v-if="!preview.manifest.permissions?.length" class="text-fg-muted">未声明</span>
         </dd>
       </div>
       <div v-if="preview.manifest.commands.length" class="flex flex-wrap items-baseline gap-1">
@@ -29,8 +29,8 @@ defineProps<{ preview: InstallPreview; notice?: string | null }>()
         <dt class="mr-1 text-fg-muted">第三方依赖</dt>
         <dd class="flex flex-wrap items-center gap-1">
           <QBadge v-for="(range, pkg) in preview.dependencies" :key="pkg"><span class="font-mono">{{ pkg }} {{ range }}</span></QBadge>
-          <span v-if="!Object.keys(preview.dependencies ?? {}).length" class="text-fg-subtle">无</span>
-          <span v-else class="text-fg-subtle">构建时按插件仓库的 lockfile 安装，与插件一起打包</span>
+          <span v-if="!Object.keys(preview.dependencies ?? {}).length" class="text-fg-muted">无</span>
+          <span v-else class="text-fg-muted">构建时按插件仓库的 lockfile 安装，与插件一起打包</span>
         </dd>
       </div>
     </dl>

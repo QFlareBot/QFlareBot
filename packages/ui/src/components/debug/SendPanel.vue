@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** 真实发送：走 /admin/send，真的调用 QQ 接口，对方会收到；主动消息有条数配额 */
+/** 真实发送：走 /admin/send，真的调用 QQ 接口，对方会收到；主动消息有频控与每日上限，群聊需群主授权 */
 import { Send, TriangleAlert } from 'lucide-vue-next'
 import { ref } from 'vue'
 import { api } from '../../api/client.js'
@@ -45,7 +45,7 @@ async function send() {
   <div class="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
     <QCard title="主动发消息">
       <p class="mb-4 flex items-start gap-2 rounded-md bg-warning-bg px-3 py-2 text-xs text-warning">
-        <TriangleAlert class="mt-px size-3.5 shrink-0" aria-hidden="true" />会真的发到 QQ，对方会收到。主动消息每月有条数配额。
+        <TriangleAlert class="mt-px size-3.5 shrink-0" aria-hidden="true" />会真的发到 QQ，对方会收到。主动消息有频控与每日上限；群聊发送需先由群主在手机 QQ 中开启「机器人主动在群聊内发言」。
       </p>
       <form class="flex flex-col gap-4" @submit.prevent="send">
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-[8rem_minmax(0,1fr)]">
@@ -71,7 +71,7 @@ async function send() {
         <li v-for="e in log" :key="e.at" class="flex flex-col gap-1 px-4 py-3">
           <div class="flex items-center justify-between gap-3">
             <StatusDot :tone="e.ok ? 'success' : 'danger'" :label="e.target" class="min-w-0 font-mono text-xs" />
-            <span class="shrink-0 text-xs text-fg-subtle tabular-nums">{{ new Date(e.at).toLocaleTimeString('zh-CN', { hour12: false }) }}</span>
+            <span class="shrink-0 text-xs text-fg-muted tabular-nums">{{ new Date(e.at).toLocaleTimeString('zh-CN', { hour12: false }) }}</span>
           </div>
           <p class="truncate text-sm text-fg">{{ e.text }}</p>
           <p class="text-xs break-words" :class="e.ok ? 'text-fg-muted' : 'text-danger'">{{ e.detail }}</p>

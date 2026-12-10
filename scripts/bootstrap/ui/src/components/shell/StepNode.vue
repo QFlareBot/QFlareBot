@@ -14,8 +14,8 @@ defineProps<{ state: NodeState; n: number; current: boolean }>()
       done: 'bg-accent text-on-accent',
       running: 'bg-surface text-accent ring-2 ring-accent ring-inset',
       error: 'bg-danger-bg text-danger ring-1 ring-danger/40 ring-inset',
-      skipped: 'bg-surface-muted text-fg-subtle',
-      todo: current ? 'bg-surface text-accent ring-2 ring-accent ring-inset' : 'bg-surface text-fg-subtle ring-1 ring-border-strong ring-inset',
+      skipped: 'bg-surface-muted text-fg-muted',
+      todo: current ? 'bg-surface text-accent ring-2 ring-accent ring-inset' : 'bg-surface text-fg-muted ring-1 ring-border-strong ring-inset',
     }[state]"
     aria-hidden="true"
   >

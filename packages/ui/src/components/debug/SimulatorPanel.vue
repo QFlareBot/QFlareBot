@@ -168,7 +168,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
         <div class="flex justify-end">
           <div class="flex max-w-[min(28rem,85%)] flex-col items-end gap-1">
             <p class="rounded-2xl rounded-tr-md bg-primary px-3.5 py-2 text-sm break-words whitespace-pre-wrap text-on-primary">{{ t.input }}</p>
-            <span class="text-xs text-fg-subtle">{{ time(t.at) }}</span>
+            <span class="text-xs text-fg-muted">{{ time(t.at) }}</span>
           </div>
         </div>
         <div class="flex flex-col gap-1.5">
@@ -177,7 +177,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
             交互回应 code {{ a.code }}<span v-if="a.code === 5">（仅管理员）</span>
           </p>
           <p v-for="(e, i) in t.result.errors" :key="i" class="rounded-lg bg-danger-bg px-3 py-2 text-xs text-danger">{{ e.plugin }} · {{ e.stage }}：{{ e.message }}</p>
-          <p v-if="!t.result.outbox.length && !t.result.errors.length" class="text-xs text-fg-subtle">没有回复（插件可能只是静默处理了这条事件）</p>
+          <p v-if="!t.result.outbox.length && !t.result.errors.length" class="text-xs text-fg-muted">没有回复（插件可能只是静默处理了这条事件）</p>
           <RunDetails :result="t.result" :open="openDetails.has(t.at)" @toggle="toggleDetails(t.at)" />
         </div>
       </template>
@@ -199,7 +199,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
         <QButton type="submit" variant="primary" :loading="running"><Play class="size-3.5" aria-hidden="true" />发送模拟事件</QButton>
       </div>
       <div v-if="kind === 'message' && commands.length" class="flex flex-wrap items-center gap-1">
-        <span class="text-xs text-fg-subtle">可用命令</span>
+        <span class="text-xs text-fg-muted">可用命令</span>
         <button
           v-for="c in commands.slice(0, 8)"
           :key="c.name"
@@ -210,7 +210,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
         >
           /{{ c.name }}
         </button>
-        <span v-if="commands.length > 8" class="text-xs text-fg-subtle">等 {{ commands.length }} 个</span>
+        <span v-if="commands.length > 8" class="text-xs text-fg-muted">等 {{ commands.length }} 个</span>
       </div>
     </form>
   </QCard>

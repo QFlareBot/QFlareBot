@@ -28,6 +28,7 @@
   --color-success: var(--qb-success);
   --color-warning: var(--qb-warning);
   --color-danger: var(--qb-danger);
+  --color-on-danger: var(--qb-on-danger);
   --color-success-bg: var(--qb-success-bg);
   --color-warning-bg: var(--qb-warning-bg);
   --color-danger-bg: var(--qb-danger-bg);
@@ -94,6 +95,8 @@
   }
   /* 勾选框统一画：浏览器自带的那个在柔光风格里太突兀；勾号用遮罩画，颜色跟着主题走 */
   input[type='checkbox'] {
+    --qb-check-bg: var(--qb-accent);
+    --qb-check-fg: var(--qb-on-accent);
     appearance: none;
     -webkit-appearance: none;
     display: inline-grid;
@@ -114,22 +117,19 @@
     content: '';
     width: 10px;
     height: 10px;
-    background: var(--qb-on-accent);
+    background: var(--qb-check-fg);
     -webkit-mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.3 5 8.8l4.5-5.6'/%3E%3C/svg%3E") center / contain no-repeat;
     mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 12 12' fill='none' stroke='%23000' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M2.5 6.3 5 8.8l4.5-5.6'/%3E%3C/svg%3E") center / contain no-repeat;
     transform: scale(0);
     transition: transform var(--qb-duration-slow) var(--qb-ease-spring);
   }
-  input[type='checkbox']:checked {
-    border-color: var(--qb-accent);
-    background: var(--qb-accent);
+  input[type='checkbox']:checked,
+  input[type='checkbox']:indeterminate {
+    border-color: var(--qb-check-bg);
+    background: var(--qb-check-bg);
   }
   input[type='checkbox']:checked::before {
     transform: scale(1);
-  }
-  input[type='checkbox']:indeterminate {
-    border-color: var(--qb-accent);
-    background: var(--qb-accent);
   }
   input[type='checkbox']:indeterminate::before {
     height: 2px;
@@ -174,7 +174,7 @@
 }
 
 @layer components {
-  /* 半透明面板：侧栏、手机顶栏、抽屉 */
+  /* 半透明面板：侧栏、手机顶栏 */
   .qb-glass {
     background: var(--qb-glass);
     border: 1px solid var(--qb-glass-border);
@@ -265,5 +265,27 @@
   }
   .qb-table tbody tr:hover td {
     background: var(--qb-surface-muted);
+  }
+
+  /* 危险确认框里的勾选框：勾选后走红色而非强调绿 */
+  .qb-checkbox--danger {
+    --qb-check-bg: var(--qb-danger);
+    --qb-check-fg: var(--qb-on-danger);
+  }
+
+  /* 触屏热区补到 44px（不撑大桌面视觉尺寸）；用 ::after 避免与勾选框 ::before 冲突 */
+  @media (pointer: coarse) {
+    .qb-touch {
+      position: relative;
+    }
+    .qb-touch::after {
+      content: '';
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      min-width: max(100%, var(--qb-touch-min));
+      min-height: max(100%, var(--qb-touch-min));
+    }
   }
 }

@@ -40,8 +40,8 @@ const plan = computed(() =>
     </div>
     <ul class="mt-3.5 flex flex-wrap gap-1.5">
       <li v-for="r in plan" :key="r.label" class="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-muted/60 py-1 pr-2.5 pl-2 text-xs">
-        <span class="text-fg-subtle">{{ r.label }}</span>
-        <span class="font-mono" :class="r.name ? 'text-fg' : 'text-fg-subtle'">{{ r.name ?? '不启用' }}</span>
+        <span class="text-fg-muted">{{ r.label }}</span>
+        <span class="font-mono" :class="r.name ? 'text-fg' : 'text-fg-muted'">{{ r.name ?? '不启用' }}</span>
       </li>
     </ul>
     <QCollapse :open="advanced && !locked">

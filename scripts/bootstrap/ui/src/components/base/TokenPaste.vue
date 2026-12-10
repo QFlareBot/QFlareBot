@@ -35,7 +35,7 @@ const emit = defineEmits<{ paste: []; enter: [] }>()
         <p v-else-if="status === 'error'" key="error" class="flex items-start gap-1.5 text-danger">
           <CircleX class="mt-px size-3.5 shrink-0" aria-hidden="true" /><span class="text-pretty">{{ errorText }}</span>
         </p>
-        <p v-else key="idle" class="text-fg-subtle">粘贴后自动验证。Token 只经过这个页面和 Cloudflare，不会写进仓库。</p>
+        <p v-else key="idle" class="text-fg-muted">粘贴后自动验证。Token 只经过这个页面和 Cloudflare，不会写进仓库。</p>
       </Transition>
     </div>
   </div>

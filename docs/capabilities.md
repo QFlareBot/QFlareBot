@@ -20,11 +20,11 @@ description: QQ 机器人 API v2 的各项能力在 QFlareBot 插件里怎么用
 | 收到引用消息 | `session.quote` | 须存在显式引用标识（`message_reference.message_id`、`msg_elements[0]` 的 `id` / `message_id` / `msg_idx` 或 `message_scene.ext` 的 `ref_msg_idx`）才视为引用，无标识的 `message_type` 103 被动回显会忽略。原文与附件在 `message_type` 为 103 时取 `msg_elements[0]`，不从纯文本反推附件。消息 id 优先取 `message_reference.message_id` 或引用元素中的 `id` / `message_id`；`REFIDX_` 开头的 `message_reference.message_id` 按 ref index 处理。ref index 优先取 `message_scene.ext` 的 `ref_msg_idx`，再取 `msg_elements[0].msg_idx` 或上述 `REFIDX_` 值。缺少消息 id 时，按 ref index 查询当前实例的内存对照表；对照表记录收到和发出的消息，保留 2 分钟，查不到时 `messageId` 为空串 |
 | 被动回复 `msg_id` + `msg_seq` | `session.reply()` | `msg_seq` 集中分配，默认上限 5 |
 | **被动回复 `event_id`** | `session.reply()` | 对 `GROUP_ADD_ROBOT`、`INTERACTION_CREATE`、`*_MSG_RECEIVE`、`FRIEND_ADD` 自动改用 event_id，不消耗主动额度；`session.canReply` 可判断 |
-| 主动消息 | `session.send(msg, target?)` / `ctx.api.sendMessage()` | 群聊需群主打开机器人的「主动消息」权限；单聊有频控 |
+| 主动消息 | `session.send(msg, target?)` / `ctx.api.sendMessage()` | 群聊需群主在客户端打开「机器人主动在群聊内发言」；单聊/群聊均有频控与每日上限（单关系 20 QPM、1000 条/天） |
 | 互动召回 `is_wakeup` | `ctx.api.sendMessage(t, msg, { wakeup: true })` | 仅单聊 |
 | 输入中状态 `input_notify` | `session.typing(seconds)` | 仅单聊，≤60s |
 | **流式消息** | `const w = session.stream(); w.write(); w.end()` | 仅单聊，首片立即发送，后续按 500ms 合并；一个流共用一个 msg_seq、占一条回复额度；必须 await end；群聊退化为 end 时一次性回复 |
-| 撤回 | `session.recall(id?)` / `ctx.api.recallMessage()` | 2 分钟内；群管理员可撤成员消息 |
+| 撤回 | `session.recall(id?)` / `ctx.api.recallMessage()` | 2 分钟内；撤回成员消息需设为群管理员并在「机器人管理员权限设置」中单独开启「撤回成员消息」（撤回非 @ 消息还需开「获取群内全部消息」） |
 | **用户昵称** | `session.userName` / `session.groupNickname` | 个人昵称与当前群昵称分别提供，平台未下发群昵称时为 `undefined` |
 | **用户头像** | `session.avatarUrl` / `qqAvatar(botId, openid, size)` | 优先使用推送里的头像 URL，取不到时拼接 640 规格的官方 CDN 链接；`qqAvatar()` 可指定 40/100/140/640，全程不发请求 |
 | **@ 提及**（拼接文本） | `qqAt(openid)` → `<@openid>` | 放进 text / markdown content 即可；`session.mentions` 反向读取消息里 @ 了谁 |
@@ -56,7 +56,7 @@ description: QQ 机器人 API v2 的各项能力在 QFlareBot 插件里怎么用
 - 未匹配到任何插件、或插件没返回也没 ack，运行时在分发结束后自动以 0 回应——客户端永远不会转圈到超时。
 - 按键回调可以 `session.reply()`：走 event_id 被动回复。
 
-## 群管理（`ctx.api.group`，机器人需为群管理员）
+## 群管理（`ctx.api.group`，机器人需为群管理员；移除群成员等能力还需在客户端「机器人管理员权限设置」中单独授权）
 
 | 接口 | 方法 |
 | --- | --- |
@@ -76,9 +76,9 @@ description: QQ 机器人 API v2 的各项能力在 QFlareBot 插件里怎么用
 
 | 能力 | QQ 端点 | 管理 API | 面板入口 |
 | --- | --- | --- | --- |
-| **指令面板**（用户点机器人看到的可点指令列表；scope=c2c/group/channel/dm；单面板 ≤20 项、机器人 ≤20 个面板；创建 10 QPM） | `GET/POST /v2/panels`、`DELETE /v2/panels/{panel_id}` | `GET/POST /admin/qq/panels`、`DELETE /admin/qq/panels/:panelId` | 设置 → QQ 指令面板：列出已启用插件的命令，勾选、改名称与描述（实时显示宽度），声明了 `permission` 的命令自动带 `only_admin: true`，命令写了 `panelOnlyAdmin` 就按它来；能查看、删除已有面板；特殊配置可展开直接编辑请求体 |
-| **分享/邀请链接**（点击直达机器人会话；请求体可为空，响应 `{ retcode, msg, data: { url } }`） | `/v2/generate_url_link` | `POST /admin/qq/url-link` | 设置 → 分享链接：一键生成，显示链接、复制按钮与二维码 |
-| **自定义菜单**（仅单聊，全局一份；`menu.items` ≤10：switch/send_message/link/menu，子菜单 ≤5，PUT 5 QPM） | `GET/PUT /v2/menu` | `GET` / `PUT /admin/qq/menu` | 设置 → 自定义菜单（查看回填 + JSON 编辑保存） |
+| **指令面板**（用户点机器人看到的可点指令列表；scope=c2c/group/channel/dm；单面板 ≤20 项、机器人 ≤20 个面板；创建 10 QPM） | `GET/POST /v2/panels`、`DELETE /v2/panels/{panel_id}` | `GET/POST /admin/qq/panels`、`DELETE /admin/qq/panels/:panelId` | 设置 → 指令与菜单 → QQ 指令面板：列出已启用插件的命令，勾选、改名称与描述（实时显示宽度），声明了 `permission` 的命令自动带 `only_admin: true`，命令写了 `panelOnlyAdmin` 就按它来；能查看、删除已有面板；特殊配置可展开直接编辑请求体 |
+| **分享/邀请链接**（点击直达机器人会话；请求体可为空，响应 `{ retcode, msg, data: { url } }`） | `/v2/generate_url_link` | `POST /admin/qq/url-link` | 设置 → 机器人 → 分享链接：一键生成，显示链接、复制按钮与二维码 |
+| **自定义菜单**（仅单聊，全局一份；`menu.items` ≤10：switch/send_message/link/menu，子菜单 ≤5，PUT 5 QPM） | `GET/PUT /v2/menu` | `GET` / `PUT /admin/qq/menu` | 设置 → 指令与菜单：可视化编辑单聊自定义菜单（读取当前菜单回填、增删排序、实时宽度校验、支持子菜单与开关），特殊字段可展开直接编辑 JSON |
 | 频道 API 权限申请 | — | 暂 raw | — |
 
 指令面板创建请求体（官方 schema 摘录）：`{ scope, target_type?, group_openids?/user_openids?, panel: { items: [{ type: 'command'|'link', name, desc, only_admin?, link? }], remark?, version? } }` → 响应 `{ panel_id }`。`target_type=specific`（仅 c2c/group）配合 openid 列表可按群/用户定点生效。列表查询响应 `{ records: PanelRecord[], next_cursor, is_end }`。`items[].name` 显示宽度 ≤14、`desc` ≤30，**按宽度算不按字符数**：汉字算 2、英文数字算 1，也就是名称约 7 个汉字、描述约 15 个汉字（社区实测）。超了平台同样回 30013「超出数量限制」，看着像是面板数量满了，其实多半是某一项太长。名称要和命令名或别名一致，点了才对得上，所以面板生成时名称放不下就换别名、不截断。

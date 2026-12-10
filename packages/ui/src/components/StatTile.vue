@@ -18,6 +18,6 @@ defineProps<{ label: string; icon: Component; to?: string; hint?: string }>()
       {{ label }}
     </p>
     <div class="mt-2.5 min-h-8"><slot /></div>
-    <p v-if="$slots.foot" class="mt-0.5 truncate text-xs text-fg-subtle"><slot name="foot" /></p>
+    <p v-if="$slots.foot" class="mt-0.5 truncate text-xs text-fg-muted"><slot name="foot" /></p>
   </component>
 </template>

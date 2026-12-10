@@ -4,6 +4,8 @@ import { computed, ref, watch } from 'vue'
 import { api } from '../../api/client.js'
 import { useStatus } from '../../composables/useStatus.js'
 import { useToast } from '../../composables/useToast.js'
+import { trackUnsaved } from '../../composables/useUnsavedGuard.js'
+import QBadge from '../ui/QBadge.vue'
 import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
 import QField from '../ui/QField.vue'
@@ -18,6 +20,9 @@ const secret = ref('')
 const error = ref('')
 const saving = ref(false)
 const fromSecret = computed(() => status.value?.bot?.source === 'secret')
+const savedAppId = computed(() => status.value?.bot?.appId ?? '')
+const dirty = computed(() => !fromSecret.value && (secret.value.trim() !== '' || appId.value.trim() !== savedAppId.value))
+trackUnsaved(() => dirty.value)
 
 // 切换、扫码新建之后当前机器人变了：没在填新凭证就跟着换
 watch(
@@ -36,7 +41,9 @@ async function save() {
   }
   saving.value = true
   try {
-    await api.saveBot(appId.value.trim(), secret.value.trim())
+    const nextAppId = appId.value.trim()
+    await api.saveBot(nextAppId, secret.value.trim())
+    appId.value = nextAppId
     secret.value = ''
     await refresh()
     emit('saved')
@@ -51,6 +58,7 @@ async function save() {
 
 <template>
   <QCard title="机器人凭证" :description="fromSecret ? '当前由 Worker Secret 提供，这里保存的值不会覆盖它' : '保存前会先向 QQ 开放平台验证'">
+    <template v-if="dirty" #actions><QBadge tone="warning">未保存</QBadge></template>
     <div class="mb-4 flex items-center gap-2 rounded-md bg-surface-muted px-3 py-2 text-sm">
       <span class="size-2 shrink-0 rounded-full" :class="status?.bot ? 'bg-success' : 'bg-warning'" aria-hidden="true" />
       <span v-if="status?.bot" class="min-w-0 truncate text-fg">

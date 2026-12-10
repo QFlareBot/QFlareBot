@@ -1,21 +1,23 @@
 <script setup lang="ts">
 /** 侧栏内容：标志、导航、底部的机器人状态与主题 / 退出；桌面侧栏和手机抽屉各放一份 */
-import { LogOut, Moon, Sun } from 'lucide-vue-next'
+import { LogOut, Monitor, Moon, Sun } from 'lucide-vue-next'
 import { computed } from 'vue'
 import { useRouter } from 'vue-router'
 import { useAuth } from '../../composables/useAuth.js'
 import { useStatus } from '../../composables/useStatus.js'
-import { useTheme } from '../../composables/useTheme.js'
+import { themeToggleLabel, useTheme } from '../../composables/useTheme.js'
 import BrandMark from '../BrandMark.vue'
 import FrameworkVersionButton from './FrameworkVersionButton.vue'
 import NavList from './NavList.vue'
 
 defineProps<{ updateAvailable: boolean }>()
 const emit = defineEmits<{ navigate: []; version: [] }>()
-const { theme, toggle } = useTheme()
+const { mode, theme, nextMode, toggle } = useTheme()
 const { logout } = useAuth()
 const { status } = useStatus()
 const router = useRouter()
+
+const themeLabel = computed(() => themeToggleLabel(mode.value, theme.value, nextMode.value))
 
 const bot = computed(() =>
   !status.value
@@ -31,7 +33,8 @@ function onLogout() {
   void router.replace('/login')
 }
 
-const iconButton = 'flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-fg-muted transition-[background-color,color,transform] duration-(--qb-duration) hover:bg-(--qb-nav-hover) hover:text-fg active:scale-90'
+const iconButton =
+  'flex size-9 shrink-0 cursor-pointer items-center justify-center rounded-md text-fg-muted transition-[background-color,color,transform] duration-(--qb-duration) hover:bg-(--qb-nav-hover) hover:text-fg active:scale-90 pointer-coarse:size-11'
 </script>
 
 <template>
@@ -51,15 +54,16 @@ const iconButton = 'flex size-9 shrink-0 cursor-pointer items-center justify-cen
       <NavList @navigate="emit('navigate')" />
     </div>
     <div class="flex shrink-0 items-center gap-1 px-2 pt-1 pb-2">
-      <RouterLink to="/settings" :title="bot.title" class="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-2 text-xs text-fg-muted hover:text-fg" @click="emit('navigate')">
+      <RouterLink to="/settings" :title="bot.title" class="flex min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-2 text-xs text-fg-muted hover:text-fg pointer-coarse:min-h-11" @click="emit('navigate')">
         <span class="size-2 shrink-0 rounded-full" :class="bot.dot" aria-hidden="true" />
         <span class="truncate">{{ bot.label }}</span>
       </RouterLink>
-      <button type="button" :class="iconButton" :aria-label="theme === 'dark' ? '切换到浅色' : '切换到深色'" @click="toggle">
-        <Sun v-if="theme === 'dark'" class="size-4" aria-hidden="true" />
+      <button type="button" :class="iconButton" :aria-label="themeLabel" :title="themeLabel" @click="toggle">
+        <Monitor v-if="mode === 'system'" class="size-4" aria-hidden="true" />
+        <Sun v-else-if="mode === 'light'" class="size-4" aria-hidden="true" />
         <Moon v-else class="size-4" aria-hidden="true" />
       </button>
-      <button type="button" :class="iconButton" aria-label="退出登录" @click="onLogout">
+      <button type="button" :class="iconButton" aria-label="退出登录" title="退出登录" @click="onLogout">
         <LogOut class="size-4" aria-hidden="true" />
       </button>
     </div>

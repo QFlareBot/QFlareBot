@@ -92,9 +92,9 @@ function onPaste(e: ClipboardEvent, i: number) {
 </script>
 
 <template>
-  <div ref="root" class="flex flex-col gap-2">
-    <TransitionGroup name="list" tag="div" class="flex flex-col gap-2">
-      <div v-for="(r, i) in rows" :key="r.key" class="flex items-center gap-1.5">
+  <div ref="root" class="flex flex-col gap-2 pointer-coarse:gap-3">
+    <TransitionGroup name="list" tag="div" class="flex flex-col gap-2 pointer-coarse:gap-3">
+      <div v-for="(r, i) in rows" :key="r.key" class="flex items-center gap-1.5 pointer-coarse:gap-2">
         <QInput
           v-model="r.value"
           :id="i === 0 ? id : undefined"
@@ -108,7 +108,7 @@ function onPaste(e: ClipboardEvent, i: number) {
         />
         <button
           type="button"
-          class="flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-subtle transition-colors duration-(--qb-duration) hover:bg-danger-bg hover:text-danger disabled:pointer-events-none disabled:opacity-0"
+          class="qb-touch flex size-8 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-muted transition-colors duration-(--qb-duration) hover:bg-danger-bg hover:text-danger disabled:pointer-events-none disabled:opacity-0"
           :aria-label="`删除第 ${i + 1} 条`"
           :disabled="rows.length === 1 && !r.value"
           @click="remove(i)"
@@ -120,7 +120,7 @@ function onPaste(e: ClipboardEvent, i: number) {
     <div>
       <button
         type="button"
-        class="inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium text-fg-muted transition-colors duration-(--qb-duration) hover:bg-surface-muted hover:text-fg"
+        class="qb-touch inline-flex h-7 cursor-pointer items-center gap-1 rounded-full px-2.5 text-xs font-medium text-fg-muted transition-colors duration-(--qb-duration) hover:bg-surface-muted hover:text-fg"
         @click="add()"
       >
         <Plus class="size-3.5" aria-hidden="true" />{{ addLabel }}

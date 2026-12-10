@@ -37,6 +37,6 @@ async function close() {
     <span class="mt-4 block h-1 overflow-hidden rounded-full bg-surface-muted" aria-hidden="true">
       <span class="qb-meter block h-full rounded-full bg-accent/60" :style="{ transform: `scaleX(${left / WINDOW_MS})` }" />
     </span>
-    <p class="mt-4 text-xs text-pretty text-fg-subtle">这一页上的地址和账户信息只在这里显示：run 页的 Summary 是公开的，那里不会写它们。</p>
+    <p class="mt-4 text-xs text-pretty text-fg-muted">这一页上的地址和账户信息只在这里显示：run 页的 Summary 是公开的，那里不会写它们。</p>
   </StepCard>
 </template>

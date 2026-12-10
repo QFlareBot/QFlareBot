@@ -340,7 +340,7 @@ function copyWebhook() {
     </PageHeader>
 
     <QCard v-if="status && !status.bot" title="尚未配置机器人" description="填写 AppID 与 AppSecret 后，机器人才能验签和发消息。" class="mb-4">
-      <RouterLink to="/settings"><QButton variant="primary" size="sm">前往设置</QButton></RouterLink>
+      <QButton to="/settings" variant="primary" size="sm">前往设置</QButton>
     </QCard>
 
     <div class="mb-4 grid grid-cols-2 gap-3 md:grid-cols-4">
@@ -371,7 +371,7 @@ function copyWebhook() {
       </StatTile>
     </div>
 
-    <QCard title="回调地址" description="填到 QQ 开放平台 → 开发设置 → 回调配置" class="mb-4">
+    <QCard title="回调地址" description="填到 QQ 开放平台 → 开发设置 → 事件订阅与回调（接入方式选 Webhook）" class="mb-4">
       <p v-if="onWorkersDev" class="text-sm text-fg">
         QQ 开放平台访问不到 <code class="font-mono text-xs">*.workers.dev</code>，回调必须走自定义域名：先到 Cloudflare 后台给这个 Worker 的
         Settings → Domains &amp; Routes 添加一个 Custom Domain，再用新域名打开面板，这里就会显示可以填的回调地址。

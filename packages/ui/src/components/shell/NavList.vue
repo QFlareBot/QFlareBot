@@ -35,7 +35,7 @@ onMounted(() => {
 onBeforeUnmount(() => observer?.disconnect())
 
 const itemClass = (on: boolean) => [
-  'relative flex h-9 items-center gap-2.5 rounded-md px-3 text-sm transition-colors duration-(--qb-duration) ease-(--qb-ease)',
+  'relative flex h-9 items-center gap-2.5 rounded-md px-3 text-sm transition-colors duration-(--qb-duration) ease-(--qb-ease) pointer-coarse:min-h-11',
   on ? 'font-medium text-fg' : 'text-fg-muted hover:bg-(--qb-nav-hover) hover:text-fg',
 ]
 </script>
@@ -61,7 +61,7 @@ const itemClass = (on: boolean) => [
       <component :is="item.icon" class="size-4" aria-hidden="true" />{{ item.label }}
     </RouterLink>
     <template v-if="pluginPages.length">
-      <p class="mt-4 mb-1 px-3 text-xs font-medium text-fg-subtle">插件页面</p>
+      <p class="mt-4 mb-1 px-3 text-xs font-medium text-fg-muted">插件页面</p>
       <RouterLink
         v-for="p in pluginPages"
         :key="p.name"

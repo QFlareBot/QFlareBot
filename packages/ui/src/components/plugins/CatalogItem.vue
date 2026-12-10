@@ -44,15 +44,15 @@ const meta = computed(() => {
     <div class="min-w-0 flex-1">
       <div class="flex flex-wrap items-center gap-x-2 gap-y-1">
         <span class="text-sm font-medium text-fg">{{ plugin.displayName ?? plugin.name }}</span>
-        <span class="font-mono text-xs text-fg-subtle">{{ plugin.name }}{{ plugin.version ? `@${plugin.version}` : '' }}</span>
+        <span class="font-mono text-xs text-fg-muted">{{ plugin.name }}{{ plugin.version ? `@${plugin.version}` : '' }}</span>
         <QBadge v-if="installed?.pending" tone="warning">待上线</QBadge>
         <QBadge v-else-if="installed" tone="success">已安装</QBadge>
         <QBadge v-if="plugin.status === 'error'" tone="warning">目录最近没读到</QBadge>
         <QBadge v-for="t in plugin.tags ?? []" :key="t">{{ t }}</QBadge>
       </div>
       <p v-if="plugin.description" class="mt-1 text-xs text-fg-muted">{{ plugin.description }}</p>
-      <p class="mt-0.5 text-xs text-fg-subtle">{{ meta }}</p>
-      <p v-if="installedFrom" class="mt-0.5 text-xs text-fg-subtle">已装的这份来自 {{ installedFrom }}</p>
+      <p class="mt-0.5 text-xs text-fg-muted">{{ meta }}</p>
+      <p v-if="installedFrom" class="mt-0.5 text-xs text-fg-muted">已装的这份来自 {{ installedFrom }}</p>
       <p v-if="plugin.status === 'error' && plugin.error" class="mt-0.5 text-xs text-warning">{{ plugin.error }}</p>
     </div>
     <div class="flex shrink-0 items-center gap-1">
@@ -61,7 +61,7 @@ const meta = computed(() => {
         :href="`https://github.com/${plugin.repo}`"
         target="_blank"
         rel="noopener"
-        class="flex size-7 items-center justify-center rounded-full text-fg-subtle transition-colors duration-(--qb-duration) hover:bg-surface-muted hover:text-fg"
+        class="flex size-7 items-center justify-center rounded-full text-fg-muted transition-colors duration-(--qb-duration) hover:bg-surface-muted hover:text-fg"
         :aria-label="`${plugin.displayName ?? plugin.name} 的仓库`"
       >
         <ExternalLink class="size-4" aria-hidden="true" />

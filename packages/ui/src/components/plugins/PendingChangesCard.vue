@@ -64,7 +64,7 @@ async function undo(c: PendingChange) {
         <QBadge :tone="changeStatus(c).tone">{{ changeStatus(c).label }}</QBadge>
         <div class="min-w-0 flex-1">
           <p class="text-sm font-medium text-fg">{{ c.title }}</p>
-          <p class="truncate font-mono text-xs text-fg-subtle">{{ c.source }}</p>
+          <p class="truncate font-mono text-xs text-fg-muted">{{ c.source }}</p>
           <p v-if="c.error" class="mt-1 rounded-md bg-danger-bg px-2 py-1 text-xs break-words whitespace-pre-wrap text-danger">{{ c.error }}</p>
         </div>
         <QButton v-if="c.undo" size="sm" :variant="c.kind === 'install' ? 'danger' : 'ghost'" :loading="busy === c.key" @click="undo(c)">

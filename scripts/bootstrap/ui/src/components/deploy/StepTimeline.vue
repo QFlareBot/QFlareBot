@@ -41,7 +41,7 @@ const elapsed = (s: ProgressStep) => formatDuration((s.endedAt ?? serverNow.valu
         <p v-if="s.state === 'run' && SLOW_STEPS[s.name]" class="mt-0.5 text-xs text-fg-muted">{{ SLOW_STEPS[s.name] }}</p>
         <p v-if="s.detail" class="mt-0.5 text-xs break-words" :class="s.state === 'fail' ? 'text-danger' : 'text-warning'">{{ s.detail }}</p>
       </div>
-      <span class="shrink-0 pt-px font-mono text-xs text-fg-subtle tabular-nums">{{ elapsed(s) }}</span>
+      <span class="shrink-0 pt-px font-mono text-xs text-fg-muted tabular-nums">{{ elapsed(s) }}</span>
     </li>
   </TransitionGroup>
 </template>

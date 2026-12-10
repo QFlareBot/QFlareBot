@@ -53,7 +53,7 @@ const needsInput = computed(() => !props.allowKeep || mode.value === 'new')
               :style="{ transform: `scaleX(${Math.min(1, length / min)})` }"
             />
           </span>
-          <span class="text-xs tabular-nums" :class="longEnough ? 'text-success' : 'text-fg-subtle'">{{ longEnough ? '长度够了' : `${length} / ${min}` }}</span>
+          <span class="text-xs tabular-nums" :class="longEnough ? 'text-success' : 'text-fg-muted'">{{ longEnough ? '长度够了' : `${length} / ${min}` }}</span>
         </div>
       </div>
     </QCollapse>

@@ -19,11 +19,16 @@ const bars = { info: 'bg-fg-subtle', success: 'bg-success', warning: 'bg-warning
       <div
         v-for="t in toasts"
         :key="t.id"
-        class="pointer-events-auto relative flex w-full max-w-sm items-start gap-2 overflow-hidden rounded-lg border border-card-border bg-surface py-2.5 pr-2.5 pl-3 text-sm text-fg shadow-overlay"
+        class="pointer-events-auto relative flex w-full max-w-sm items-start gap-2 overflow-hidden rounded-lg border border-card-border bg-surface py-2.5 pr-2.5 pl-3 text-sm text-fg shadow-overlay pointer-coarse:py-3"
       >
         <component :is="icons[t.level]" class="mt-0.5 size-4 shrink-0" :class="tones[t.level]" aria-hidden="true" />
         <span class="min-w-0 flex-1 break-words">{{ t.message }}</span>
-        <button type="button" class="-my-0.5 flex size-6 cursor-pointer items-center justify-center rounded-full text-fg-muted hover:bg-surface-muted hover:text-fg" aria-label="关闭" @click="dismiss(t.id)">
+        <button
+          type="button"
+          class="-my-0.5 flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full text-fg-muted hover:bg-surface-muted hover:text-fg pointer-coarse:-my-3 pointer-coarse:-mr-2.5 pointer-coarse:size-11"
+          aria-label="关闭"
+          @click="dismiss(t.id)"
+        >
           <X class="size-3.5" aria-hidden="true" />
         </button>
         <span
