@@ -33,7 +33,7 @@ import {
   tailLines,
   unresolvedBindings,
 } from './deploy-policy.mjs'
-import { installPluginDependencies, stripAncestorPmFiles } from './plugin-build.mjs'
+import { PLUGIN_WORK_DIR_PREFIX, createPluginWorkDir, installPluginDependencies, stripAncestorPmFiles } from './plugin-build.mjs'
 
 describe('planDependencyInstall', () => {
   const files = (...names) => new Set(['package.json', 'src', ...names])
@@ -186,6 +186,22 @@ describe('插件名与路径校验', () => {
       expect(await readFile(outsideNpmrc, 'utf8')).toBe('outside=true\n')
     } finally {
       await rm(tmp, { recursive: true, force: true })
+    }
+  })
+
+  it('createPluginWorkDir 每次返回系统临时目录下的独立目录，避免并发构建撞车', async () => {
+    const dirA = await createPluginWorkDir()
+    const dirB = await createPluginWorkDir()
+    try {
+      expect(dirA).not.toBe(dirB)
+      const tmpReal = await realpath(os.tmpdir())
+      expect(isPathWithin(tmpReal, await realpath(dirA))).toBe(true)
+      expect(isPathWithin(tmpReal, await realpath(dirB))).toBe(true)
+      expect(path.basename(dirA).startsWith(PLUGIN_WORK_DIR_PREFIX)).toBe(true)
+      expect(path.basename(dirB).startsWith(PLUGIN_WORK_DIR_PREFIX)).toBe(true)
+    } finally {
+      await rm(dirA, { recursive: true, force: true })
+      await rm(dirB, { recursive: true, force: true })
     }
   })
 })
@@ -830,6 +846,23 @@ describe('installPluginDependencies（异步非阻塞与错误处理）', () => 
         const err = await installPluginDependencies(pluginDir, { timeoutMs: 800, retryDelayMs: 10 }).catch((e) => e)
         expect(isTransientBuildError(err)).toBe(true)
         expect(err.message).toContain('安装依赖超时（npm')
+        const attempts = (await readFile(path.join(pluginDir, 'attempts.log'), 'utf8')).trim().split('\n')
+        expect(attempts).toHaveLength(1)
+      },
+      { shebang: '#!/bin/sh' },
+    )
+  })
+
+  it('超时时子进程拉起继承 stdout/stderr 的孙进程也能按进程组及时清理、不挂起', async () => {
+    await withFakeNpm(
+      `printf '1\\n' >> attempts.log\nsleep 10`,
+      async ({ pluginDir }) => {
+        const start = Date.now()
+        const err = await installPluginDependencies(pluginDir, { timeoutMs: 800, retryDelayMs: 10 }).catch((e) => e)
+        const elapsed = Date.now() - start
+        expect(isTransientBuildError(err)).toBe(true)
+        expect(err.message).toContain('安装依赖超时（npm')
+        expect(elapsed).toBeLessThan(4_000)
         const attempts = (await readFile(path.join(pluginDir, 'attempts.log'), 'utf8')).trim().split('\n')
         expect(attempts).toHaveLength(1)
       },

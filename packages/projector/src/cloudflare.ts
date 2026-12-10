@@ -1,30 +1,18 @@
+import {
+  CLOUDFLARE_API_BASE,
+  CloudflareApiError,
+  createCloudflareRequester,
+  type CloudflareApiClientOptions,
+  type CloudflareApiMessage,
+  type CloudflareRequester,
+} from './cfFetch.js'
 import { KEPT_BINDING_TYPES, type Projection, type VersionMetadata } from './types.js'
+
+export { CLOUDFLARE_API_BASE, CloudflareApiError, type CloudflareApiMessage }
 
 interface RawBinding {
   name: string
   type: string
-}
-
-export interface CloudflareApiMessage {
-  code: number
-  message: string
-}
-
-export class CloudflareApiError extends Error {
-  override readonly name = 'CloudflareApiError'
-  constructor(
-    message: string,
-    readonly status: number,
-    readonly errors: CloudflareApiMessage[],
-  ) {
-    super(message)
-  }
-}
-
-interface Envelope<T> {
-  success: boolean
-  errors?: CloudflareApiMessage[]
-  result: T
 }
 
 export interface WorkerVersion {
@@ -43,33 +31,15 @@ export interface WorkerDeployment {
   annotations?: Record<string, string>
 }
 
-export interface CloudflareWorkersApiOptions {
-  accountId: string
-  apiToken: string
-  fetchImpl?: typeof fetch
-  baseUrl?: string
-  /** 单次请求默认超时，默认 30000ms（调用方传入 signal 时以其为准） */
-  timeoutMs?: number
-}
+export type CloudflareWorkersApiOptions = CloudflareApiClientOptions
 
-export const CLOUDFLARE_API_BASE = 'https://api.cloudflare.com/client/v4'
 export const MODULE_CONTENT_TYPE = 'application/javascript+module'
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 
 export class CloudflareWorkersApi {
-  readonly #accountId: string
-  readonly #token: string
-  readonly #fetch: typeof fetch
-  readonly #baseUrl: string
+  readonly #request: CloudflareRequester
 
   constructor(opts: CloudflareWorkersApiOptions) {
-    this.#accountId = opts.accountId
-    this.#token = opts.apiToken
-    // 包一层箭头函数：全局 fetch 以属性形式被 this.#fetch() 调用时 workerd 会抛 Illegal invocation
-    const impl = opts.fetchImpl ?? fetch
-    const timeoutMs = opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
-    this.#fetch = (input, init) => impl(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) })
-    this.#baseUrl = (opts.baseUrl ?? CLOUDFLARE_API_BASE).replace(/\/+$/, '')
+    this.#request = createCloudflareRequester(opts)
   }
 
   async uploadVersion(opts: {
@@ -169,40 +139,5 @@ export class CloudflareWorkersApi {
   /** 版本预览地址：`<versionId 前 8 位>-<scriptName>.<subdomain>.workers.dev` */
   previewUrl(opts: { scriptName: string; versionId: string; subdomain: string }): string {
     return `https://${opts.versionId.slice(0, 8)}-${opts.scriptName}.${opts.subdomain}.workers.dev`
-  }
-
-  async #request<T>(
-    method: 'GET' | 'POST',
-    path: string,
-    init: { body?: FormData; json?: unknown; signal?: AbortSignal } = {},
-  ): Promise<T> {
-    const headers: Record<string, string> = { authorization: `Bearer ${this.#token}` }
-    let body: FormData | string | undefined = init.body
-    if (init.json !== undefined) {
-      headers['content-type'] = 'application/json'
-      body = JSON.stringify(init.json)
-    }
-
-    const url = `${this.#baseUrl}/accounts/${this.#accountId}${path}`
-    const reqInit: RequestInit = body === undefined ? { method, headers } : { method, headers, body }
-    if (init.signal) reqInit.signal = init.signal
-    const res = await this.#fetch(url, reqInit)
-    const text = await res.text()
-
-    let envelope: Envelope<T> | undefined
-    try {
-      envelope = JSON.parse(text) as Envelope<T>
-    } catch {
-      envelope = undefined
-    }
-    if (!envelope || typeof envelope !== 'object') {
-      throw new CloudflareApiError(`Cloudflare API 返回非 JSON 响应（HTTP ${res.status}）：${text.slice(0, 200)}`, res.status, [])
-    }
-    if (!res.ok || envelope.success === false) {
-      const errors = envelope.errors ?? []
-      const detail = errors.map((e) => `[${e.code}] ${e.message}`).join('; ') || `HTTP ${res.status}`
-      throw new CloudflareApiError(`${method} ${path} 失败：${detail}`, res.status, errors)
-    }
-    return envelope.result
   }
 }

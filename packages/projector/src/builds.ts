@@ -1,4 +1,4 @@
-import { CloudflareApiError, type CloudflareApiMessage } from './cloudflare.js'
+import { CloudflareApiError, createCloudflareRequester, type CloudflareRequester } from './cfFetch.js'
 
 /** 构建记录字段按 Builds API 实际返回收录，其余原样留在 raw 里 */
 export interface BuildRecord {
@@ -23,8 +23,6 @@ export interface CloudflareBuildsApiOptions {
   /** 单次请求默认超时，默认 30000ms（调用方传入 signal 时以其为准） */
   timeoutMs?: number
 }
-
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000
 
 /**
  * 构建机上的构建与部署命令。
@@ -103,19 +101,10 @@ export interface TriggerBuildOptions {
  * 文档：https://developers.cloudflare.com/workers/ci-cd/builds/api-reference/
  */
 export class CloudflareBuildsApi {
-  readonly #accountId: string
-  readonly #token: string
-  readonly #fetch: typeof fetch
-  readonly #baseUrl: string
+  readonly #request: CloudflareRequester
 
   constructor(opts: CloudflareBuildsApiOptions) {
-    this.#accountId = opts.accountId
-    this.#token = opts.apiToken
-    // 包一层箭头函数：全局 fetch 以属性形式被 this.#fetch() 调用时 workerd 会抛 Illegal invocation
-    const impl = opts.fetchImpl ?? fetch
-    const timeoutMs = opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
-    this.#fetch = (input, init) => impl(input, { ...init, signal: init?.signal ?? AbortSignal.timeout(timeoutMs) })
-    this.#baseUrl = (opts.baseUrl ?? 'https://api.cloudflare.com/client/v4').replace(/\/+$/, '')
+    this.#request = createCloudflareRequester(opts)
   }
 
   /** 触发一次构建，返回 build_uuid（响应里缺该字段时回退 uuid/id） */
@@ -125,8 +114,7 @@ export class CloudflareBuildsApi {
     const result = await this.#request<Record<string, unknown>>(
       'POST',
       `/builds/triggers/${encodeURIComponent(triggerUuid)}/builds`,
-      body,
-      opts.signal,
+      { json: body, ...(opts.signal ? { signal: opts.signal } : {}) },
     )
     const buildUuid = [result['build_uuid'], result['uuid'], result['id']].find((v): v is string => typeof v === 'string')
     if (!buildUuid) {
@@ -145,8 +133,7 @@ export class CloudflareBuildsApi {
     const result = await this.#request<BuildRecord[] | { items?: BuildRecord[] }>(
       'GET',
       `/builds/workers/${encodeURIComponent(workerTag)}/builds?per_page=${perPage}`,
-      undefined,
-      opts?.signal,
+      opts?.signal ? { signal: opts.signal } : undefined,
     )
     return Array.isArray(result) ? result : (result.items ?? [])
   }
@@ -157,7 +144,11 @@ export class CloudflareBuildsApi {
    * 需要 token 具备 Workers Builds Configuration (Edit)，触发构建用的就是这个权限。
    */
   async updateTrigger(triggerUuid: string, config: TriggerConfig, opts?: { signal?: AbortSignal }): Promise<void> {
-    await this.#request('PATCH', `/builds/triggers/${encodeURIComponent(triggerUuid)}`, config, opts?.signal)
+    await this.#request(
+      'PATCH',
+      `/builds/triggers/${encodeURIComponent(triggerUuid)}`,
+      { json: config, ...(opts?.signal ? { signal: opts.signal } : {}) },
+    )
   }
 
   /** 写 trigger 的构建环境变量（整体合并，未列出的键保持不变） */
@@ -166,7 +157,11 @@ export class CloudflareBuildsApi {
     vars: Record<string, TriggerEnvValue>,
     opts?: { signal?: AbortSignal },
   ): Promise<void> {
-    await this.#request('PATCH', `/builds/triggers/${encodeURIComponent(triggerUuid)}/environment_variables`, vars, opts?.signal)
+    await this.#request(
+      'PATCH',
+      `/builds/triggers/${encodeURIComponent(triggerUuid)}/environment_variables`,
+      { json: vars, ...(opts?.signal ? { signal: opts.signal } : {}) },
+    )
   }
 
   /**
@@ -177,8 +172,7 @@ export class CloudflareBuildsApi {
     const result = await this.#request<Array<{ id?: string; tag?: string }> | { items?: Array<{ id?: string; tag?: string }> }>(
       'GET',
       '/workers/scripts',
-      undefined,
-      opts?.signal,
+      opts?.signal ? { signal: opts.signal } : undefined,
     )
     const items = Array.isArray(result) ? result : (result.items ?? [])
     return items
@@ -192,8 +186,7 @@ export class CloudflareBuildsApi {
     const result = await this.#request<Raw[] | { items?: Raw[] }>(
       'GET',
       `/builds/workers/${encodeURIComponent(workerTag)}/triggers`,
-      undefined,
-      opts?.signal,
+      opts?.signal ? { signal: opts.signal } : undefined,
     )
     const items = Array.isArray(result) ? result : (result.items ?? [])
     const strings = (v: unknown): string[] => (Array.isArray(v) ? v.filter((s): s is string => typeof s === 'string') : [])
@@ -217,31 +210,5 @@ export class CloudflareBuildsApi {
       (t) => !t.branchIncludes.length || productionBranchOf(t) !== null,
     )
     return production?.uuid ?? null
-  }
-
-  async #request<T>(method: 'GET' | 'POST' | 'PATCH', path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
-    const headers: Record<string, string> = { authorization: `Bearer ${this.#token}` }
-    if (body !== undefined) headers['content-type'] = 'application/json'
-    const url = `${this.#baseUrl}/accounts/${this.#accountId}${path}`
-    const reqInit: RequestInit = body === undefined ? { method, headers } : { method, headers, body: JSON.stringify(body) }
-    if (signal) reqInit.signal = signal
-    const res = await this.#fetch(url, reqInit)
-    const text = await res.text()
-
-    let envelope: { success?: boolean; errors?: CloudflareApiMessage[]; result?: T } | undefined
-    try {
-      envelope = JSON.parse(text) as typeof envelope
-    } catch {
-      envelope = undefined
-    }
-    if (!envelope || typeof envelope !== 'object') {
-      throw new CloudflareApiError(`Cloudflare API 返回非 JSON 响应（HTTP ${res.status}）：${text.slice(0, 200)}`, res.status, [])
-    }
-    if (!res.ok || envelope.success === false) {
-      const errors = envelope.errors ?? []
-      const detail = errors.map((e) => `[${e.code}] ${e.message}`).join('; ') || `HTTP ${res.status}`
-      throw new CloudflareApiError(`${method} ${path} 失败：${detail}`, res.status, errors)
-    }
-    return envelope.result as T
   }
 }

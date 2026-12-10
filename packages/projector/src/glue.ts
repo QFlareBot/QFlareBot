@@ -1,6 +1,9 @@
 import type { Manifest } from '@qqbot/sdk'
+import { doExportName } from './doName.js'
 import { projectionId } from './hash.js'
 import type { DeployManifest, DurableObjectExport } from './types.js'
+
+export { doExportName }
 
 /** 与 @qqbot/sdk 的清单校验一致；同时保证模块文件名安全 */
 const PLUGIN_NAME = /^[a-z0-9][a-z0-9-_]{0,63}$/
@@ -11,10 +14,6 @@ export const UI_MODULE = 'ui.js'
 
 export function pluginModulePath(name: string): string {
   return `plugins/${name}.js`
-}
-
-export function doExportName(pluginName: string, className: string): string {
-  return `P_${pluginName.replace(/[^A-Za-z0-9]/g, '_')}_${className}`
 }
 
 export function sortPlugins<T extends { name: string }>(plugins: readonly T[]): T[] {

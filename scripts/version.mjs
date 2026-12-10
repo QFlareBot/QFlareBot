@@ -16,7 +16,9 @@ const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 const packageJsons = [
   'package.json',
-  ...readdirSync(path.join(root, 'packages')).map((d) => `packages/${d}/package.json`),
+  ...readdirSync(path.join(root, 'packages'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => `packages/${d.name}/package.json`),
   'apps/seed/package.json',
 ]
 

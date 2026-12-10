@@ -12,10 +12,14 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js"
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json --emitDeclarationOnly && esbuild src/cli.ts src/index.ts --bundle --platform=node --target=node20 --format=esm --outdir=dist --external:cloudflare:workers --sourcemap --log-level=warning",
+    "build": "rm -rf dist && tsc -p tsconfig.json --emitDeclarationOnly && esbuild src/cli.ts src/index.ts src/runtime.ts --bundle --splitting --platform=node --target=es2022 --format=esm --outdir=dist --external:cloudflare:workers --sourcemap --log-level=warning",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

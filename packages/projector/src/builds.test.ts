@@ -246,4 +246,64 @@ describe('CloudflareBuildsApi 超时与中止信号', () => {
     await api.listScripts({ signal: controller.signal })
     expect(calls[0]!.init.signal).toBe(controller.signal)
   })
+
+  it('不将 fetchImpl 绑定到实例 this、规范化自定义 baseUrl、处理非 JSON 响应', async () => {
+    let seenThis: unknown = Symbol('unset')
+    const urls: string[] = []
+    const fetchImpl = async function (this: unknown, input: string | URL | Request) {
+      seenThis = this
+      urls.push(String(input))
+      return ok([])
+    }
+    const api = new CloudflareBuildsApi({
+      accountId: 'acc123',
+      apiToken: 'tok',
+      baseUrl: 'https://mock.local/v4///',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+    await api.listScripts()
+    expect(seenThis).toBeUndefined()
+    expect(urls[0]).toBe('https://mock.local/v4/accounts/acc123/workers/scripts')
+
+    const { api: badApi } = fakeApi(() => new Response('<html>502</html>', { status: 502 }))
+    const err = (await badApi.listScripts().catch((e: unknown) => e)) as CloudflareApiError
+    expect(err).toBeInstanceOf(CloudflareApiError)
+    expect(err.status).toBe(502)
+    expect(err.errors).toEqual([])
+  })
+})
+
+describe('@qqbot/projector/runtime 纯 Web 标准子路径入口', () => {
+  it('导出运行时所需全部构建 API、常量与 DO 命名函数，并与主入口共享同一类身份', async () => {
+    const [idx, rt] = await Promise.all([import('./index.js'), import('./runtime.js')])
+    expect(rt.CloudflareBuildsApi).toBe(CloudflareBuildsApi)
+    expect(rt.CloudflareApiError).toBe(CloudflareApiError)
+    expect(idx.CloudflareBuildsApi).toBe(rt.CloudflareBuildsApi)
+    expect(idx.CloudflareApiError).toBe(rt.CloudflareApiError)
+    expect(rt.BUILD_COMMAND).toBe(BUILD_COMMAND)
+    expect(rt.DEPLOY_COMMAND).toBe(DEPLOY_COMMAND)
+    expect(rt.BUILD_PATH_EXCLUDES).toBe(BUILD_PATH_EXCLUDES)
+    expect(rt.mergePathExcludes).toBe(mergePathExcludes)
+    expect(rt.productionBranchOf).toBe(productionBranchOf)
+    expect(rt.doExportName('my-plugin', 'Room')).toBe('P_my_plugin_Room')
+  })
+
+  it('runtime 入口及其传递依赖源码不含 node:* / cloudflare:* 导入与 process 引用', async () => {
+    const { readFile } = await import('node:fs/promises')
+    const visited = new Set<string>()
+    const queue = ['runtime.ts']
+    while (queue.length) {
+      const file = queue.pop()!
+      if (visited.has(file)) continue
+      visited.add(file)
+      const source = await readFile(new URL(`./${file}`, import.meta.url), 'utf8')
+      expect(source, `${file} 不应依赖 node:*`).not.toMatch(/\bnode:/)
+      expect(source, `${file} 不应依赖 cloudflare:*`).not.toMatch(/\bcloudflare:/)
+      expect(source, `${file} 不应引用 process`).not.toMatch(/\bprocess\b/)
+      for (const m of source.matchAll(/from\s+['"]\.\/([^'"]+)\.js['"]/g)) {
+        queue.push(`${m[1]}.ts`)
+      }
+    }
+    expect(visited).toEqual(new Set(['runtime.ts', 'builds.ts', 'cfFetch.ts', 'doName.ts']))
+  })
 })

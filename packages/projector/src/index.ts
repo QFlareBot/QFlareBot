@@ -22,6 +22,14 @@ export { ADMIN_LOGIN_RATE_LIMIT_PERIOD } from './types.js'
 export { project, RUNTIME_PACKAGE } from './project.js'
 
 export {
+  buildProject,
+  type RawInstalledPlugin,
+  type RawDeployManifest,
+  type BuildProjectOptions,
+  type BuildProjectResult,
+} from './build.js'
+
+export {
   generateGlue,
   collectDurableObjects,
   assertPluginsValid,

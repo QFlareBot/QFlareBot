@@ -209,4 +209,19 @@ describe('CloudflareWorkersApi 超时与中止信号', () => {
     await api.getWorkersSubdomain({ signal: controller.signal })
     expect(calls[0]!.init.signal).toBe(controller.signal)
   })
+
+  it('不将 fetchImpl 绑定到实例 this（避免 workerd 抛 Illegal invocation）', async () => {
+    let seenThis: unknown = Symbol('unset')
+    const fetchImpl = async function (this: unknown) {
+      seenThis = this
+      return ok({ subdomain: 'acme' })
+    }
+    const api = new CloudflareWorkersApi({
+      accountId: 'acc123',
+      apiToken: 'tok',
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+    })
+    await api.getWorkersSubdomain()
+    expect(seenThis).toBeUndefined()
+  })
 })

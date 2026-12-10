@@ -5,7 +5,7 @@
  *   prepare  拉取构建清单（MANIFEST_URL，或引导传来的 MANIFEST_FILE；拉不到默认硬失败）→ 合并插件集
  *            → git: 源码按 commit 下载到机器人仓库外的临时目录，按插件自己的 lockfile 装依赖（有才装），
  *              在去掉凭证的子进程里打包、抽清单，与声明清单比对（见 plugin-build.mjs）→ 写 manifest.resolved.json
- *            → 调 qqbot-project 生成 dist/ 与 wrangler.generated.jsonc
+ *            → 进程内调 @qqbot/projector 生成 dist/ 与 wrangler.generated.jsonc
  *            有插件构建失败：全部试完，把原因报回 Worker（/admin/build-report）再失败，线上保持上一次成功的版本；
  *            下载源码 / 装依赖的网络问题重试后仍不行的，报成这次构建的整体错误，不记到插件头上
  *   deploy   有 CLOUDFLARE_API_TOKEN 时走 Versions API：上传 → 预览地址健康检查（带 ?plugins=1，
@@ -21,13 +21,12 @@ import { execFile, execFileSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { mkdir, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises'
-import os from 'node:os'
 import path from 'node:path'
 import { pipeline } from 'node:stream/promises'
 import { Readable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
-import { CloudflareWorkersApi, computeIntegrity, deploy, parseJsonc } from '@qqbot/projector'
+import { CloudflareWorkersApi, buildProject, computeIntegrity, deploy, parseJsonc } from '@qqbot/projector'
 import {
   TransientBuildError,
   buildReportUrl,
@@ -51,13 +50,11 @@ import {
   resolveScriptName,
   unresolvedBindings,
 } from './deploy-policy.mjs'
-import { PLUGIN_WORK_DIR, buildPluginIsolated, installPluginDependencies } from './plugin-build.mjs'
+import { buildPluginIsolated, createPluginWorkDir, installPluginDependencies } from './plugin-build.mjs'
 
 const execFileAsync = promisify(execFile)
 const scriptDir = path.dirname(fileURLToPath(import.meta.url))
 const appDir = path.resolve(scriptDir, '..')
-/** git 插件的源码解包在机器人仓库外面：只解析得到插件自己声明的依赖（见 plugin-build.mjs） */
-const BUILD_PLUGINS_DIR = PLUGIN_WORK_DIR
 const RESOLVED_MANIFEST = path.join(appDir, 'manifest.resolved.json')
 /** Workers Builds 注入的本次构建 id：拉清单与回报失败时带上，Worker 据此精确对上账本里那条构建记录 */
 const BUILD_UUID = process.env.WORKERS_CI_BUILD_UUID?.trim() || null
@@ -214,7 +211,7 @@ async function downloadToFile(url, file, label) {
 }
 
 /** 下载 git:<owner>/<repo>@<sha> 的源码 tarball 并解包，返回插件真实目录与解包根目录 */
-async function extractGitSource(name, source) {
+async function extractGitSource(name, source, workDir) {
   if (!isValidPluginName(name)) throw new Error(`非法的插件名：${name}`)
   const match = GIT_SOURCE.exec(source)
   if (!match) throw new Error(`无法解析 git 源码来源：${source}`)
@@ -222,11 +219,11 @@ async function extractGitSource(name, source) {
   if (repo === '.' || repo === '..') throw new Error(`无法解析 git 源码来源：${source}`)
   if (!isValidPluginSubdir(subdir)) throw new Error(`非法的子目录：${subdir}`)
 
-  const dest = path.join(BUILD_PLUGINS_DIR, `${name}-${sha}`)
+  const dest = path.join(workDir, `${name}-${sha}`)
   await rm(dest, { recursive: true, force: true })
   await mkdir(dest, { recursive: true })
 
-  const tgz = path.join(os.tmpdir(), `qqbot-src-${name}-${sha}-${randomUUID()}.tar.gz`)
+  const tgz = path.join(workDir, `qqbot-src-${name}-${sha}-${randomUUID()}.tar.gz`)
   try {
     await downloadToFile(`https://codeload.github.com/${owner}/${repo}/tar.gz/${sha}`, tgz, `${owner}/${repo}@${sha}`)
     await execFileAsync('tar', ['xzf', tgz, '-C', dest])
@@ -272,9 +269,9 @@ function formatSize(bytes) {
  * 构建 git: 来源的插件：装依赖（有才装）→ 子进程里打包并抽清单 → 与声明清单比对。
  * 返回替换后的清单条目，以及体积与依赖（打进构建日志）。
  */
-async function buildGitPlugin(entry) {
+async function buildGitPlugin(entry, workDir) {
   if (!isValidPluginName(entry.name)) throw new Error(`非法的插件名：${entry.name}`)
-  const { pluginDir, extractRoot } = await extractGitSource(entry.name, entry.source)
+  const { pluginDir, extractRoot } = await extractGitSource(entry.name, entry.source, workDir)
   // 声明清单必须在打包**之前**读：打包会往 dist/ 写新抽出的 manifest.json，
   // 先打包再读的话，只提交了 dist/manifest.json 的旧布局就成了自己跟自己比，永远一致
   const declared = await readDeclaredManifest(pluginDir)
@@ -356,90 +353,93 @@ async function prepare() {
     ...remotePlugins.filter((p) => !baseNames.has(p.name)).sort((a, b) => a.name.localeCompare(b.name)),
   ]
 
-  // 上一次构建留下的解包目录（本地反复跑时会攒下来；构建机每次都是新容器）
-  await rm(BUILD_PLUGINS_DIR, { recursive: true, force: true })
-  const results = new Array(merged.length)
-  let nextIndex = 0
-  const workerCount = Math.min(PLUGIN_BUILD_CONCURRENCY, merged.length)
+  // 每次构建独享一份系统临时目录（机器人仓库之外），并发构建互不踩踏；
+  // 投影完成后所有模块已写入 apps/seed/dist/，deployPhase 不再读临时目录，在 finally 中清理干净
+  const workDir = await createPluginWorkDir()
+  try {
+    const results = new Array(merged.length)
+    let nextIndex = 0
+    const workerCount = Math.min(PLUGIN_BUILD_CONCURRENCY, merged.length)
 
-  async function buildWorker() {
-    for (;;) {
-      const index = nextIndex++
-      if (index >= merged.length) return
-      const entry = merged[index]
-      // 出处随清单进投影、再进运行时：面板靠它分清「线上这一份是面板装的还是内置的、钉在哪个 commit」
-      const origin = originOf(entry, overrides)
-      if (!entry.source?.startsWith('git:')) {
-        results[index] = { kind: 'ok', plugin: { ...entry, origin } }
-        continue
-      }
-      console.log(`构建插件 ${entry.name}（${entry.source}）…`)
-      try {
-        const built = await buildGitPlugin(entry)
-        const deps = built.packages.length ? `，依赖：${built.packages.join('、')}` : ''
-        console.log(`构建插件 ${entry.name} 完成，版本 ${built.entry.version}（plugin.js ${formatSize(built.size)}${deps}）`)
-        results[index] = { kind: 'ok', plugin: { ...built.entry, origin } }
-      } catch (err) {
-        // 不在第一个失败处停：每个插件都试一遍、一次报全，面板上才看得出该卸载哪几个
-        console.error(`构建插件 ${entry.name} 失败：${err.message}`)
-        const record = { name: entry.name, source: entry.source, error: err.message }
-        results[index] = { kind: isTransientBuildError(err) ? 'transient' : 'failure', record }
+    async function buildWorker() {
+      for (;;) {
+        const index = nextIndex++
+        if (index >= merged.length) return
+        const entry = merged[index]
+        // 出处随清单进投影、再进运行时：面板靠它分清「线上这一份是面板装的还是内置的、钉在哪个 commit」
+        const origin = originOf(entry, overrides)
+        if (!entry.source?.startsWith('git:')) {
+          results[index] = { kind: 'ok', plugin: { ...entry, origin } }
+          continue
+        }
+        console.log(`构建插件 ${entry.name}（${entry.source}）…`)
+        try {
+          const built = await buildGitPlugin(entry, workDir)
+          const deps = built.packages.length ? `，依赖：${built.packages.join('、')}` : ''
+          console.log(`构建插件 ${entry.name} 完成，版本 ${built.entry.version}（plugin.js ${formatSize(built.size)}${deps}）`)
+          results[index] = { kind: 'ok', plugin: { ...built.entry, origin } }
+        } catch (err) {
+          // 不在第一个失败处停：每个插件都试一遍、一次报全，面板上才看得出该卸载哪几个
+          console.error(`构建插件 ${entry.name} 失败：${err.message}`)
+          const record = { name: entry.name, source: entry.source, error: err.message }
+          results[index] = { kind: isTransientBuildError(err) ? 'transient' : 'failure', record }
+        }
       }
     }
-  }
 
-  await Promise.all(Array.from({ length: workerCount }, () => buildWorker()))
+    await Promise.all(Array.from({ length: workerCount }, () => buildWorker()))
 
-  const plugins = []
-  const failures = []
-  /** 构建环境的网络问题（重试过了仍不行）：与插件无关，不进 failures，见 TransientBuildError */
-  const transient = []
-  for (const item of results) {
-    if (item.kind === 'ok') plugins.push(item.plugin)
-    else if (item.kind === 'transient') transient.push(item.record)
-    else failures.push(item.record)
-  }
-  // 有插件构建失败就不部署：线上保持上一次成功的版本。失败的条目留在 D1 里，由人在面板上卸载或撤销。
-  // 网络问题报成这次构建的整体错误（build-report 的 error），不记到插件条目上——免得面板建议卸载一个没问题的插件
-  if (failures.length > 0 || transient.length > 0) {
-    const overall = transient.length > 0 ? describeTransientFailures(transient) : null
-    const reported = await reportFailure({ phase: 'prepare', failures, ...(overall ? { error: overall } : {}) })
-    const err = new Error(
-      [failures.length > 0 ? describePluginFailures(failures, { reported }) : null, overall].filter(Boolean).join('\n\n'),
-    )
-    reportedErrors.add(err)
-    throw err
-  }
+    const plugins = []
+    const failures = []
+    /** 构建环境的网络问题（重试过了仍不行）：与插件无关，不进 failures，见 TransientBuildError */
+    const transient = []
+    for (const item of results) {
+      if (item.kind === 'ok') plugins.push(item.plugin)
+      else if (item.kind === 'transient') transient.push(item.record)
+      else failures.push(item.record)
+    }
+    // 有插件构建失败就不部署：线上保持上一次成功的版本。失败的条目留在 D1 里，由人在面板上卸载或撤销。
+    // 网络问题报成这次构建的整体错误（build-report 的 error），不记到插件条目上——免得面板建议卸载一个没问题的插件
+    if (failures.length > 0 || transient.length > 0) {
+      const overall = transient.length > 0 ? describeTransientFailures(transient) : null
+      const reported = await reportFailure({ phase: 'prepare', failures, ...(overall ? { error: overall } : {}) })
+      const err = new Error(
+        [failures.length > 0 ? describePluginFailures(failures, { reported }) : null, overall].filter(Boolean).join('\n\n'),
+      )
+      reportedErrors.add(err)
+      throw err
+    }
 
-  // 已卸载插件的 DO 类：随清单一起传下去，投影器据此写 `exports` 墓碑。
-  // 不传的话，卸载带 DO 的插件后部署会被平台以 10064 拒绝
-  // （「新版本不导出某个类，而它的命名空间还在」）。
-  // 拉不到清单的老路径（no-d1 / forced-fallback）没有这份数据，退化成空——那种部署本来也没有 D1 记录。
-  const retiredDoClasses = Array.isArray(remote.retiredDoClasses) ? remote.retiredDoClasses : []
-  const resolved = {
-    core: base.core,
-    ...(base.ui ? { ui: base.ui } : {}),
-    plugins,
-    ...(retiredDoClasses.length ? { retiredDoClasses } : {}),
-  }
-  await writeFile(RESOLVED_MANIFEST, `${JSON.stringify(resolved, null, 2)}\n`)
-  if (retiredDoClasses.length) {
-    console.log(`已卸载插件的 DO 类 ${retiredDoClasses.length} 个，将为它们生成删除墓碑：${retiredDoClasses.map((c) => c.className).join('、')}`)
-  }
+    // 已卸载插件的 DO 类：随清单一起传下去，投影器据此写 `exports` 墓碑。
+    // 不传的话，卸载带 DO 的插件后部署会被平台以 10064 拒绝
+    // （「新版本不导出某个类，而它的命名空间还在」）。
+    // 拉不到清单的老路径（no-d1 / forced-fallback）没有这份数据，退化成空——那种部署本来也没有 D1 记录。
+    const retiredDoClasses = Array.isArray(remote.retiredDoClasses) ? remote.retiredDoClasses : []
+    const resolved = {
+      core: base.core,
+      ...(base.ui ? { ui: base.ui } : {}),
+      plugins,
+      ...(retiredDoClasses.length ? { retiredDoClasses } : {}),
+    }
+    await writeFile(RESOLVED_MANIFEST, `${JSON.stringify(resolved, null, 2)}\n`)
+    if (retiredDoClasses.length) {
+      console.log(`已卸载插件的 DO 类 ${retiredDoClasses.length} 个，将为它们生成删除墓碑：${retiredDoClasses.map((c) => c.className).join('、')}`)
+    }
 
-  // dist 里可能残留上一次构建的插件模块，清掉再投影，deploy 阶段才敢按目录反推模块集
-  await rm(path.join(appDir, 'dist'), { recursive: true, force: true })
-  // package.json 的 bin 指向 dist/cli.js，与入口 dist/index.js 同目录
-  const entryUrl = import.meta.resolve('@qqbot/projector')
-  const cliJs = path.join(path.dirname(fileURLToPath(entryUrl)), 'cli.js')
-  execFileSync(process.execPath, [cliJs, 'build', '--manifest', path.basename(RESOLVED_MANIFEST), '--wrangler', 'wrangler.jsonc', '--out', 'dist'], {
-    cwd: appDir,
-    stdio: 'inherit',
-    env: process.env,
-  })
-
-  const { hash } = JSON.parse(await readFile(path.join(appDir, 'dist', 'projection.json'), 'utf8'))
-  console.log(`清单解析完成，投影哈希 ${hash}`)
+    // dist 里可能残留上一次构建的插件模块，清掉再投影，deploy 阶段才敢按目录反推模块集
+    const outDir = path.join(appDir, 'dist')
+    await rm(outDir, { recursive: true, force: true })
+    const { projection, wranglerOut, warnings } = await buildProject({
+      manifest: resolved,
+      manifestDir: appDir,
+      wranglerPath: path.join(appDir, 'wrangler.jsonc'),
+      outDir,
+    })
+    for (const w of warnings) console.log(`  提醒        ${w}`)
+    console.log(`清单解析完成，投影哈希 ${projection.hash}（插件 ${resolved.plugins.length} 个，wrangler: ${wranglerOut}）`)
+  } finally {
+    await rm(workDir, { recursive: true, force: true })
+  }
 }
 
 async function collectModules(dir, prefix = '') {

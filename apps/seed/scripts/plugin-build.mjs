@@ -36,9 +36,18 @@ const INSTALL_ATTEMPTS = 3
 const MAX_CAPTURE_BYTES = 2 * 1024 * 1024
 /** 超时发送 SIGTERM 后若子进程仍未退出的兜底 SIGKILL 宽限 */
 const FORCE_KILL_GRACE_MS = 5_000
+/** 超时主进程已退出但管道仍被孙进程占用时的收尾宽限 */
+const TIMEOUT_CLOSE_GRACE_MS = 250
 
-/** 解包插件源码的目录：在机器人仓库之外 */
+/** 解包插件源码目录的命名前缀：按次通过 mkdtemp 创建在系统临时目录（机器人仓库之外） */
+export const PLUGIN_WORK_DIR_PREFIX = 'qqbot-build-plugins-'
+/** 兼容旧调用方的默认目录路径；prepare 每次构建使用 createPluginWorkDir() 创建独立临时目录 */
 export const PLUGIN_WORK_DIR = path.join(os.tmpdir(), 'qqbot-build-plugins')
+
+/** 为单次构建创建独立的插件解包临时目录（在机器人仓库之外），调用方应在 finally 中清理 */
+export function createPluginWorkDir() {
+  return mkdtemp(path.join(os.tmpdir(), PLUGIN_WORK_DIR_PREFIX))
+}
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 
@@ -49,25 +58,79 @@ function appendBounded(buf, chunk) {
 
 /**
  * 异步执行子进程（忽略 stdin，管道捕获 stdout/stderr，超时先 SIGTERM 再兜底 SIGKILL）。
+ * 在 POSIX 上以独立进程组（detached）拉起并按进程组发信号，避免孙进程继承 stdout/stderr 管道导致超时永久挂起。
  * 绝不阻塞事件循环，避免并发构建 git 插件时饿死其他 worker 的下载与超时计时器。
  */
 function runSubprocess(command, args, { cwd, env, timeoutMs }) {
   return new Promise((resolve, reject) => {
+    const useProcessGroup = process.platform !== 'win32'
     const child = spawn(command, args, {
       ...(cwd ? { cwd } : {}),
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      ...(useProcessGroup ? { detached: true } : {}),
     })
     let stdout = ''
     let stderr = ''
     let timedOut = false
     let settled = false
+    let exitSignal = null
     let killTimer
     let forceKillTimer
+    let closeGraceTimer
 
     const clearTimers = () => {
       if (killTimer) clearTimeout(killTimer)
       if (forceKillTimer) clearTimeout(forceKillTimer)
+      if (closeGraceTimer) clearTimeout(closeGraceTimer)
+    }
+
+    const killTree = (signal) => {
+      if (useProcessGroup && typeof child.pid === 'number' && child.pid > 0) {
+        try {
+          process.kill(-child.pid, signal)
+          return
+        } catch {
+          // 进程组已不存在或不支持时回退到直接杀子进程
+        }
+      }
+      try {
+        if (child.exitCode === null && child.signalCode === null) child.kill(signal)
+      } catch {
+        // 忽略已退出进程的竞态错误
+      }
+    }
+
+    const makeExitError = (code, signal) => {
+      const err = new Error(
+        timedOut
+          ? `${command} timed out after ${timeoutMs}ms`
+          : `${command} exited with ${code !== null ? `code ${code}` : `signal ${signal}`}`,
+      )
+      err.code = timedOut ? 'ETIMEDOUT' : code
+      err.signal = signal
+      err.stdout = stdout
+      err.stderr = stderr
+      err.timedOut = timedOut
+      return err
+    }
+
+    const forceSettleTimeout = (signal = exitSignal ?? 'SIGKILL') => {
+      if (settled) return
+      settled = true
+      clearTimers()
+      child.stdout?.destroy()
+      child.stderr?.destroy()
+      reject(makeExitError(null, signal))
+    }
+
+    const scheduleCloseGrace = (signal) => {
+      if (closeGraceTimer || settled) return
+      closeGraceTimer = setTimeout(() => {
+        killTree('SIGKILL')
+        forceSettleTimeout(signal ?? exitSignal ?? 'SIGTERM')
+      }, TIMEOUT_CLOSE_GRACE_MS)
+      closeGraceTimer.unref()
     }
 
     child.stdout.setEncoding('utf8')
@@ -82,18 +145,29 @@ function runSubprocess(command, args, { cwd, env, timeoutMs }) {
     if (timeoutMs > 0) {
       killTimer = setTimeout(() => {
         timedOut = true
-        child.kill('SIGTERM')
+        killTree('SIGTERM')
+        if (child.exitCode !== null || child.signalCode !== null) {
+          scheduleCloseGrace(exitSignal ?? child.signalCode)
+        }
         forceKillTimer = setTimeout(() => {
-          if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+          killTree('SIGKILL')
+          forceSettleTimeout('SIGKILL')
         }, FORCE_KILL_GRACE_MS)
         forceKillTimer.unref()
       }, timeoutMs)
     }
 
+    child.once('exit', (_code, signal) => {
+      exitSignal = signal
+      if (timedOut && !settled) scheduleCloseGrace(signal)
+    })
+
     child.once('error', (err) => {
       if (settled) return
       settled = true
       clearTimers()
+      child.stdout?.destroy()
+      child.stderr?.destroy()
       err.stdout = stdout
       err.stderr = stderr
       err.timedOut = timedOut
@@ -108,17 +182,7 @@ function runSubprocess(command, args, { cwd, env, timeoutMs }) {
         resolve({ stdout, stderr })
         return
       }
-      const err = new Error(
-        timedOut
-          ? `${command} timed out after ${timeoutMs}ms`
-          : `${command} exited with ${code !== null ? `code ${code}` : `signal ${signal}`}`,
-      )
-      err.code = timedOut ? 'ETIMEDOUT' : code
-      err.signal = signal
-      err.stdout = stdout
-      err.stderr = stderr
-      err.timedOut = timedOut
-      reject(err)
+      reject(makeExitError(code, signal))
     })
   })
 }
@@ -153,11 +217,13 @@ export async function stripAncestorPmFiles(pluginDir, extractRoot) {
 async function resolveExtractRoot(pluginDir, extractRoot) {
   if (extractRoot) return extractRoot
   try {
-    const workReal = await realpath(PLUGIN_WORK_DIR)
     const pluginReal = await realpath(pluginDir)
-    if (!isPathWithin(workReal, pluginReal) || pluginReal === workReal) return null
-    const [firstSegment] = path.relative(workReal, pluginReal).split(path.sep)
-    return firstSegment ? path.join(workReal, firstSegment) : null
+    const tmpReal = await realpath(os.tmpdir())
+    if (!isPathWithin(tmpReal, pluginReal) || pluginReal === tmpReal) return null
+    const [workSeg, extractSeg] = path.relative(tmpReal, pluginReal).split(path.sep)
+    if (!workSeg || !extractSeg) return null
+    if (workSeg !== 'qqbot-build-plugins' && !workSeg.startsWith(PLUGIN_WORK_DIR_PREFIX)) return null
+    return path.join(tmpReal, workSeg, extractSeg)
   } catch {
     return null
   }
