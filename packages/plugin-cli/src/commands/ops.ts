@@ -51,31 +51,128 @@ const healthzCommand: RemoteCommandDef = {
 
 const statusCommand: RemoteCommandDef = {
   name: 'status',
-  options: { ...COMMON_OPTIONS },
-  help: '用法：qqbot-plugin status [--json]',
+  options: {
+    ...COMMON_OPTIONS,
+    compact: { type: 'boolean' },
+    plugin: { type: 'string' },
+  },
+  help: `用法：qqbot-plugin status [选项]
+  --compact          JSON 输出时裁剪插件 configSchema/commands/config 与 D1 清单 manifest 等冗余字段，仅保留摘要
+  --plugin <名称>    仅查看指定插件的运行状态与 D1 清单对照（可与 --compact 组合）`,
   async run(ctx) {
+    if (ctx.positionals.length > 0) {
+      throw new Error('status 不接受位置参数；查询单个插件请使用 --plugin <插件名>')
+    }
+    let pluginFilter: string | undefined
+    if (typeof ctx.values['plugin'] === 'string') {
+      pluginFilter = ctx.values['plugin'].trim()
+      if (!pluginFilter) throw new Error('--plugin 不能为空')
+    }
+    const compact = ctx.values['compact'] === true
+
     const status = await ctx.client.status()
     let managed: ManagedPluginsResponse | null = null
+    let managedForbidden = false
     try {
       managed = await ctx.client.managedPlugins()
     } catch (err) {
-      if (!(err instanceof RemoteApiError && (err.status === 403 || err.status === 503))) throw err
+      if (err instanceof RemoteApiError && err.status === 403) {
+        managedForbidden = true
+      } else if (!(err instanceof RemoteApiError && err.status === 503)) {
+        throw err
+      }
     }
+
+    let plugins = status.plugins
+    let filteredManaged = managed
+    if (pluginFilter !== undefined) {
+      plugins = status.plugins.filter((p) => p.name === pluginFilter)
+      if (managed) {
+        filteredManaged = {
+          ...managed,
+          plugins: managed.plugins.filter((p) => p.name === pluginFilter),
+          removing: managed.removing.filter((p) => p.name === pluginFilter),
+        }
+      }
+      const matchedManaged =
+        (filteredManaged?.plugins.length ?? 0) > 0 || (filteredManaged?.removing.length ?? 0) > 0
+      if (plugins.length === 0 && !matchedManaged) {
+        throw new Error(
+          managedForbidden
+            ? `插件不存在：${pluginFilter}（当前令牌无权读取 D1 清单，未能检查未上线插件）`
+            : `插件不存在：${pluginFilter}`,
+        )
+      }
+    }
+
     if (ctx.jsonMode) {
-      ctx.emitJson({ status, ...(managed ? { managed } : {}) })
+      const outPlugins = compact
+        ? plugins.map((p) => ({
+            name: p.name,
+            version: p.version,
+            enabled: p.enabled,
+            priority: p.priority,
+            error: p.error,
+            ...(typeof p.installed === 'boolean' ? { installed: p.installed } : {}),
+            ...(p.removing ? { removing: true } : {}),
+            ...(p.origin ? { origin: p.origin } : {}),
+          }))
+        : plugins
+      const outManaged =
+        filteredManaged && compact
+          ? {
+              ...filteredManaged,
+              plugins: filteredManaged.plugins.map((m) => ({
+                name: m.name,
+                version: m.version,
+                source: m.source,
+                state: m.state,
+                buildError: m.buildError,
+                live: m.live,
+              })),
+            }
+          : filteredManaged
+      ctx.emitJson({
+        status: { ...status, plugins: outPlugins },
+        ...(outManaged ? { managed: outManaged } : {}),
+      })
       return 0
     }
+
+    if (pluginFilter !== undefined) {
+      if (plugins.length > 0) {
+        for (const p of plugins) {
+          ctx.log(
+            `插件：${p.name}@${p.version} [${p.enabled ? '启用' : '停用'}]  优先级：${p.priority}${p.removing ? '  [待卸载]' : ''}${p.error ? ` ⚠ ${p.error}` : ''}`,
+          )
+        }
+      } else if (filteredManaged && filteredManaged.removing.length > 0) {
+        ctx.log(`插件：${pluginFilter} [已不在运行列表]`)
+      } else {
+        ctx.log(`插件：${pluginFilter} [未上线]`)
+      }
+      if (filteredManaged) {
+        for (const m of filteredManaged.plugins) {
+          ctx.log(`D1 清单：${m.name}@${m.version} [${m.state}]  来源：${m.source}${m.buildError ? ` ⚠ ${m.buildError}` : ''}`)
+        }
+        for (const r of filteredManaged.removing) {
+          ctx.log(`D1 清单：${r.name}@${r.version} [待移除]  来源：${r.source}`)
+        }
+      }
+      return 0
+    }
+
     ctx.log(`运行时：v${status.runtime}  安全模式：${status.snapshot?.safeMode ? '开' : '关'}`)
     ctx.log(`机器人：${status.bot ? `${status.bot.name || status.bot.appId} (${status.bot.appId})` : '未配置'}`)
-    ctx.log(`已加载插件（${status.plugins.length}）：`)
-    for (const p of status.plugins) {
+    ctx.log(`已加载插件（${plugins.length}）：`)
+    for (const p of plugins) {
       ctx.log(`  - ${p.name}@${p.version} [${p.enabled ? '启用' : '停用'}]${p.error ? ` ⚠ ${p.error}` : ''}`)
     }
-    if (managed) {
-      const pending = managed.plugins.filter((p) => p.state !== 'deployed' || p.buildError)
-      if (managed.building || pending.length > 0) {
+    if (filteredManaged) {
+      const pending = filteredManaged.plugins.filter((p) => p.state !== 'deployed' || p.buildError)
+      if (filteredManaged.building || pending.length > 0) {
         ctx.log(
-          `D1 清单对照（同步：${managed.inSync === null ? '未知' : managed.inSync ? '一致' : '待构建'}${managed.building ? '，构建中' : ''}）：`,
+          `D1 清单对照（同步：${filteredManaged.inSync === null ? '未知' : filteredManaged.inSync ? '一致' : '待构建'}${filteredManaged.building ? '，构建中' : ''}）：`,
         )
         for (const p of pending) {
           ctx.log(`  - ${p.name} [${p.state}]${p.buildError ? ` ⚠ ${p.buildError}` : ''}`)

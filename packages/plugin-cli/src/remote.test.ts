@@ -99,6 +99,8 @@ describe('Git 远端解析与命令行标志扫描', () => {
     expect(hasJsonFlag(['status', '--json'])).toBe(true)
     expect(hasJsonFlag(['--json', 'status'])).toBe(true)
     expect(hasJsonFlag(['--profile', '--json', 'status'])).toBe(false)
+    expect(hasJsonFlag(['status', '--plugin', '--json'])).toBe(false)
+    expect(hasJsonFlag(['status', '--plugin', 'hello', '--json'])).toBe(true)
     expect(hasJsonFlag(['debug', '--', '--json'])).toBe(false)
     expect(hasJsonFlag(['settings', '--deny-reply', '--json'])).toBe(false)
   })
@@ -605,6 +607,253 @@ describe('调试与运维 CLI 命令（debug / cron / tool / route / plugin / st
 
     expect(await runRemoteCommand('logs', [], io)).toBe(1)
     expect(err.join('\n')).toContain('Workers Logs 不可用：未配置 CF_LOGS_TOKEN')
+  })
+
+  function makeStatusMock(managedOverride?: () => { status?: number; body: unknown }) {
+    return mockFetch((req) => {
+      if (req.url.endsWith('/admin/status')) {
+        return {
+          body: {
+            ok: true,
+            runtime: '0.9.1',
+            projection: 'p1',
+            snapshot: { revision: 4, safeMode: false },
+            bot: { appId: '100', name: 'Bot' },
+            stats: { dispatched: 12 },
+            services: [],
+            plugins: [
+              {
+                name: 'hello',
+                version: '1.2.0',
+                enabled: true,
+                priority: 10,
+                groups: null,
+                config: { secret: '__qflare_secret__:set' },
+                defaultConfig: { greeting: 'hi' },
+                configSchema: { type: 'object', properties: { greeting: { type: 'string' } } },
+                commands: [{ name: 'hi', description: 'greet' }],
+                events: ['qq.group.message'],
+                buttons: ['ok'],
+                cron: [{ name: 'daily', schedule: '0 0 * * *' }],
+                routes: [{ method: 'GET', path: '/ping' }],
+                ui: { entry: 'index.html' },
+                installed: true,
+                removing: false,
+                origin: { from: 'd1', source: 'git:me/hello@abc' },
+                error: null,
+              },
+              {
+                name: 'plain',
+                version: '0.1.0',
+                enabled: false,
+                priority: 0,
+                groups: null,
+                config: {},
+                installed: false,
+                removing: false,
+                origin: null,
+                error: 'boot failed',
+              },
+              {
+                name: 'old-plugin',
+                version: '0.1.0',
+                enabled: true,
+                priority: 0,
+                groups: null,
+                config: {},
+                installed: true,
+                removing: true,
+                origin: { from: 'd1', source: 'git:me/old@000' },
+                error: null,
+              },
+            ],
+          },
+        }
+      }
+      if (req.url.endsWith('/admin/manifest/plugins')) {
+        if (managedOverride) return managedOverride()
+        return {
+          body: {
+            ok: true,
+            hash: 'h2',
+            liveHash: 'h1',
+            inSync: false,
+            building: true,
+            plugins: [
+              {
+                name: 'hello',
+                version: '1.2.0',
+                source: 'git:me/hello@abc',
+                state: 'deployed',
+                buildError: null,
+                live: { version: '1.2.0', source: 'git:me/hello@abc', from: 'd1' },
+                manifest: { name: 'hello', description: 'big manifest', commands: [{ name: 'hi' }], permissions: ['kv'] },
+                lastRecord: { id: 'r1', status: 'ok', ts: 1_700_000_000_000 },
+                addedAt: 1_700_000_000_000,
+                updatedAt: 1_700_000_100_000,
+              },
+              {
+                name: 'pending-plugin',
+                version: '0.2.0',
+                source: 'git:me/pending@222',
+                state: 'not_deployed',
+                buildError: 'build queued',
+                live: null,
+                manifest: { name: 'pending-plugin', commands: [] },
+                lastRecord: { id: 'r2', status: 'building', ts: 1_700_000_200_000 },
+              },
+            ],
+            removing: [
+              { name: 'old-plugin', version: '0.1.0', source: 'git:me/old@000' },
+              { name: 'gone-plugin', version: '0.0.9', source: 'git:me/gone@999' },
+            ],
+          },
+        }
+      }
+      return { status: 404, body: { ok: false, error: 'Not Found' } }
+    })
+  }
+
+  it('status --compact 与 --plugin JSON 裁剪/过滤：同时裁剪 status.plugins 与 managed.plugins 冗余字段并支持正交组合', async () => {
+    const { fetchImpl } = makeStatusMock()
+    const client = new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl })
+
+    // 1. --compact --json：裁剪 status.plugins 大字段、省略 origin:null/removing:false，并裁剪 managed.plugins 的 manifest/lastRecord
+    const rCompact = makeIO(client)
+    expect(await runRemoteCommand('status', ['--compact', '--json'], rCompact.io)).toBe(0)
+    const compactPayload = JSON.parse(rCompact.out.join('\n'))
+    expect(compactPayload.status.plugins).toEqual([
+      {
+        name: 'hello',
+        version: '1.2.0',
+        enabled: true,
+        priority: 10,
+        error: null,
+        installed: true,
+        origin: { from: 'd1', source: 'git:me/hello@abc' },
+      },
+      {
+        name: 'plain',
+        version: '0.1.0',
+        enabled: false,
+        priority: 0,
+        error: 'boot failed',
+        installed: false,
+      },
+      {
+        name: 'old-plugin',
+        version: '0.1.0',
+        enabled: true,
+        priority: 0,
+        error: null,
+        installed: true,
+        removing: true,
+        origin: { from: 'd1', source: 'git:me/old@000' },
+      },
+    ])
+    for (const key of ['configSchema', 'commands', 'events', 'buttons', 'cron', 'routes', 'config', 'defaultConfig', 'ui']) {
+      expect(compactPayload.status.plugins[0]).not.toHaveProperty(key)
+    }
+    expect(compactPayload.managed.plugins[0]).toEqual({
+      name: 'hello',
+      version: '1.2.0',
+      source: 'git:me/hello@abc',
+      state: 'deployed',
+      buildError: null,
+      live: { version: '1.2.0', source: 'git:me/hello@abc', from: 'd1' },
+    })
+    for (const key of ['manifest', 'lastRecord', 'addedAt', 'updatedAt']) {
+      expect(compactPayload.managed.plugins[0]).not.toHaveProperty(key)
+    }
+
+    // 2. --plugin hello --json 保留完整字段（含 managed.plugins.manifest）；叠加 --compact 时双向裁剪
+    const rFull = makeIO(client)
+    expect(await runRemoteCommand('status', ['--plugin', 'hello', '--json'], rFull.io)).toBe(0)
+    const fullPayload = JSON.parse(rFull.out.join('\n'))
+    expect(fullPayload.status.plugins).toHaveLength(1)
+    expect(fullPayload.status.plugins[0]).toMatchObject({ name: 'hello', configSchema: { type: 'object' }, buttons: ['ok'] })
+    expect(fullPayload.managed.plugins[0]).toHaveProperty('manifest')
+    expect(fullPayload.managed.removing).toEqual([])
+
+    const rCombo = makeIO(client)
+    expect(await runRemoteCommand('status', ['--plugin', 'hello', '--compact', '--json'], rCombo.io)).toBe(0)
+    const comboPayload = JSON.parse(rCombo.out.join('\n'))
+    expect(comboPayload.status.plugins).toHaveLength(1)
+    expect(comboPayload.status.plugins[0]).not.toHaveProperty('configSchema')
+    expect(comboPayload.managed.plugins[0]).not.toHaveProperty('manifest')
+
+    // 3. 仅在 managed.plugins 或 managed.removing 中存在的插件允许正常返回
+    const rPending = makeIO(client)
+    expect(await runRemoteCommand('status', ['--plugin', 'pending-plugin', '--json'], rPending.io)).toBe(0)
+    expect(JSON.parse(rPending.out.join('\n'))).toMatchObject({
+      status: { plugins: [] },
+      managed: { plugins: [{ name: 'pending-plugin', state: 'not_deployed' }], removing: [] },
+    })
+  })
+
+  it('status --plugin 在 managedPlugins 返回 403 / 503 / 500 时分别给权限提示、降级或向上抛错', async () => {
+    const client403 = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: makeStatusMock(() => ({ status: 403, body: { ok: false, error: '无 plugins:read' } })).fetchImpl,
+    })
+    const rHit = makeIO(client403)
+    expect(await runRemoteCommand('status', ['--plugin', 'hello', '--json'], rHit.io)).toBe(0)
+    expect(JSON.parse(rHit.out.join('\n'))).not.toHaveProperty('managed')
+    await expect(runRemoteCommand('status', ['--plugin', 'pending-plugin'], makeIO(client403).io)).rejects.toThrow(
+      /当前令牌无权读取 D1 清单/,
+    )
+
+    const client503 = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: makeStatusMock(() => ({ status: 503, body: { ok: false, error: '未绑定 D1' } })).fetchImpl,
+    })
+    const err503 = await runRemoteCommand('status', ['--plugin', 'missing'], makeIO(client503).io).catch((e: unknown) => e)
+    expect(err503).toBeInstanceOf(Error)
+    expect((err503 as Error).message).toBe('插件不存在：missing')
+
+    const client500 = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: makeStatusMock(() => ({ status: 500, body: { ok: false, error: 'D1 内部故障' } })).fetchImpl,
+    })
+    await expect(runRemoteCommand('status', ['--plugin', 'hello'], makeIO(client500).io)).rejects.toMatchObject({
+      name: 'RemoteApiError',
+      status: 500,
+    })
+  })
+
+  it('status --plugin 文本模式区分已加载/待卸载/未上线/已不在运行列表，且空串与位置参数 fail-fast 不发请求', async () => {
+    const { calls, fetchImpl } = makeStatusMock()
+    const client = new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl })
+
+    // 位置参数与空 --plugin 立即失败且 0 网络请求
+    await expect(runRemoteCommand('status', ['hello'], makeIO(client).io)).rejects.toThrow(/不接受位置参数/)
+    await expect(runRemoteCommand('status', ['--plugin', '   '], makeIO(client).io)).rejects.toThrow(/--plugin 不能为空/)
+    expect(calls).toHaveLength(0)
+
+    // 1. 同时在 status.plugins(removing: true) 与 managed.removing：输出 [待卸载] 与 [待移除]
+    const rRemoving = makeIO(client)
+    expect(await runRemoteCommand('status', ['--plugin', 'old-plugin'], rRemoving.io)).toBe(0)
+    const removingText = rRemoving.out.join('\n')
+    expect(removingText).toContain('old-plugin@0.1.0 [启用]')
+    expect(removingText).toContain('[待卸载]')
+    expect(removingText).toContain('D1 清单：old-plugin@0.1.0 [待移除]')
+    expect(removingText).not.toContain('hello')
+    expect(removingText).not.toContain('运行时：')
+
+    // 2. 仅在 managed.removing：输出 [已不在运行列表] 而非 [未上线]
+    const rGone = makeIO(client)
+    expect(await runRemoteCommand('status', ['--plugin', 'gone-plugin'], rGone.io)).toBe(0)
+    expect(rGone.out.join('\n')).toContain('插件：gone-plugin [已不在运行列表]')
+    expect(rGone.out.join('\n')).toContain('D1 清单：gone-plugin@0.0.9 [待移除]')
+
+    // 3. 仅在 managed.plugins：输出 [未上线]
+    const rPending = makeIO(client)
+    expect(await runRemoteCommand('status', ['--plugin', 'pending-plugin'], rPending.io)).toBe(0)
+    expect(rPending.out.join('\n')).toContain('插件：pending-plugin [未上线]')
+    expect(rPending.out.join('\n')).toContain('D1 清单：pending-plugin@0.2.0 [not_deployed]')
   })
 })
 

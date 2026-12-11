@@ -24,7 +24,7 @@ const USAGE = `用法：qqbot-plugin <命令> [选项]
 远程调试与管理命令（自动读取本地已保存凭据，亦可用 --profile / --url / --token 或环境变量覆盖）：
   whoami                     检查当前令牌身份与权限范围
   healthz [--plugins]        检查 /healthz（带 --plugins 校验全部插件求值加载）
-  status                     查看运行时状态、插件与 D1 清单对照
+  status                     查看运行时状态、插件与 D1 清单对照（--compact、--plugin <name>）
   install [source]           安装或预检插件（支持 owner/repo、GitHub URL、"."、--dry-run、--wait）
   update <name>              检查或更新已装插件（--check、--wait）
   uninstall <name>           卸载插件（--purge、--wait）

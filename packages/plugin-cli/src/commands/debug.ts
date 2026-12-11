@@ -151,7 +151,7 @@ const cronCommand: RemoteCommandDef = {
   },
   help: `用法：qqbot-plugin cron <插件名> [任务名] [选项]
   --all              依次执行该插件全部定时任务
-  --at <ISO|毫秒>    模拟触发时间
+  --at <ISO|毫秒>    模拟触发时间（默认当前时间；线上环境切勿传未来时间）
   --force            安全模式或插件禁用时强制调试`,
   async run(ctx) {
     const plugin = ctx.positionals[0]

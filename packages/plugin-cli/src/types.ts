@@ -125,14 +125,22 @@ export interface StatusPluginInfo {
   groups: unknown
   config: unknown
   error: string | null
+  installed?: boolean
+  removing?: boolean
+  origin?: { from: 'd1' | 'repo'; source: string } | null
+  [key: string]: unknown
 }
 
 export interface StatusResponse {
   ok: true
   runtime: string
+  projection?: string | null
   snapshot: { revision?: number; safeMode?: boolean; [key: string]: unknown }
   bot: { appId?: string; name?: string } | null
+  stats?: unknown
+  services?: unknown
   plugins: StatusPluginInfo[]
+  [key: string]: unknown
 }
 
 export interface ManagedPluginEntry {
@@ -142,6 +150,11 @@ export interface ManagedPluginEntry {
   state: 'deployed' | 'differs' | 'not_deployed'
   buildError: string | null
   live: { version: string; source: string | null; from: string | null } | null
+  manifest?: unknown
+  lastRecord?: unknown
+  addedAt?: number
+  updatedAt?: number
+  [key: string]: unknown
 }
 
 export interface ManagedPluginsResponse {

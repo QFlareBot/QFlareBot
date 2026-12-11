@@ -35,7 +35,7 @@ description: >-
 - **按次覆盖与环境变量**（全局选项放命令前后均可；优先级：`--flag` > 环境变量 > 已保存 profile）：
   ```bash
   # 单次切换已保存 profile（不存在直接报错，不静默降级）
-  qqbot-plugin status --profile staging --json
+  qqbot-plugin status --profile staging --compact --json
   export QFLAREBOT_PROFILE="staging"
 
   # 临时覆盖地址或令牌（若地址与已保存 profile 不同，CLI 禁止跨主机复用旧令牌）
@@ -57,8 +57,10 @@ description: >-
 ```bash
 qqbot-plugin whoami --json
 qqbot-plugin healthz --plugins --json
-qqbot-plugin status --json
+qqbot-plugin status --compact --json
 ```
+
+> 默认优先加 `--compact`：完整 `status --json` 会带上全部插件的 `configSchema` / `commands` 等完整定义，插件较多时体积可达百 KB 以上。需查看单个插件的完整配置与详情时，使用 `qqbot-plugin status --plugin <name> --json`。
 
 若提示缺少地址/令牌、`401` 或缺少所需 scope，请让用户在面板 **设置 → 安全 → API 令牌** 签发含对应权限（通常为 `debug`、`plugins:read`、`plugins:write`、`logs:read`）的令牌，并直接复制弹窗内的 `qqbot-plugin login ...` 命令运行一次（不要要求或回显主密钥 `ADMIN_TOKEN`）。
 
@@ -87,9 +89,11 @@ qqbot-plugin debug --interaction menu --button menu_1 --scene c2c --json
 ### B. 手动触发 Cron、直接调用 Tool 与测试插件路由
 
 ```bash
-# 手动触发定时任务（干跑）
-qqbot-plugin cron <plugin> [job] --at 2026-12-12T08:00:00Z --json
+# 手动触发定时任务（干跑，默认按当前时间触发）
+qqbot-plugin cron <plugin> [job] --json
 qqbot-plugin cron <plugin> --all --force --json
+# 指定模拟触发时间（仅用于本地或确认无时间游标的插件；线上环境切勿传未来时间）：
+qqbot-plugin cron <plugin> [job] --at 2026-01-01T08:00:00Z --json
 
 # 列出并直接调用插件声明的 tools（本地未配 Bot 凭证也能跑）
 qqbot-plugin tool list --json
@@ -127,7 +131,7 @@ qqbot-plugin storage purge <name> --all --json
 
 ```bash
 # 查看当前配置（writeOnly 密钥以占位符展示）
-qqbot-plugin plugin config <name>
+qqbot-plugin plugin config <name> --json
 
 # 局部修改配置时务必加 --merge（顶层浅合并），避免覆盖未修改字段或清空 writeOnly 密钥；
 # 若改动的是含 writeOnly 密钥的嵌套对象，须在该对象内保留原有密钥占位符
@@ -142,7 +146,7 @@ qqbot-plugin storage --json
 
 ## 4. 安全与并发注意事项
 
-1. **干跑边界**：`debug` / `cron` / `tool call` 会拦截 `session` 回复与 `ctx.api` 调用，但**不会拦截**插件自身的 KV / D1 / R2 存储读写、Durable Object 内部 `this.plugin.api` 主动发消息或 `ctx.email` 真实发信。测试带 DO 或邮件的插件时切勿传入真实群/用户 ID。
+1. **干跑边界**：`debug` / `cron` / `tool call` 会拦截 `session` 回复与 `ctx.api` 调用，但**不会拦截**插件自身的 KV / D1 / R2 存储读写、Durable Object 内部 `this.plugin.api` 主动发消息或 `ctx.email` 真实发信。测试带 DO 或邮件的插件时切勿传入真实群/用户 ID；线上执行 `cron` 切勿传入未来 `--at`，以免写游标/调度表的插件（如 `schedule` / `gamewatch`）把真实 D1 游标推到未来导致线上轮询暂停。
 2. **禁止整包盲覆盖配置**：修改含密钥字段的插件配置时，必须使用 `plugin config <name> <patch> --merge`（注意它是顶层浅合并，修改嵌套对象时仍须保留原有 `writeOnly` 密钥占位符）。
 3. **单 Worker 共享资源**：多 Agent 并发调试同一 Worker 时，各自设置不同的 `QFLAREBOT_DEBUG_TARGET` / `QFLAREBOT_DEBUG_USER`；不要并发执行 `install` / `uninstall` / `logs --live-on|--live-off`。
 4. **不要使用真实发消息接口**：除非用户明确要求，禁止请求 `qq:send` 或调用 `/admin/send`。

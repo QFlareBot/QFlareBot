@@ -68,13 +68,13 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 {
   "plugin": "daily-report",
   "job": "morning",
-  "scheduledAt": "2026-12-12T08:00:00Z",
   "all": false,
   "force": false
 }
 ```
 
 - 插件只有 1 个定时任务时可省略 `job`；有多个时需指定 `job` 或传 `all: true`。
+- 可选传 `scheduledAt`（ISO 字符串或毫秒时间戳，默认当前时间）；**生产环境切勿传入未来的 `scheduledAt`**，以免写时间游标或调度表的插件将真实 D1 游标推到未来导致后续线上轮询暂停。
 - 安全模式开启或插件停用时默认拒绝，传 `force: true` 可强制调试。
 
 ### 直接调用插件工具：`POST /admin/tools/:id/call`
@@ -151,6 +151,8 @@ export QFLAREBOT_DEBUG_USER="dbg-user-1"
 # 校验连接、令牌权限与健康检查
 qqbot-plugin whoami --json
 qqbot-plugin healthz --plugins --json
+qqbot-plugin status --compact --json          # 精简摘要（跳过各插件 configSchema / commands 等大字段）
+qqbot-plugin status --plugin myplugin --json  # 仅查看单个插件完整状态与 D1 清单对照
 qqbot-plugin status
 
 # 安装插件并自动轮询等待 Workers Builds 上线及 /healthz?plugins=1 通过
@@ -165,8 +167,8 @@ qqbot-plugin debug "/admin-cmd" --admin --role owner --json
 qqbot-plugin debug "裸命令" --no-at --quote "被引用的内容"
 qqbot-plugin debug --button confirm --button-data "id=1"
 
-# 手动跑 Cron、直接调用 Tool、调插件路由、局部合并改配置、查日志
-qqbot-plugin cron myplugin morning --at 2026-12-12T08:00:00Z
+# 手动跑 Cron（默认当前时间；生产环境切勿传未来 --at 以免推高真实 D1 游标）、调 Tool、调插件路由、改配置、查日志
+qqbot-plugin cron myplugin morning
 qqbot-plugin tool list
 qqbot-plugin tool call myplugin.query --input '{"q":"test"}' --json
 qqbot-plugin route GET myplugin /api/status --query v=1 --json
