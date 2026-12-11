@@ -15,6 +15,23 @@ export {
   type WaitForBuildResult,
 } from './client.js'
 export {
+  assertValidProfileName,
+  deleteCredentialsFile,
+  isValidProfileName,
+  maskToken,
+  normalizeBaseUrl,
+  PROFILE_NAME_PATTERN,
+  readCredentials,
+  removeCredentialProfile,
+  resolveCredentialsPath,
+  setActiveCredentialProfile,
+  upsertCredentialProfile,
+  writeCredentials,
+  type CredentialProfile,
+  type CredentialsFile,
+  type RemoveProfileResult,
+} from './credentials.js'
+export {
   expectedPluginName,
   extractPluginManifest,
   ManifestValidationError,

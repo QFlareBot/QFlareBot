@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it } from 'vitest'
 import {
   CliCommandError,
   detectLocalGitSourceWithWarnings,
@@ -11,6 +11,7 @@ import {
   RemoteApiError,
   type InstallRecord,
 } from './client.js'
+import { readCredentials, resolveCredentialsPath, upsertCredentialProfile } from './credentials.js'
 import { extractSubcommand, hasJsonFlag, runRemoteCommand } from './remote.js'
 
 interface RecordedReq {
@@ -90,13 +91,14 @@ describe('Git 远端解析与命令行标志扫描', () => {
     expect(parseGitHubRemote('https://gitlab.com/me/my-plugin.git')).toBeNull()
   })
 
-  it('extractSubcommand 支持全局选项前置，hasJsonFlag 忽略 -- 之后及字符串选项值中的 --json', () => {
-    expect(extractSubcommand(['--url', 'https://bot.test', '--json', 'status'])).toEqual({
+  it('extractSubcommand 支持全局选项前置（含 --profile），hasJsonFlag 忽略 -- 之后及字符串选项值中的 --json', () => {
+    expect(extractSubcommand(['--url', 'https://bot.test', '--profile', 'prod', '--json', 'status'])).toEqual({
       command: 'status',
-      rest: ['--url', 'https://bot.test', '--json'],
+      rest: ['--url', 'https://bot.test', '--profile', 'prod', '--json'],
     })
     expect(hasJsonFlag(['status', '--json'])).toBe(true)
     expect(hasJsonFlag(['--json', 'status'])).toBe(true)
+    expect(hasJsonFlag(['--profile', '--json', 'status'])).toBe(false)
     expect(hasJsonFlag(['debug', '--', '--json'])).toBe(false)
     expect(hasJsonFlag(['settings', '--deny-reply', '--json'])).toBe(false)
   })
@@ -603,5 +605,461 @@ describe('调试与运维 CLI 命令（debug / cron / tool / route / plugin / st
 
     expect(await runRemoteCommand('logs', [], io)).toBe(1)
     expect(err.join('\n')).toContain('Workers Logs 不可用：未配置 CF_LOGS_TOKEN')
+  })
+})
+
+describe('本地凭证持久化与认证命令（login / logout / profile）', () => {
+  const tempDirs: string[] = []
+
+  function makeCredEnv(extra: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'qfb-cli-auth-'))
+    tempDirs.push(dir)
+    return { QFLAREBOT_CONFIG_DIR: dir, ...extra }
+  }
+
+  afterEach(() => {
+    while (tempDirs.length > 0) {
+      rmSync(tempDirs.pop()!, { recursive: true, force: true })
+    }
+  })
+
+  it('login 默认先调用 whoami 校验再落盘（0600），文本与 --json 输出均不泄露明文令牌与 CF Secret', async () => {
+    const env = makeCredEnv()
+    const secretToken = 'qfb_super_secret_token_9876543210'
+    const cfSecret = 'cf_access_super_secret_value'
+    const { calls, fetchImpl } = mockFetch(() => ({
+      body: {
+        ok: true,
+        kind: 'api_token',
+        token: {
+          id: 't-1',
+          name: 'Dev Agent',
+          prefix: 'qfb_super_se',
+          scopes: ['debug', 'plugins:read'],
+          expiresAt: null,
+          lastUsedAt: null,
+        },
+      },
+    }))
+
+    const outJson: string[] = []
+    const code = await runRemoteCommand(
+      'login',
+      [
+        '--url',
+        'https://bot.example.com/',
+        '--token',
+        secretToken,
+        '--cf-access-id',
+        'cf-id-1',
+        '--cf-access-secret',
+        cfSecret,
+        '--json',
+      ],
+      { env, fetchImpl, log: (l) => outJson.push(l) },
+    )
+    expect(code).toBe(0)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe('https://bot.example.com/admin/tokens/self')
+    expect(calls[0]!.headers['authorization']).toBe(`Bearer ${secretToken}`)
+    expect(calls[0]!.headers['cf-access-client-secret']).toBe(cfSecret)
+
+    const rawJsonOut = outJson.join('\n')
+    expect(rawJsonOut).not.toContain(secretToken)
+    expect(rawJsonOut).not.toContain(cfSecret)
+    expect(JSON.parse(rawJsonOut)).toMatchObject({
+      ok: true,
+      profile: 'default',
+      url: 'https://bot.example.com',
+      tokenPrefix: 'qfb_super_se…',
+      hasCfAccess: true,
+      verified: true,
+      identity: { kind: 'api_token', name: 'Dev Agent' },
+    })
+
+    const saved = readCredentials(env)
+    expect(saved?.active).toBe('default')
+    expect(saved?.profiles['default']).toMatchObject({
+      url: 'https://bot.example.com',
+      token: secretToken,
+      cfAccessClientId: 'cf-id-1',
+      cfAccessClientSecret: cfSecret,
+    })
+    if (process.platform !== 'win32') {
+      expect(statSync(resolveCredentialsPath(env)).mode & 0o777).toBe(0o600)
+    }
+
+    // 文本输出同样绝不含明文
+    const outText: string[] = []
+    expect(
+      await runRemoteCommand(
+        'login',
+        ['--url', 'https://bot.example.com', '--token', secretToken, '--cf-access-id', 'cf-id-1', '--cf-access-secret', cfSecret],
+        { env, fetchImpl, log: (l) => outText.push(l) },
+      ),
+    ).toBe(0)
+    expect(outText.join('\n')).not.toContain(secretToken)
+    expect(outText.join('\n')).not.toContain(cfSecret)
+    expect(outText.join('\n')).toContain('qfb_super_se…')
+  })
+
+  it('login 校验 401 时不写入凭证文件；--no-verify 跳过网络直接落盘且支持从环境变量回退读取', async () => {
+    const env = makeCredEnv()
+    const { fetchImpl: failFetch } = mockFetch(() => ({ status: 401, body: { ok: false, error: '无效令牌' } }))
+
+    await expect(
+      runRemoteCommand('login', ['--url', 'https://bot.test', '--token', 'qfb_bad_token_123456'], {
+        env,
+        fetchImpl: failFetch,
+      }),
+    ).rejects.toMatchObject({ name: 'RemoteApiError', status: 401 })
+    expect(existsSync(resolveCredentialsPath(env))).toBe(false)
+
+    // --no-verify + 环境变量回退
+    const { calls, fetchImpl: shouldNotCall } = mockFetch(() => ({ body: { ok: true } }))
+    const out: string[] = []
+    const code = await runRemoteCommand('login', ['--no-verify', '--json'], {
+      env: { ...env, QFLAREBOT_URL: 'https://env-bot.test', QFLAREBOT_TOKEN: 'qfb_env_token_12345678', QFLAREBOT_PROFILE: 'ci' },
+      fetchImpl: shouldNotCall,
+      log: (l) => out.push(l),
+    })
+    expect(code).toBe(0)
+    expect(calls).toHaveLength(0)
+    expect(JSON.parse(out.join('\n'))).toMatchObject({
+      ok: true,
+      profile: 'ci',
+      url: 'https://env-bot.test',
+      verified: false,
+    })
+    expect(readCredentials(env)?.profiles['ci']?.token).toBe('qfb_env_token_12345678')
+  })
+
+  it('logout 支持切换 active、删最后一个自动删文件、--all 清空及未登录/不存在提示', async () => {
+    const env = makeCredEnv()
+    const out: string[] = []
+
+    // 未登录时无 --profile 返回 0；显式指定不存在的 --profile 报错
+    expect(await runRemoteCommand('logout', [], { env, log: (l) => out.push(l) })).toBe(0)
+    expect(out.at(-1)).toContain('尚未登录')
+    await expect(runRemoteCommand('logout', ['--profile', 'nope'], { env })).rejects.toThrow(/未找到/)
+
+    upsertCredentialProfile('dev', { url: 'https://dev.test', token: 'qfb_dev_token_12345678', updatedAt: 1 }, env)
+    upsertCredentialProfile('prod', { url: 'https://prod.test', token: 'qfb_prod_token_1234567', updatedAt: 2 }, env)
+
+    // 删除当前激活 prod -> 切换到 dev
+    const outSwitch: string[] = []
+    expect(await runRemoteCommand('logout', ['--json'], { env, log: (l) => outSwitch.push(l) })).toBe(0)
+    expect(JSON.parse(outSwitch.join('\n'))).toMatchObject({ ok: true, removed: 'prod', active: 'dev', fileDeleted: false })
+
+    // 删除最后一个 dev -> 清理整个凭证文件
+    const outLast: string[] = []
+    expect(await runRemoteCommand('logout', [], { env, log: (l) => outLast.push(l) })).toBe(0)
+    expect(existsSync(resolveCredentialsPath(env))).toBe(false)
+    expect(outLast.join('\n')).toContain('删除凭证文件')
+
+    // --all 一次性清空多 profile
+    upsertCredentialProfile('a', { url: 'https://a.test', token: 'qfb_a_token_1234567890', updatedAt: 1 }, env)
+    upsertCredentialProfile('b', { url: 'https://b.test', token: 'qfb_b_token_1234567890', updatedAt: 2 }, env)
+    const outAll: string[] = []
+    expect(await runRemoteCommand('logout', ['--all', '--json'], { env, log: (l) => outAll.push(l) })).toBe(0)
+    expect(JSON.parse(outAll.join('\n'))).toMatchObject({ ok: true, all: true, cleared: true })
+    expect(existsSync(resolveCredentialsPath(env))).toBe(false)
+  })
+
+  it('profile list / use / path 正常工作且绝不回显明文令牌', async () => {
+    const env = makeCredEnv()
+    const secretA = 'qfb_profile_alpha_secret_123456'
+    const secretB = 'qfb_profile_beta_secret_6543210'
+    upsertCredentialProfile('alpha', { url: 'https://alpha.test', token: secretA, updatedAt: 1_700_000_000_000 }, env)
+    upsertCredentialProfile(
+      'beta',
+      { url: 'https://beta.test', token: secretB, cfAccessClientId: 'id', cfAccessClientSecret: 'cf-sec', updatedAt: 1_700_000_001_000 },
+      env,
+    )
+
+    const listOut: string[] = []
+    expect(await runRemoteCommand('profile', ['list', '--json'], { env, log: (l) => listOut.push(l) })).toBe(0)
+    const listText = listOut.join('\n')
+    expect(listText).not.toContain(secretA)
+    expect(listText).not.toContain(secretB)
+    expect(listText).not.toContain('cf-sec')
+    expect(JSON.parse(listText)).toMatchObject({
+      ok: true,
+      active: 'beta',
+      profiles: [
+        { name: 'alpha', active: false, url: 'https://alpha.test', tokenPrefix: 'qfb_profile_…', hasCfAccess: false },
+        { name: 'beta', active: true, url: 'https://beta.test', tokenPrefix: 'qfb_profile_…', hasCfAccess: true },
+      ],
+    })
+
+    const useOut: string[] = []
+    expect(await runRemoteCommand('profile', ['use', 'alpha'], { env, log: (l) => useOut.push(l) })).toBe(0)
+    expect(readCredentials(env)?.active).toBe('alpha')
+    expect(useOut.join('\n')).toContain('alpha')
+    await expect(runRemoteCommand('profile', ['use', 'missing'], { env })).rejects.toThrow(/不存在/)
+
+    const pathOut: string[] = []
+    expect(await runRemoteCommand('profile', ['path'], { env, log: (l) => pathOut.push(l) })).toBe(0)
+    expect(pathOut[0]).toBe(resolveCredentialsPath(env))
+  })
+
+  it('远程命令免参自动读取 active 凭据、支持 --profile / QFLAREBOT_PROFILE 切换并在不存在时报错', async () => {
+    const env = makeCredEnv()
+    upsertCredentialProfile('prod', { url: 'https://prod.test', token: 'qfb_prod_token_12345678', updatedAt: 1 }, env)
+    upsertCredentialProfile('staging', { url: 'https://staging.test', token: 'qfb_stage_token_1234567', updatedAt: 2 }, env)
+
+    const { calls, fetchImpl } = mockFetch((req) => {
+      if (req.url.endsWith('/admin/status')) {
+        return { body: { ok: true, runtime: '0.9.1', snapshot: { revision: 1, safeMode: false }, bot: null, plugins: [] } }
+      }
+      return { status: 403, body: { ok: false, error: 'no scope' } }
+    })
+
+    // 1. 免参走 active (staging)
+    expect(await runRemoteCommand('status', ['--json'], { env, fetchImpl, log: () => {} })).toBe(0)
+    expect(calls[0]!.url).toBe('https://staging.test/admin/status')
+    expect(calls[0]!.headers['authorization']).toBe('Bearer qfb_stage_token_1234567')
+
+    // 2. --profile prod 显式切换
+    expect(await runRemoteCommand('status', ['--profile', 'prod', '--json'], { env, fetchImpl, log: () => {} })).toBe(0)
+    expect(calls.find((c) => c.url === 'https://prod.test/admin/status')?.headers['authorization']).toBe(
+      'Bearer qfb_prod_token_12345678',
+    )
+
+    // 3. QFLAREBOT_PROFILE 环境变量切换
+    const beforeLen = calls.length
+    expect(
+      await runRemoteCommand('status', ['--json'], {
+        env: { ...env, QFLAREBOT_PROFILE: 'prod' },
+        fetchImpl,
+        log: () => {},
+      }),
+    ).toBe(0)
+    expect(calls[beforeLen]!.url).toBe('https://prod.test/admin/status')
+
+    // 4. 指定不存在的 --profile 直接抛错，不静默降级到 active
+    await expect(runRemoteCommand('status', ['--profile', 'nonexistent'], { env, fetchImpl })).rejects.toThrow(/nonexistent/)
+  })
+
+  it('防跨主机串用令牌：--url 或 QFLAREBOT_URL 指向不同主机时绝不复用已保存 token 与 CF Access 密钥', async () => {
+    const env = makeCredEnv()
+    upsertCredentialProfile(
+      'default',
+      {
+        url: 'https://bot-a.test',
+        token: 'qfb_host_a_secret_token_1234',
+        cfAccessClientId: 'cf-a-id',
+        cfAccessClientSecret: 'cf-a-secret',
+        updatedAt: 1,
+      },
+      env,
+    )
+
+    const { calls, fetchImpl } = mockFetch((req) => {
+      if (req.url.endsWith('/healthz')) {
+        return { body: { ok: true, runtime: '0.9.1', projection: null, plugins: 0 } }
+      }
+      if (req.url.endsWith('/admin/status')) {
+        return { body: { ok: true, runtime: '0.9.1', snapshot: { revision: 1, safeMode: false }, bot: null, plugins: [] } }
+      }
+      return { status: 403, body: { ok: false, error: 'no scope' } }
+    })
+
+    // 指向不同主机 bot-b 且未传新 token：直接拒发，不产生任何网络请求
+    await expect(runRemoteCommand('status', ['--url', 'https://bot-b.test'], { env, fetchImpl })).rejects.toThrow(/跨主机/)
+    await expect(
+      runRemoteCommand('status', [], { env: { ...env, QFLAREBOT_URL: 'https://bot-b.test' }, fetchImpl }),
+    ).rejects.toThrow(/跨主机/)
+    expect(calls).toHaveLength(0)
+
+    // 免令牌命令 healthz 指向不同主机 bot-b：不得把 bot-a 的 CF Access 密钥带过去
+    expect(await runRemoteCommand('healthz', ['--url', 'https://bot-b.test', '--json'], { env, fetchImpl, log: () => {} })).toBe(0)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe('https://bot-b.test/healthz')
+    expect(calls[0]!.headers['authorization']).toBeUndefined()
+    expect(calls[0]!.headers['cf-access-client-id']).toBeUndefined()
+    expect(calls[0]!.headers['cf-access-client-secret']).toBeUndefined()
+
+    // 同主机仅尾部斜杠不同时允许正常复用已保存凭据
+    expect(await runRemoteCommand('status', ['--url', 'https://bot-a.test/', '--json'], { env, fetchImpl, log: () => {} })).toBe(0)
+    const statusCall = calls.find((c) => c.url === 'https://bot-a.test/admin/status')
+    expect(statusCall?.headers['authorization']).toBe('Bearer qfb_host_a_secret_token_1234')
+    expect(statusCall?.headers['cf-access-client-id']).toBe('cf-a-id')
+    expect(statusCall?.headers['cf-access-client-secret']).toBe('cf-a-secret')
+  })
+
+  it('login 校验 URL 安全边界（拒绝 user:pass@/?/# 且不回显密码）、半边 CF Access 报错，重登录清除旧 CF Access', async () => {
+    const env = makeCredEnv()
+    const { calls, fetchImpl } = mockFetch(() => ({ body: { ok: true, kind: 'admin' } }))
+
+    const embeddedPass = 'SuperSecretPass999'
+    const authUrlErr = await runRemoteCommand(
+      'login',
+      ['--url', `https://admin:${embeddedPass}@bot.test`, '--token', 'qfb_tok_1234567890'],
+      { env, fetchImpl },
+    ).catch((e: unknown) => e)
+    expect(authUrlErr).toBeInstanceOf(Error)
+    expect((authUrlErr as Error).message).toMatch(/用户名或密码/)
+    expect((authUrlErr as Error).message).not.toContain(embeddedPass)
+
+    await expect(
+      runRemoteCommand('login', ['--url', 'https://bot.test/?a=1', '--token', 'qfb_tok_1234567890'], { env, fetchImpl }),
+    ).rejects.toThrow(/查询参数/)
+
+    await expect(
+      runRemoteCommand('login', ['--url', 'https://bot.test/#frag', '--token', 'qfb_tok_1234567890'], { env, fetchImpl }),
+    ).rejects.toThrow(/锚点/)
+
+    await expect(
+      runRemoteCommand(
+        'login',
+        ['--url', 'https://bot.test', '--token', 'qfb_tok_1234567890', '--cf-access-id', 'only-id', '--no-verify'],
+        { env, fetchImpl },
+      ),
+    ).rejects.toThrow(/同时提供/)
+
+    await expect(
+      runRemoteCommand('login', ['--url', 'https://bot.test', '--token', 'qfb_tok_1234567890', '--no-verify'], {
+        env: { ...env, CF_ACCESS_CLIENT_SECRET: 'only-sec' },
+        fetchImpl,
+      }),
+    ).rejects.toThrow(/同时提供/)
+    expect(calls).toHaveLength(0)
+
+    // 先带 CF Access 登录，再不带 CF Access 重登录同一 profile：旧 CF Access 必须被清除
+    expect(
+      await runRemoteCommand(
+        'login',
+        [
+          '--url',
+          'https://bot.test',
+          '--token',
+          'qfb_old_token_1234567890',
+          '--cf-access-id',
+          'old-id',
+          '--cf-access-secret',
+          'old-sec',
+          '--no-verify',
+        ],
+        { env, log: () => {} },
+      ),
+    ).toBe(0)
+    expect(readCredentials(env)?.profiles['default']?.cfAccessClientId).toBe('old-id')
+
+    expect(
+      await runRemoteCommand('login', ['--url', 'https://bot.test', '--token', 'qfb_new_token_1234567890', '--no-verify'], {
+        env,
+        log: () => {},
+      }),
+    ).toBe(0)
+    const updated = readCredentials(env)?.profiles['default']
+    expect(updated?.token).toBe('qfb_new_token_1234567890')
+    expect(updated?.cfAccessClientId).toBeUndefined()
+    expect(updated?.cfAccessClientSecret).toBeUndefined()
+  })
+
+  it('远程命令 CF Access 成对原子解析：半边 --cf-access-id 或环境变量直接报错，绝不与磁盘旧 secret 混拼', async () => {
+    const env = makeCredEnv()
+    upsertCredentialProfile(
+      'default',
+      {
+        url: 'https://bot.test',
+        token: 'qfb_saved_token_12345678',
+        cfAccessClientId: 'saved-id',
+        cfAccessClientSecret: 'saved-sec',
+        updatedAt: 1,
+      },
+      env,
+    )
+    const { calls, fetchImpl } = mockFetch(() => ({ body: { ok: true } }))
+
+    await expect(
+      runRemoteCommand('status', ['--cf-access-id', 'new-id-only'], { env, fetchImpl }),
+    ).rejects.toThrow(/同时提供/)
+
+    await expect(
+      runRemoteCommand('status', [], { env: { ...env, CF_ACCESS_CLIENT_ID: 'env-id-only' }, fetchImpl }),
+    ).rejects.toThrow(/同时提供/)
+
+    expect(calls).toHaveLength(0)
+  })
+
+  it('logout 遵守 QFLAREBOT_PROFILE 不误删 active，且 logout --all 在有 QFLAREBOT_PROFILE 时正常工作', async () => {
+    const env = makeCredEnv()
+    upsertCredentialProfile('prod', { url: 'https://prod.test', token: 'qfb_prod_token_12345678', updatedAt: 1 }, env)
+    upsertCredentialProfile('staging', { url: 'https://staging.test', token: 'qfb_stage_token_1234567', updatedAt: 2 }, env)
+    // 当前 active 为 staging；环境变量 QFLAREBOT_PROFILE 指向 prod
+    const envWithProfile: NodeJS.ProcessEnv = { ...env, QFLAREBOT_PROFILE: 'prod' }
+
+    const out: string[] = []
+    expect(await runRemoteCommand('logout', ['--json'], { env: envWithProfile, log: (l) => out.push(l) })).toBe(0)
+    expect(JSON.parse(out.join('\n'))).toMatchObject({ ok: true, removed: 'prod', active: 'staging', fileDeleted: false })
+    expect(readCredentials(env)?.profiles['staging']).toBeDefined()
+    expect(readCredentials(env)?.profiles['prod']).toBeUndefined()
+
+    // QFLAREBOT_PROFILE 仍存在时执行 logout --all 不得报与 --profile 冲突
+    const outAll: string[] = []
+    expect(await runRemoteCommand('logout', ['--all', '--json'], { env: envWithProfile, log: (l) => outAll.push(l) })).toBe(0)
+    expect(JSON.parse(outAll.join('\n'))).toMatchObject({ ok: true, all: true, cleared: true })
+    expect(existsSync(resolveCredentialsPath(env))).toBe(false)
+  })
+
+  it('认证命令严格隔离无关选项：拒绝 profile --url、logout --url 与 login --cwd', async () => {
+    const env = makeCredEnv()
+    await expect(runRemoteCommand('profile', ['list', '--url', 'https://bot.test'], { env })).rejects.toThrow(/--url/)
+    await expect(runRemoteCommand('logout', ['--url', 'https://bot.test'], { env })).rejects.toThrow(/--url/)
+    await expect(runRemoteCommand('login', ['--cwd', '/tmp'], { env })).rejects.toThrow(/--cwd/)
+  })
+
+  it('healthz 支持 --profile <valid|missing>，且显式 --url/--token 可绕过损坏的本地 credentials.json', async () => {
+    const env = makeCredEnv()
+    upsertCredentialProfile(
+      'prod',
+      {
+        url: 'https://prod.test',
+        token: 'qfb_prod_token_12345678',
+        cfAccessClientId: 'prod-cf-id',
+        cfAccessClientSecret: 'prod-cf-sec',
+        updatedAt: 1,
+      },
+      env,
+    )
+    const { calls, fetchImpl } = mockFetch((req) => {
+      if (req.url.endsWith('/healthz')) {
+        return { body: { ok: true, runtime: '0.9.1', projection: null, plugins: 0 } }
+      }
+      if (req.url.endsWith('/admin/status')) {
+        return { body: { ok: true, runtime: '0.9.1', snapshot: { revision: 1, safeMode: false }, bot: null, plugins: [] } }
+      }
+      return { status: 403, body: { ok: false, error: 'no scope' } }
+    })
+
+    expect(await runRemoteCommand('healthz', ['--profile', 'prod', '--json'], { env, fetchImpl, log: () => {} })).toBe(0)
+    expect(calls[0]!.url).toBe('https://prod.test/healthz')
+    expect(calls[0]!.headers['cf-access-client-id']).toBe('prod-cf-id')
+    expect(calls[0]!.headers['cf-access-client-secret']).toBe('prod-cf-sec')
+
+    await expect(runRemoteCommand('healthz', ['--profile', 'missing'], { env, fetchImpl })).rejects.toThrow(/missing/)
+
+    // 破坏 credentials.json：显式 --url --token 与 healthz --url 均可绕过；未给全或显式 --profile 则严格报错
+    const credPath = resolveCredentialsPath(env)
+    writeFileSync(credPath, '{ broken json', 'utf8')
+
+    expect(
+      await runRemoteCommand('status', ['--url', 'https://direct.test', '--token', 'qfb_direct_12345678', '--json'], {
+        env,
+        fetchImpl,
+        log: () => {},
+      }),
+    ).toBe(0)
+    expect(await runRemoteCommand('healthz', ['--url', 'https://direct.test', '--json'], { env, fetchImpl, log: () => {} })).toBe(0)
+
+    await expect(runRemoteCommand('status', [], { env, fetchImpl })).rejects.toThrow(credPath)
+    await expect(
+      runRemoteCommand('status', ['--profile', 'prod', '--url', 'https://direct.test', '--token', 'qfb_direct_12345678'], {
+        env,
+        fetchImpl,
+      }),
+    ).rejects.toThrow(credPath)
   })
 })

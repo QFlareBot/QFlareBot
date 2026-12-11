@@ -16,7 +16,12 @@ const USAGE = `用法：qqbot-plugin <命令> [选项]
   build                      打包为 <out>/plugin.js 并生成 <out>/manifest.json
   validate                   只在 Node 中加载入口、抽取并校验清单，不产出文件
 
-远程调试与管理命令（通过 --url / QFLAREBOT_URL 与 --token / QFLAREBOT_TOKEN 连接）：
+凭证与环境配置命令（保存到 ~/.config/qflarebot/credentials.json，权限 0600）：
+  login                      校验并保存机器人地址与 API 令牌到本地（--profile / --no-verify）
+  logout                     移除当前或指定 profile 凭据（--profile / --all）
+  profile [list|use|path]    查看已保存 profile、切换当前激活环境或输出凭证路径
+
+远程调试与管理命令（自动读取本地已保存凭据，亦可用 --profile / --url / --token 或环境变量覆盖）：
   whoami                     检查当前令牌身份与权限范围
   healthz [--plugins]        检查 /healthz（带 --plugins 校验全部插件求值加载）
   status                     查看运行时状态、插件与 D1 清单对照
@@ -39,10 +44,11 @@ const USAGE = `用法：qqbot-plugin <命令> [选项]
   --out <目录>               输出目录，相对 cwd，默认 dist（build）
   --cwd <目录>               工作目录，默认当前目录
   --minify                   压缩 plugin.js（build）
-  --url <URL>                机器人地址（默认读 QFLAREBOT_URL）
-  --token <TOKEN>            API 令牌（默认读 QFLAREBOT_TOKEN）
-  --cf-access-id <ID>        Cloudflare Access Service Token ID（默认读 CF_ACCESS_CLIENT_ID）
-  --cf-access-secret <SEC>   Cloudflare Access Service Token Secret（默认读 CF_ACCESS_CLIENT_SECRET）
+  --url <URL>                机器人地址（默认读 QFLAREBOT_URL 或本地已保存凭据）
+  --token <TOKEN>            API 令牌（默认读 QFLAREBOT_TOKEN 或本地已保存凭据）
+  --profile <名称>           指定使用的本地凭证 profile（默认读 QFLAREBOT_PROFILE 或当前激活项）
+  --cf-access-id <ID>        Cloudflare Access Service Token ID（默认读 CF_ACCESS_CLIENT_ID 或本地已保存凭据）
+  --cf-access-secret <SEC>   Cloudflare Access Service Token Secret（默认读 CF_ACCESS_CLIENT_SECRET 或本地已保存凭据）
   --json                     远程命令以 JSON 输出
   -h, --help                 显示帮助（支持 qqbot-plugin <命令> --help）`
 
@@ -98,6 +104,7 @@ async function main(argv: string[]): Promise<number> {
         ? {
             url: { type: 'string' as const },
             token: { type: 'string' as const },
+            profile: { type: 'string' as const },
             'cf-access-id': { type: 'string' as const },
             'cf-access-secret': { type: 'string' as const },
             json: { type: 'boolean' as const },

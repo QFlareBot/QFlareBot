@@ -10,20 +10,40 @@ description: >-
 
 本技能指导 Agent 在开发 QFlareBot 框架或插件时，直接通过 `qqbot-plugin` CLI 完成「校验 → 装卸与等构建 → 干跑模拟调试 → 查日志/配置/存储」闭环，无需人工操作 Web UI。完整 HTTP 接口规范见 [docs/api.md](../../../docs/api.md)。
 
-## 1. 调用方式与环境变量
+## 1. 调用方式、持久化登录与环境变量
 
 - **在本仓库（QFlareBot）内**（若刚改过 `packages/plugin-cli`，先跑 `pnpm --filter @qqbot/plugin-cli build`）：
   ```bash
   node packages/plugin-cli/dist/cli.js <命令> [选项]
   ```
 - **在独立插件仓库内**：`npx qqbot-plugin <命令> [选项]`
-- **环境变量**（也可用 `--url` / `--token` 等参数显式覆盖，全局选项放命令前后均可）：
+- **自动读取本地凭证**：`qqbot-plugin` 会自动读取 `~/.config/qflarebot/credentials.json`（优先遵循 `QFLAREBOT_CONFIG_DIR` / `XDG_CONFIG_HOME`）中当前激活的 profile。**Agent 开始调试前，应先直接执行 `qqbot-plugin whoami --json` 检查本机是否已登录**，不要一上来就让用户手动导出环境变量。
+- **未登录或多环境管理**（由用户在终端执行一次即可，凭据以 `0600` 权限落盘，输出绝不回显明文令牌或 CF Access Secret）：
   ```bash
+  # 校验并持久化登录（默认保存为 active profile "default"；可加 --profile prod / --no-verify）
+  qqbot-plugin login --url 'https://<机器人域名>' --token 'qfb_...'
+  # 若挂在 Cloudflare Access 后，可同时保存 Service Token：
+  qqbot-plugin login --url 'https://<机器人域名>' --token 'qfb_...' \
+    --cf-access-id '...' --cf-access-secret '...'
+
+  # 多环境 profile 查看、切换、查路径与登出
+  qqbot-plugin profile list --json
+  qqbot-plugin profile use <name> --json
+  qqbot-plugin profile path --json
+  qqbot-plugin logout [--profile <name> | --all] --json
+  ```
+- **按次覆盖与环境变量**（全局选项放命令前后均可；优先级：`--flag` > 环境变量 > 已保存 profile）：
+  ```bash
+  # 单次切换已保存 profile（不存在直接报错，不静默降级）
+  qqbot-plugin status --profile staging --json
+  export QFLAREBOT_PROFILE="staging"
+
+  # 临时覆盖地址或令牌（若地址与已保存 profile 不同，CLI 禁止跨主机复用旧令牌）
   export QFLAREBOT_URL="https://<机器人域名>"   # 本地调试用 http://localhost:8787
   export QFLAREBOT_TOKEN="qfb_..."              # 面板「设置 → 安全 → API 令牌」签发，本地也可用 ADMIN_TOKEN
-  # 如挂在 Cloudflare Access 后，再配：
   export CF_ACCESS_CLIENT_ID="..."
   export CF_ACCESS_CLIENT_SECRET="..."
+
   # 多 Agent 并发调试同一环境时，务必设置独立会话 ID 避免存储串台：
   export QFLAREBOT_DEBUG_TARGET="dbg-<agent-id>"
   export QFLAREBOT_DEBUG_USER="dbg-user-<agent-id>"
@@ -32,13 +52,15 @@ description: >-
 
 ## 2. 调试前先核对连通性与权限
 
+先免参直接检查本机是否已有可用登录态：
+
 ```bash
 qqbot-plugin whoami --json
 qqbot-plugin healthz --plugins --json
 qqbot-plugin status --json
 ```
 
-若 `whoami` 提示 `401` 或缺少所需 scope，请让用户在面板「设置 → 安全 → API 令牌」签发含对应权限（通常为 `debug`、`plugins:read`、`plugins:write`、`logs:read`）的令牌，不要要求或回显主密钥 `ADMIN_TOKEN`。
+若提示缺少地址/令牌、`401` 或缺少所需 scope，请让用户在面板 **设置 → 安全 → API 令牌** 签发含对应权限（通常为 `debug`、`plugins:read`、`plugins:write`、`logs:read`）的令牌，并直接复制弹窗内的 `qqbot-plugin login ...` 命令运行一次（不要要求或回显主密钥 `ADMIN_TOKEN`）。
 
 ## 3. 标准开发与调试闭环
 

@@ -1,12 +1,32 @@
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { QFlareBotClient } from './client.js'
+import { AUTH_COMMANDS } from './commands/auth.js'
 import { DEBUG_COMMANDS } from './commands/debug.js'
 import { LIFECYCLE_COMMANDS } from './commands/lifecycle.js'
 import { OPS_COMMANDS } from './commands/ops.js'
-import { COMMON_VALUE_FLAGS, type RemoteCommandDef } from './commands/shared.js'
+import {
+  COMMON_VALUE_FLAGS,
+  nonEmptyString,
+  resolveCfAccessPair,
+  resolveProfileArg,
+  type BaseCommandContext,
+  type RemoteCommandDef,
+} from './commands/shared.js'
+import {
+  assertValidProfileName,
+  normalizeBaseUrl,
+  readCredentials,
+  resolveCredentialsPath,
+  type CredentialProfile,
+} from './credentials.js'
 
-const ALL_COMMANDS: readonly RemoteCommandDef[] = [...LIFECYCLE_COMMANDS, ...DEBUG_COMMANDS, ...OPS_COMMANDS]
+const ALL_COMMANDS: readonly RemoteCommandDef[] = [
+  ...AUTH_COMMANDS,
+  ...LIFECYCLE_COMMANDS,
+  ...DEBUG_COMMANDS,
+  ...OPS_COMMANDS,
+]
 const COMMAND_MAP = new Map<string, RemoteCommandDef>(ALL_COMMANDS.map((cmd) => [cmd.name, cmd]))
 
 export const REMOTE_COMMANDS = new Set<string>(COMMAND_MAP.keys())
@@ -23,6 +43,7 @@ export interface RemoteRunIO {
   cwd?: string
   env?: NodeJS.ProcessEnv
   client?: QFlareBotClient
+  fetchImpl?: typeof fetch
   log?: (line: string) => void
   error?: (line: string) => void
 }
@@ -61,20 +82,83 @@ function createClientFromFlags(
   values: Record<string, unknown>,
   env: NodeJS.ProcessEnv,
   requireToken: boolean,
+  fetchImpl?: typeof fetch,
 ): QFlareBotClient {
-  const baseUrl = (typeof values['url'] === 'string' && values['url']) || env['QFLAREBOT_URL'] || ''
-  const token = (typeof values['token'] === 'string' && values['token']) || env['QFLAREBOT_TOKEN'] || ''
-  const cfAccessClientId =
-    (typeof values['cf-access-id'] === 'string' && values['cf-access-id']) || env['CF_ACCESS_CLIENT_ID']
-  const cfAccessClientSecret =
-    (typeof values['cf-access-secret'] === 'string' && values['cf-access-secret']) || env['CF_ACCESS_CLIENT_SECRET']
-  if (!baseUrl) throw new Error('缺少机器人地址：请传 --url <URL> 或设置环境变量 QFLAREBOT_URL')
-  if (requireToken && !token) throw new Error('缺少访问令牌：请传 --token <TOKEN> 或设置环境变量 QFLAREBOT_TOKEN')
+  const explicitProfile = resolveProfileArg(values, env)
+  const explicitUrl = nonEmptyString(values['url']) ?? nonEmptyString(env['QFLAREBOT_URL'])
+  const explicitToken = nonEmptyString(values['token']) ?? nonEmptyString(env['QFLAREBOT_TOKEN'])
+  // 先校验 CLI / env 层的 CF Access 成对完整性，避免半边参数被延迟或与磁盘旧值混拼
+  const explicitCfAccess = resolveCfAccessPair(values, env)
+  const hasExplicitCfAccess = Boolean(explicitCfAccess.cfAccessClientId && explicitCfAccess.cfAccessClientSecret)
+
+  const canBypassCorruptFile =
+    explicitProfile === undefined &&
+    explicitUrl !== undefined &&
+    (!requireToken || explicitToken !== undefined)
+
+  let saved: CredentialProfile | null = null
+  if (explicitProfile !== undefined) {
+    assertValidProfileName(explicitProfile)
+    const creds = readCredentials(env)
+    const found =
+      creds && Object.hasOwn(creds.profiles, explicitProfile) ? creds.profiles[explicitProfile] : undefined
+    if (!found) {
+      throw new Error(
+        `未找到名为「${explicitProfile}」的已保存 profile（路径：${resolveCredentialsPath(env)}）。请先运行 qqbot-plugin login --profile ${explicitProfile} --url <URL> --token <TOKEN>`,
+      )
+    }
+    saved = found
+  } else if (canBypassCorruptFile) {
+    // 已显式提供目标地址与所需令牌时，仅在未传 CF Access 时尝试补充同主机保存的 CF Access；本地文件损坏不阻断
+    if (!hasExplicitCfAccess) {
+      try {
+        const creds = readCredentials(env)
+        saved = creds && Object.hasOwn(creds.profiles, creds.active) ? (creds.profiles[creds.active] ?? null) : null
+      } catch {
+        saved = null
+      }
+    }
+  } else {
+    const creds = readCredentials(env)
+    saved = creds && Object.hasOwn(creds.profiles, creds.active) ? (creds.profiles[creds.active] ?? null) : null
+  }
+
+  const baseUrl = explicitUrl ?? saved?.url ?? ''
+  // 防跨主机串用令牌：仅当目标地址来自已保存凭据或归一化后与已保存地址一致时，才回退读取 saved token 与 CF Access 密钥
+  const allowSavedSecrets =
+    saved !== null &&
+    (explicitUrl === undefined || normalizeBaseUrl(explicitUrl) === normalizeBaseUrl(saved.url))
+
+  const token = explicitToken ?? (allowSavedSecrets && saved ? saved.token : '')
+  const cfAccess = hasExplicitCfAccess
+    ? explicitCfAccess
+    : resolveCfAccessPair(values, env, allowSavedSecrets ? saved : null)
+
+  if (!baseUrl) {
+    throw new Error(
+      '缺少机器人地址：请传 --url <URL>、设置环境变量 QFLAREBOT_URL，或先运行 qqbot-plugin login --url <URL> --token <TOKEN> 持久化登录',
+    )
+  }
+  if (requireToken && !token) {
+    if (saved && !allowSavedSecrets) {
+      throw new Error(
+        `缺少访问令牌：目标地址（${baseUrl}）与已保存凭据地址（${saved.url}）不一致，已禁止跨主机复用令牌。请传 --token <TOKEN>、设置环境变量 QFLAREBOT_TOKEN，或运行 qqbot-plugin login --url ${baseUrl} --token <TOKEN>`,
+      )
+    }
+    throw new Error(
+      '缺少访问令牌：请传 --token <TOKEN>、设置环境变量 QFLAREBOT_TOKEN，或先运行 qqbot-plugin login --url <URL> --token <TOKEN> 持久化登录',
+    )
+  }
   return new QFlareBotClient({
     baseUrl,
     token,
-    ...(cfAccessClientId ? { cfAccessClientId } : {}),
-    ...(cfAccessClientSecret ? { cfAccessClientSecret } : {}),
+    ...(cfAccess.cfAccessClientId && cfAccess.cfAccessClientSecret
+      ? {
+          cfAccessClientId: cfAccess.cfAccessClientId,
+          cfAccessClientSecret: cfAccess.cfAccessClientSecret,
+        }
+      : {}),
+    ...(fetchImpl ? { fetchImpl } : {}),
   })
 }
 
@@ -106,10 +190,7 @@ export async function runRemoteCommand(
       ? path.resolve(io.cwd ?? process.cwd(), values['cwd'])
       : (io.cwd ?? process.cwd())
   const jsonMode = values['json'] === true
-  const client = io.client ?? createClientFromFlags(values, env, def.requireToken !== false)
-
-  return def.run({
-    client,
+  const baseCtx: BaseCommandContext = {
     values,
     positionals,
     cwd,
@@ -118,5 +199,16 @@ export async function runRemoteCommand(
     log,
     logErr,
     emitJson: (data) => log(JSON.stringify(data, null, 2)),
-  })
+    ...(io.fetchImpl ? { fetchImpl: io.fetchImpl } : {}),
+  }
+
+  if (def.needsClient === false) {
+    return def.run({
+      ...baseCtx,
+      ...(io.client ? { client: io.client } : {}),
+    })
+  }
+
+  const client = io.client ?? createClientFromFlags(values, env, def.requireToken !== false, io.fetchImpl)
+  return def.run({ ...baseCtx, client })
 }

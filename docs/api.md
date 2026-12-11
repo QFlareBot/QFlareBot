@@ -110,9 +110,40 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 
 `@qqbot/plugin-cli` 在原有的 `build` / `validate` 之外提供完整的远程管理与调试命令。每个子命令各自校验允许的参数（避免误传 `--dry-run` 给 `update`/`uninstall`），所有远程命令均支持 `--json` 输出与一致的非零退出码，适合 Agent 直接解析。仓库内已在 `.agents/skills/qflarebot-debug/SKILL.md` 附带了对应的 Agent Skill。
 
+### 本地持久化登录
+
+在管理面板 **设置 → 安全 → API 令牌** 创建令牌后，可直接复制弹窗内的「一步持久化登录」命令执行一次，之后所有终端窗口与本地 Agent 无需再反复配置环境变量即可直连：
+
 ```bash
-export QFLAREBOT_URL="https://你的域名"       # 本地调试时为 http://localhost:8787
-export QFLAREBOT_TOKEN="qfb_..."              # 面板「设置 → 安全 → API 令牌」生成
+# 默认先调用 /admin/tokens/self 校验连通性与令牌有效性，校验失败不会落盘
+qqbot-plugin login --url 'https://你的域名' --token 'qfb_...'
+
+# 多环境使用 --profile 区分（也支持 --cf-access-id / --cf-access-secret 与 --no-verify）
+qqbot-plugin login --profile local --url 'http://localhost:8787' --token "$ADMIN_TOKEN"
+qqbot-plugin login --profile prod --url 'https://bot.example.com' --token 'qfb_...'
+
+# 管理已保存的 profile 与登出
+qqbot-plugin profile list                 # 列出全部 profile（仅展示脱敏前缀，绝不回显明文）
+qqbot-plugin profile use prod             # 切换当前激活 profile
+qqbot-plugin profile path                 # 查看凭证文件实际路径
+qqbot-plugin status --profile local       # 单次指定 profile（也可用环境变量 QFLAREBOT_PROFILE）
+qqbot-plugin logout                       # 移除当前激活 profile（若无剩余项则删除文件）
+qqbot-plugin logout --profile local       # 移除指定 profile
+qqbot-plugin logout --all                 # 清除全部本地凭据
+```
+
+- **存储路径与权限**：默认写入 `~/.config/qflarebot/credentials.json`（优先读取 `QFLAREBOT_CONFIG_DIR/credentials.json`，其次 `XDG_CONFIG_HOME/qflarebot/credentials.json`）。父目录以 `0700` 创建，凭证文件采用同目录临时文件原子替换并以 `0600` 权限落盘；若目标路径是符号链接，CLI 会拒绝写入与删除。
+- **凭据解析优先级**：
+  1. Profile 选择：`--profile` > `QFLAREBOT_PROFILE` > 凭证文件中的 `active`（显式指定不存在的 profile 会直接报错，不静默降级）。
+  2. 目标地址：`--url` > `QFLAREBOT_URL` > 所选 profile 的 `url`。
+  3. 令牌与 Cloudflare Access 密钥：`--flag` > 环境变量 > 所选 profile。
+- **跨主机防串用机制**：仅当最终目标地址来自已保存 profile，或归一化后与已保存 profile 的地址属于同一实例时，CLI 才会回退使用本地保存的 `token` 与 `cfAccessClientId` / `cfAccessClientSecret`。若通过 `--url` 或 `QFLAREBOT_URL` 临时指向另一个不同实例，CLI 绝不会把旧主机的令牌或 Access 密钥发送给新地址。
+
+### 常用远程命令示例
+
+已完成 `qqbot-plugin login` 后可直接免参运行以下命令（或按需通过 `QFLAREBOT_URL` / `QFLAREBOT_TOKEN` 临时覆盖）：
+
+```bash
 # 可选：多 Agent 并行调试时通过独立默认 ID 隔离会话存储
 export QFLAREBOT_DEBUG_TARGET="dbg-agent-1"
 export QFLAREBOT_DEBUG_USER="dbg-user-1"

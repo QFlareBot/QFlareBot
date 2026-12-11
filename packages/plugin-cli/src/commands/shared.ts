@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import type { parseArgs } from 'node:util'
 import type { QFlareBotClient } from '../client.js'
+import type { CredentialProfile } from '../credentials.js'
 import type {
   BuildOutcome,
   CapturedLog,
@@ -12,22 +13,26 @@ import type {
 
 export type ParseOptionsConfig = NonNullable<NonNullable<Parameters<typeof parseArgs>[0]>['options']>
 
+export const BASE_CLI_OPTIONS = {
+  json: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+} as const satisfies ParseOptionsConfig
+
 export const COMMON_OPTIONS = {
   url: { type: 'string' },
   token: { type: 'string' },
+  profile: { type: 'string' },
   'cf-access-id': { type: 'string' },
   'cf-access-secret': { type: 'string' },
   cwd: { type: 'string' },
-  json: { type: 'boolean' },
-  help: { type: 'boolean', short: 'h' },
+  ...BASE_CLI_OPTIONS,
 } as const satisfies ParseOptionsConfig
 
 export const COMMON_VALUE_FLAGS: readonly string[] = Object.entries(COMMON_OPTIONS)
   .filter(([, cfg]) => cfg.type === 'string')
   .map(([name]) => `--${name}`)
 
-export interface RemoteCommandContext {
-  client: QFlareBotClient
+export interface BaseCommandContext {
   values: Record<string, string | boolean | Array<string | boolean> | undefined>
   positionals: string[]
   cwd: string
@@ -36,15 +41,100 @@ export interface RemoteCommandContext {
   log: (line: string) => void
   logErr: (line: string) => void
   emitJson: (data: unknown) => void
+  fetchImpl?: typeof fetch
 }
 
-export interface RemoteCommandDef {
-  name: string
-  options: ParseOptionsConfig
-  help: string
-  /** 默认 true；仅 /healthz 等免认证端点设为 false */
-  requireToken?: boolean
-  run: (ctx: RemoteCommandContext) => Promise<number>
+export interface RemoteCommandContext extends BaseCommandContext {
+  client: QFlareBotClient
+}
+
+export interface LocalAuthCommandContext extends BaseCommandContext {
+  client?: QFlareBotClient
+}
+
+export type RemoteCommandDef =
+  | {
+      name: string
+      options: ParseOptionsConfig
+      help: string
+      /** 默认 true；仅 login / logout / profile 等本地凭证命令设为 false */
+      needsClient?: true
+      /** 默认 true；仅 /healthz 等免认证端点设为 false */
+      requireToken?: boolean
+      run: (ctx: RemoteCommandContext) => Promise<number>
+    }
+  | {
+      name: string
+      options: ParseOptionsConfig
+      help: string
+      needsClient: false
+      run: (ctx: LocalAuthCommandContext) => Promise<number>
+    }
+
+export function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+/** 统一解析 profile 参数：显式 --profile > 非空环境变量 QFLAREBOT_PROFILE */
+export function resolveProfileArg(
+  values: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
+): string | undefined {
+  if (typeof values['profile'] === 'string') return values['profile']
+  const fromEnv = env['QFLAREBOT_PROFILE']
+  return fromEnv !== undefined && fromEnv !== '' ? fromEnv : undefined
+}
+
+export interface CfAccessPair {
+  cfAccessClientId?: string
+  cfAccessClientSecret?: string
+}
+
+/**
+ * 按层级（CLI flags → 环境变量 → 已保存 profile）成对原子解析 Cloudflare Access Service Token。
+ * 任一层级只提供了 id / secret 其中之一即直接报错，禁止跨层级半边混拼或静默吞掉。
+ */
+export function resolveCfAccessPair(
+  values: Record<string, unknown>,
+  env: NodeJS.ProcessEnv,
+  saved?: Pick<CredentialProfile, 'cfAccessClientId' | 'cfAccessClientSecret'> | null,
+): CfAccessPair {
+  const hasFlagId = typeof values['cf-access-id'] === 'string'
+  const hasFlagSecret = typeof values['cf-access-secret'] === 'string'
+  if (hasFlagId || hasFlagSecret) {
+    const flagId = nonEmptyString(values['cf-access-id'])
+    const flagSecret = nonEmptyString(values['cf-access-secret'])
+    if (!flagId || !flagSecret) {
+      throw new Error('Cloudflare Access 服务令牌需同时提供 --cf-access-id 与 --cf-access-secret')
+    }
+    return { cfAccessClientId: flagId, cfAccessClientSecret: flagSecret }
+  }
+
+  const envId = nonEmptyString(env['CF_ACCESS_CLIENT_ID'])
+  const envSecret = nonEmptyString(env['CF_ACCESS_CLIENT_SECRET'])
+  if (envId || envSecret) {
+    if (!envId || !envSecret) {
+      throw new Error(
+        'Cloudflare Access 服务令牌需同时提供 --cf-access-id 与 --cf-access-secret（或同时设置环境变量 CF_ACCESS_CLIENT_ID 与 CF_ACCESS_CLIENT_SECRET）',
+      )
+    }
+    return { cfAccessClientId: envId, cfAccessClientSecret: envSecret }
+  }
+
+  if (saved) {
+    const savedId = nonEmptyString(saved.cfAccessClientId)
+    const savedSecret = nonEmptyString(saved.cfAccessClientSecret)
+    if (savedId || savedSecret) {
+      if (!savedId || !savedSecret) {
+        throw new Error('Cloudflare Access 服务令牌需同时提供 --cf-access-id 与 --cf-access-secret')
+      }
+      return { cfAccessClientId: savedId, cfAccessClientSecret: savedSecret }
+    }
+  }
+
+  return {}
 }
 
 export function isJsonObject(value: unknown): value is Record<string, unknown> {

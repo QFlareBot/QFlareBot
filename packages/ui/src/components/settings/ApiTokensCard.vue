@@ -31,6 +31,7 @@ const EXPIRY_OPTIONS = [
 const confirm = useConfirm()
 const { push } = useToast()
 const { copied: tokenCopied, copy: copyToken } = useCopy()
+const { copied: loginCopied, copy: copyLogin } = useCopy()
 const { copied: envCopied, copy: copyEnv } = useCopy()
 
 const loading = ref(true)
@@ -68,11 +69,20 @@ function clearRevealed() {
   if (!revealOpen.value) revealedToken.value = null
 }
 
+function quotePosix(value: string): string {
+  return `'${value.replace(/'/g, `'\\''`)}'`
+}
+
 const scopeLabelMap = computed(() => new Map(scopeMeta.value.map((s) => [s.scope, s])))
+const loginSnippet = computed(() => {
+  if (!revealedToken.value) return ''
+  const origin = typeof window !== 'undefined' ? window.location.origin : 'https://<你的域名>'
+  return `npx qqbot-plugin login --url ${quotePosix(origin)} --token ${quotePosix(revealedToken.value.token)}`
+})
 const envSnippet = computed(() => {
   if (!revealedToken.value) return ''
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://<你的域名>'
-  return `export QFLAREBOT_URL="${origin}"\nexport QFLAREBOT_TOKEN="${revealedToken.value.token}"`
+  return `export QFLAREBOT_URL=${quotePosix(origin)}\nexport QFLAREBOT_TOKEN=${quotePosix(revealedToken.value.token)}`
 })
 
 async function load() {
@@ -316,9 +326,27 @@ function formatTime(ts: number | null): string {
         {{ tokenCopied ? '已复制' : '复制' }}
       </QButton>
     </div>
+    <div class="mt-3 rounded-lg border border-border bg-surface-muted/40 p-3">
+      <div class="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+        <span class="flex items-center gap-1.5 text-xs font-medium text-fg">
+          一步持久化登录
+          <QBadge tone="accent">推荐</QBadge>
+        </span>
+        <QButton size="sm" variant="secondary" @click="copyLogin(loginSnippet)">
+          <Check v-if="loginCopied" class="size-3.5" aria-hidden="true" />
+          <Copy v-else class="size-3.5" aria-hidden="true" />
+          {{ loginCopied ? '已复制' : '复制登录命令' }}
+        </QButton>
+      </div>
+      <pre class="overflow-x-auto rounded-md bg-surface-muted p-2.5 font-mono text-xs text-fg">{{ loginSnippet }}</pre>
+      <p class="mt-1.5 text-xs text-fg-muted">
+        执行一次后凭据以 <code class="font-mono">0600</code> 权限保存到
+        <code class="font-mono">~/.config/qflarebot/credentials.json</code>，后续终端与 Agent 均免配直连。
+      </p>
+    </div>
     <div class="mt-3">
-      <div class="mb-1 flex items-center justify-between">
-        <span class="text-xs text-fg-muted">CLI / Agent 环境变量示例</span>
+      <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+        <span class="text-xs text-fg-muted">或仅当前终端临时导出</span>
         <QButton size="sm" variant="ghost" @click="copyEnv(envSnippet)">
           <Check v-if="envCopied" class="size-3.5" aria-hidden="true" />
           <Copy v-else class="size-3.5" aria-hidden="true" />

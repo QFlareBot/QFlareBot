@@ -59,6 +59,18 @@ async function mountWithTokens(tokens: ApiTokenSummary[] = [EXISTING]) {
   return wrapper
 }
 
+async function withMockClipboard(fn: (writeText: ReturnType<typeof vi.fn>) => Promise<void>): Promise<void> {
+  const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+  try {
+    await fn(writeText)
+  } finally {
+    if (origClipboard) Object.defineProperty(navigator, 'clipboard', origClipboard)
+    else delete (navigator as { clipboard?: unknown }).clipboard
+  }
+}
+
 describe('ApiTokensCard', () => {
   it('展示令牌列表、前缀、权限标签与已过期徽章', async () => {
     const app = await mountWithTokens([EXISTING, EXPIRED])
@@ -69,90 +81,135 @@ describe('ApiTokensCard', () => {
     expect(app.text()).toContain('已过期')
   })
 
-  it('支持切换权限与选「永不过期」创建令牌；明文弹窗不可误关且可复制', async () => {
-    const origClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
-    const writeText = vi.fn().mockResolvedValue(undefined)
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
-    try {
+  it('支持切换权限与选「永不过期」创建令牌；明文弹窗不可误关且可复制明文与一键登录命令', async () => {
+    await withMockClipboard(async (writeText) => {
+      const createSpy = vi.spyOn(api, 'createToken').mockResolvedValue({
+        ok: true,
+        token: 'qfb_new_secret_plaintext_token_1234567890',
+        record: {
+          id: 'tok-2',
+          name: 'Agent Dev',
+          prefix: 'qfb_new_secr',
+          scopes: ['debug', 'qq:send'],
+          createdAt: 1_700_000_100_000,
+          expiresAt: null,
+          lastUsedAt: null,
+        },
+      })
 
-    const createSpy = vi.spyOn(api, 'createToken').mockResolvedValue({
-      ok: true,
-      token: 'qfb_new_secret_plaintext_token_1234567890',
-      record: {
-        id: 'tok-2',
+      const app = await mountWithTokens([EXISTING])
+      const newBtn = app.findAll('button').find((b) => b.text().includes('新建令牌'))!
+      await newBtn.trigger('click')
+      await flushPromises()
+
+      const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+      const checkboxes = [...dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      expect(checkboxes.map((c) => c.checked)).toEqual([true, true, false])
+
+      // 取消 plugins:write，勾选 qq:send，通过 QSelect 下拉选「永不过期」
+      checkboxes[1]!.dispatchEvent(new Event('change'))
+      checkboxes[2]!.dispatchEvent(new Event('change'))
+      dialog.querySelector<HTMLButtonElement>('#token-expiry')!.click()
+      await flushPromises()
+      const neverOption = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
+        el.textContent?.includes('永不过期'),
+      )!
+      neverOption.click()
+      await flushPromises()
+
+      const nameInput = dialog.querySelector<HTMLInputElement>('#token-name')!
+      nameInput.value = 'Agent Dev'
+      nameInput.dispatchEvent(new Event('input'))
+      await flushPromises()
+
+      dialog.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+      await flushPromises()
+
+      expect(createSpy).toHaveBeenCalledWith({
         name: 'Agent Dev',
-        prefix: 'qfb_new_secr',
         scopes: ['debug', 'qq:send'],
-        createdAt: 1_700_000_100_000,
-        expiresAt: null,
-        lastUsedAt: null,
-      },
+        expiresInDays: null,
+      })
+
+      // 一次性明文弹窗：展示一键持久化登录命令与临时导出区块；Esc 与遮罩点击不可关闭
+      const revealDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+      const expectedLoginCmd = `npx qqbot-plugin login --url '${window.location.origin}' --token 'qfb_new_secret_plaintext_token_1234567890'`
+      expect(revealDialog.textContent).toContain('qfb_new_secret_plaintext_token_1234567890')
+      expect(revealDialog.textContent).toContain(expectedLoginCmd)
+      expect(revealDialog.textContent).toContain('~/.config/qflarebot/credentials.json')
+      expect(revealDialog.textContent).toContain('QFLAREBOT_TOKEN')
+
+      revealDialog.parentElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
+      revealDialog.parentElement!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
+      await flushPromises()
+      expect(document.body.querySelector('[role="dialog"]')).not.toBeNull()
+
+      // 复制明文令牌按钮与独立的一键登录命令复制按钮各自写入对应内容
+      const copyBtn = [...revealDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '复制')!
+      copyBtn.click()
+      await flushPromises()
+      expect(writeText).toHaveBeenCalledWith('qfb_new_secret_plaintext_token_1234567890')
+
+      const copyLoginBtn = [...revealDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        b.textContent?.includes('复制登录命令'),
+      )!
+      copyLoginBtn.click()
+      await flushPromises()
+      expect(writeText).toHaveBeenCalledWith(expectedLoginCmd)
+      expect(copyLoginBtn.textContent).toContain('已复制')
+
+      // 点「我已保存」关闭弹窗，真实 QDialog 的 open 变为 false
+      const dialogs = app.findAllComponents(QDialog)
+      const revealQDialog = dialogs[1]!
+      const doneBtn = [...revealDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        b.textContent?.includes('我已保存'),
+      )!
+      doneBtn.click()
+      await flushPromises()
+      expect(revealQDialog.props('open')).toBe(false)
+      expect(app.text()).toContain('Agent Dev')
     })
+  })
 
-    const app = await mountWithTokens([EXISTING])
-    const newBtn = app.findAll('button').find((b) => b.text().includes('新建令牌'))!
-    await newBtn.trigger('click')
-    await flushPromises()
+  it('一键登录命令与临时导出命令均对含单引号的令牌做 POSIX 安全转义', async () => {
+    await withMockClipboard(async (writeText) => {
+      vi.spyOn(api, 'createToken').mockResolvedValue({
+        ok: true,
+        token: "qfb_quote'test",
+        record: { ...EXISTING, id: 'tok-quote', name: 'Quote Test' },
+      })
 
-    const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
-    const checkboxes = [...dialog.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
-    expect(checkboxes.map((c) => c.checked)).toEqual([true, true, false])
+      const app = await mountWithTokens([EXISTING])
+      await app.findAll('button').find((b) => b.text().includes('新建令牌'))!.trigger('click')
+      await flushPromises()
 
-    // 取消 plugins:write，勾选 qq:send，通过 QSelect 下拉选「永不过期」
-    checkboxes[1]!.dispatchEvent(new Event('change'))
-    checkboxes[2]!.dispatchEvent(new Event('change'))
-    dialog.querySelector<HTMLButtonElement>('#token-expiry')!.click()
-    await flushPromises()
-    const neverOption = [...document.body.querySelectorAll<HTMLElement>('[role="option"]')].find((el) =>
-      el.textContent?.includes('永不过期'),
-    )!
-    neverOption.click()
-    await flushPromises()
+      const dialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+      const nameInput = dialog.querySelector<HTMLInputElement>('#token-name')!
+      nameInput.value = 'Quote Test'
+      nameInput.dispatchEvent(new Event('input'))
+      await flushPromises()
+      dialog.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
+      await flushPromises()
 
-    const nameInput = dialog.querySelector<HTMLInputElement>('#token-name')!
-    nameInput.value = 'Agent Dev'
-    nameInput.dispatchEvent(new Event('input'))
-    await flushPromises()
+      const revealDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
+      const copyLoginBtn = [...revealDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        b.textContent?.includes('复制登录命令'),
+      )!
+      copyLoginBtn.click()
+      await flushPromises()
+      expect(writeText).toHaveBeenCalledWith(
+        `npx qqbot-plugin login --url '${window.location.origin}' --token 'qfb_quote'\\''test'`,
+      )
 
-    dialog.querySelector<HTMLFormElement>('form')!.dispatchEvent(new Event('submit', { cancelable: true }))
-    await flushPromises()
-
-    expect(createSpy).toHaveBeenCalledWith({
-      name: 'Agent Dev',
-      scopes: ['debug', 'qq:send'],
-      expiresInDays: null,
+      const copyEnvBtn = [...revealDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
+        b.textContent?.includes('复制命令'),
+      )!
+      copyEnvBtn.click()
+      await flushPromises()
+      expect(writeText).toHaveBeenCalledWith(
+        `export QFLAREBOT_URL='${window.location.origin}'\nexport QFLAREBOT_TOKEN='qfb_quote'\\''test'`,
+      )
     })
-
-    // 一次性明文弹窗：Esc 与遮罩点击不可关闭
-    const revealDialog = document.body.querySelector<HTMLElement>('[role="dialog"]')!
-    expect(revealDialog.textContent).toContain('qfb_new_secret_plaintext_token_1234567890')
-    expect(revealDialog.textContent).toContain('QFLAREBOT_TOKEN')
-
-    revealDialog.parentElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))
-    revealDialog.parentElement!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }))
-    await flushPromises()
-    expect(document.body.querySelector('[role="dialog"]')).not.toBeNull()
-
-    // 复制按钮可写入剪贴板
-    const copyBtn = [...revealDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.trim() === '复制')!
-    copyBtn.click()
-    await flushPromises()
-    expect(writeText).toHaveBeenCalledWith('qfb_new_secret_plaintext_token_1234567890')
-
-    // 点「我已保存」关闭弹窗，真实 QDialog 的 open 变为 false
-    const dialogs = app.findAllComponents(QDialog)
-    const revealQDialog = dialogs[1]!
-    const doneBtn = [...revealDialog.querySelectorAll<HTMLButtonElement>('button')].find((b) =>
-      b.textContent?.includes('我已保存'),
-    )!
-    doneBtn.click()
-    await flushPromises()
-    expect(revealQDialog.props('open')).toBe(false)
-    expect(app.text()).toContain('Agent Dev')
-    } finally {
-      if (origClipboard) Object.defineProperty(navigator, 'clipboard', origClipboard)
-      else delete (navigator as { clipboard?: unknown }).clipboard
-    }
   })
 
   it('明文弹窗离场动画期间保留内容不闪空，触发 @after-leave 后立即清空明文', async () => {
