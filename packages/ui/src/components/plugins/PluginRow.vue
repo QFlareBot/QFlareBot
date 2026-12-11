@@ -39,7 +39,7 @@ const summary = computed(() => {
         v-if="update"
         type="checkbox"
         :checked="updates.selected.value.has(p.name)"
-        :disabled="updates.updatingBatch.value"
+        :disabled="updates.updatingBatch.value || !!updates.updating.value || updates.checkingBusy.value"
         :aria-label="`选中 ${p.displayName} 的更新`"
         @change="updates.toggleSelected(p.name, ($event.target as HTMLInputElement).checked)"
       />
@@ -73,12 +73,19 @@ const summary = computed(() => {
       size="sm"
       variant="primary"
       :loading="updates.updating.value === p.name"
-      :disabled="updates.updatingBatch.value"
+      :disabled="updates.updatingBatch.value || (!!updates.updating.value && updates.updating.value !== p.name) || updates.checkingBusy.value"
       @click="updates.updateOne(p)"
     >
-      更新
+      {{ build.changes.value.length ? '更新并构建' : '更新' }}
     </QButton>
-    <QButton v-else-if="updates.canCheck(p)" size="sm" variant="ghost" :loading="updates.checking.value === p.name" @click="updates.checkOne(p)">
+    <QButton
+      v-else-if="updates.canCheck(p)"
+      size="sm"
+      variant="ghost"
+      :loading="updates.checking.value === p.name"
+      :disabled="updates.updatingBatch.value || !!updates.updating.value || updates.checkingAll.value || (!!updates.checking.value && updates.checking.value !== p.name)"
+      @click="updates.checkOne(p)"
+    >
       {{ updates.checkedLatest.value[p.name] ? '已是最新' : '检查更新' }}
     </QButton>
     <ChevronRight class="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />

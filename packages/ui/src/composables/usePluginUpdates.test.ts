@@ -132,4 +132,156 @@ describe('usePluginUpdates', () => {
     expect(updates.available.value).toEqual({})
     expect(updates.selectedCount.value).toBe(0)
   })
+
+  it('stageSelected 仅写进清单不触发构建，并刷新构建状态；正在卸载的插件不可检查更新', async () => {
+    const hello = plugin('hello')
+    const dying = plugin('dying', { removing: true })
+    pluginsRef.value = [hello, dying]
+
+    const helloSha = 'd'.repeat(40)
+    vi.spyOn(api, 'checkPluginUpdate').mockResolvedValue({
+      ok: true,
+      name: 'hello',
+      current: 'git:me/qqbot-plugin-hello@a1b2c3d4e5',
+      latestSha: helloSha,
+      latestVersion: '1.2.0',
+      upToDate: false,
+      latestSource: `git:me/qqbot-plugin-hello@${helloSha}`,
+      newPermissions: [],
+      newDurableObjects: [],
+    })
+
+    const build = mockBuild()
+    const updates = usePluginUpdates(build)
+    expect(updates.canCheck(hello)).toBe(true)
+    expect(updates.canCheck(dying)).toBe(false)
+
+    await updates.checkOne(hello)
+    expect(updates.selectedCount.value).toBe(1)
+
+    const installSpy = vi.spyOn(api, 'installPlugin').mockResolvedValue({
+      ok: true,
+      plugin: { name: 'hello', version: '1.2.0', source: `git:me/qqbot-plugin-hello@${helloSha}` },
+      hash: 'h',
+      install: {} as never,
+      build: { skipped: true, reason: '未触发构建' },
+    })
+    const triggerSpy = vi.spyOn(api, 'triggerBuild').mockResolvedValue({ ok: true, buildUuid: 'b', branch: 'main', hash: 'h', install: {} as never })
+
+    await updates.stageSelected()
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false })
+    expect(triggerSpy).not.toHaveBeenCalled()
+    expect(updates.available.value).toEqual({})
+    expect(updates.selectedCount.value).toBe(0)
+    expect(build.refreshAll).toHaveBeenCalled()
+    expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('已暂存 1 个插件更新到待构建清单'), 'success')
+  })
+
+  it('单个更新与批量更新互斥，不会并发重叠写入', async () => {
+    const a = plugin('a')
+    const b = plugin('b')
+    pluginsRef.value = [a, b]
+    const sha = 'c'.repeat(40)
+    vi.spyOn(api, 'checkPluginUpdate').mockImplementation(async (name) => ({
+      ok: true,
+      name,
+      current: `git:me/qqbot-plugin-${name}@a1b2c3d4e5`,
+      latestSha: sha,
+      latestVersion: '2.0.0',
+      upToDate: false,
+      latestSource: `git:me/qqbot-plugin-${name}@${sha}`,
+      newPermissions: [],
+      newDurableObjects: [],
+    }))
+
+    const build = mockBuild()
+    const updates = usePluginUpdates(build)
+    await updates.checkAll()
+
+    let resolveOne!: (res: Awaited<ReturnType<typeof api.installPlugin>>) => void
+    const installSpy = vi.spyOn(api, 'installPlugin').mockImplementation(
+      () =>
+        new Promise((r) => {
+          resolveOne = r
+        }),
+    )
+
+    const pOne = updates.updateOne(a)
+    expect(updates.updating.value).toBe('a')
+    // 单个更新在途时，重入 updateOne(b) 与 stageSelected() 均被忽略
+    await updates.updateOne(b)
+    await updates.stageSelected()
+    expect(installSpy).toHaveBeenCalledTimes(1)
+
+    resolveOne({
+      ok: true,
+      plugin: { name: 'a', version: '2.0.0', source: `git:me/qqbot-plugin-a@${sha}` },
+      hash: 'h',
+      install: {} as never,
+      build: { buildUuid: 'b-1' },
+    })
+    await pOne
+    expect(updates.updating.value).toBe('')
+  })
+
+  it('检查更新与写入互斥，且检查返回时若插件已不可检查则丢弃结果不污染状态', async () => {
+    const a = plugin('a')
+    const b = plugin('b')
+    pluginsRef.value = [a, b]
+    const sha = 'e'.repeat(40)
+
+    let resolveA!: (res: Awaited<ReturnType<typeof api.checkPluginUpdate>>) => void
+    const checkSpy = vi
+      .spyOn(api, 'checkPluginUpdate')
+      .mockImplementationOnce(async () => ({
+        ok: true,
+        name: 'b',
+        current: 'git:me/qqbot-plugin-b@a1b2c3d4e5',
+        latestSha: sha,
+        latestVersion: '2.0.0',
+        upToDate: false,
+        latestSource: `git:me/qqbot-plugin-b@${sha}`,
+        newPermissions: [],
+        newDurableObjects: [],
+      }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveA = r }))
+    const installSpy = vi.spyOn(api, 'installPlugin')
+
+    const build = mockBuild()
+    const updates = usePluginUpdates(build)
+
+    // 先检查 b 让它处于可更新并已勾选状态
+    await updates.checkOne(b)
+    expect(updates.selectedCount.value).toBe(1)
+
+    // 开始检查 a：在途时另一个 checkOne / checkAll / stageSelected / updateOne 均被互斥拦截
+    const pCheckA = updates.checkOne(a)
+    expect(updates.checkingBusy.value).toBe(true)
+    await updates.checkOne(b)
+    await updates.checkAll()
+    await updates.stageSelected()
+    await updates.updateOne(b)
+    expect(checkSpy).toHaveBeenCalledTimes(2)
+    expect(installSpy).not.toHaveBeenCalled()
+
+    // 在途期间 a 进入卸载中（canCheck 变为 false），随后回包到达应被丢弃、不写入 available/selected 也不弹误导 toast
+    pushSpy.mockClear()
+    a.removing = true
+    resolveA({
+      ok: true,
+      name: 'a',
+      current: 'git:me/qqbot-plugin-a@a1b2c3d4e5',
+      latestSha: sha,
+      latestVersion: '2.0.0',
+      upToDate: false,
+      latestSource: `git:me/qqbot-plugin-a@${sha}`,
+      newPermissions: [],
+      newDurableObjects: [],
+    })
+    await pCheckA
+    expect(updates.checkingBusy.value).toBe(false)
+    expect(updates.available.value['a']).toBeUndefined()
+    expect(updates.selected.value.has('a')).toBe(false)
+    expect(pushSpy).not.toHaveBeenCalled()
+  })
 })

@@ -5,7 +5,7 @@
  */
 import { nextTick, onMounted, ref, watch } from 'vue'
 
-const props = defineProps<{ modelValue: string; rows?: number; id?: string; mono?: boolean; placeholder?: string; invalid?: boolean; describedBy?: string }>()
+const props = defineProps<{ modelValue: string; rows?: number; id?: string; disabled?: boolean; mono?: boolean; placeholder?: string; invalid?: boolean; describedBy?: string }>()
 const emit = defineEmits<{ 'update:modelValue': [value: string] }>()
 
 const el = ref<HTMLTextAreaElement | null>(null)
@@ -32,6 +32,7 @@ watch(
     :rows="rows ?? 4"
     :value="modelValue"
     :placeholder="placeholder"
+    :disabled="disabled"
     :aria-invalid="invalid || undefined"
     :aria-describedby="describedBy"
     class="qb-control max-h-[60vh] w-full resize-none overflow-y-auto px-3 py-2 text-sm [field-sizing:content]"

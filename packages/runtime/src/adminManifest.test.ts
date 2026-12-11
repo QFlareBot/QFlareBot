@@ -1588,9 +1588,24 @@ describe('Cron 账本同步：只剩不用联网的 pending 时不写 KV', () =>
     await insertInstall(db, { action: 'install', name: 'old', source: HELLO, manifestHash: 'h', status: 'pending' }, Date.now() - 25 * 3600_000)
     await cronTick(runtime, env)
     const rows = await listInstalls(db)
-    expect(rows.find((r) => r.name === 'old')).toMatchObject({ status: 'failed', error: expect.stringContaining('24h') })
+    expect(rows.find((r) => r.name === 'old')).toMatchObject({
+      status: 'failed',
+      error: '暂存超过 24h 未触发构建，可点重新构建或撤销',
+    })
     expect(rows.find((r) => r.name === 'hello')).toMatchObject({ status: 'pending' })
     expect(env.KV.store.has('rt:cf_ledger_synced_at')).toBe(false)
+    expect(calls).toEqual([])
+  })
+
+  it('带 build_uuid 且超过 24h 未同步的构建记录仍使用「构建状态超过 24h 未同步」提示', async () => {
+    const { runtime, db, env, calls } = offline({ CF_ACCOUNT_ID: undefined, CF_BUILDS_TOKEN: undefined })
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h', status: 'building', buildUuid: 'stale-b' }, Date.now() - 25 * 3600_000)
+    await cronTick(runtime, env)
+    const rows = await listInstalls(db)
+    expect(rows.find((r) => r.buildUuid === 'stale-b')).toMatchObject({
+      status: 'failed',
+      error: '构建状态超过 24h 未同步，已按失败处理（实际结果未知）',
+    })
     expect(calls).toEqual([])
   })
 
@@ -2364,5 +2379,422 @@ describe('插件安装宽松来源解析（owner/repo、GitHub URL、@latest、@
       const res = await postInstall({ source: bad, dryRun: true })
       expect(res.status).toBe(400)
     }
+  })
+
+  it('/tree/<40 位 SHA> 直接钉住，不发任何 commits.atom 网络请求、不产生分支警告', async () => {
+    const fetched: string[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      fetched.push(url)
+      if (url === `https://raw.githubusercontent.com/me/qflarebot-plugin-hello/${SHA_MAIN}/packages/sub/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'subhello', version: '1.0.0' })), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: createManifestD1() })
+    const res = await runtime.fetch!(
+      new Request(`${BASE}/admin/manifest/plugins`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          source: `https://github.com/me/qflarebot-plugin-hello/tree/${SHA_MAIN.toUpperCase()}/packages/sub`,
+          dryRun: true,
+        }),
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      dryRun: true,
+      plugin: { name: 'subhello', source: `git:me/qflarebot-plugin-hello@${SHA_MAIN}#packages/sub` },
+      warnings: [],
+    })
+    expect(fetched.some((u) => u.includes('commits'))).toBe(false)
+  })
+
+  it('/tree/<短 SHA> 解析为完整 40 位 SHA，不额外请求 commits.atom、不产生非默认分支警告', async () => {
+    const FULL_SHORT = 'a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0'
+    const fetched: string[] = []
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      fetched.push(url)
+      if (url === 'https://github.com/me/qflarebot-plugin-hello/commits/a1b2c3d.atom') {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Grit::Commit/${FULL_SHORT}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/qflarebot-plugin-hello/${FULL_SHORT}/packages/sub/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'subhello', version: '1.0.0' })), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: createManifestD1() })
+    const res = await runtime.fetch!(
+      new Request(`${BASE}/admin/manifest/plugins`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({
+          source: 'https://github.com/me/qflarebot-plugin-hello/tree/a1b2c3d/packages/sub',
+          dryRun: true,
+        }),
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(res.status).toBe(200)
+    expect(await res.json()).toMatchObject({
+      ok: true,
+      plugin: { name: 'subhello', source: `git:me/qflarebot-plugin-hello@${FULL_SHORT}#packages/sub` },
+      warnings: [],
+    })
+    expect(fetched).not.toContain('https://github.com/me/qflarebot-plugin-hello/commits.atom')
+    expect(fetched.some((u) => u.includes('api.github.com'))).toBe(false)
+  })
+
+  it('非默认分支检测：默认分支不警告，非默认分支在 dryRun 与真实安装中均带默认分支名警告', async () => {
+    const fetched: string[] = []
+    const makeAtom = (branch: string, sha: string, variant: 'link' | 'id' = 'link') =>
+      variant === 'link'
+        ? `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><link href="https://github.com/me/mono/commits/${branch}" rel="alternate" type="text/html"/><entry><id>tag:github.com,2008:Grit::Commit/${sha}</id></entry></feed>`
+        : `<?xml version="1.0"?><feed xmlns="http://www.w3.org/2005/Atom"><id>tag:github.com,2008:/me/mono/commits/${branch}</id><entry><id>tag:github.com,2008:Grit::Commit/${sha}</id></entry></feed>`
+
+    let atomVariant: 'link' | 'id' = 'link'
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      fetched.push(url)
+      if (url === 'https://github.com/me/mono/commits.atom') {
+        return new Response(makeAtom('main', SHA_MAIN, atomVariant), { status: 200 })
+      }
+      if (url === 'https://github.com/me/mono/commits/main.atom') {
+        return new Response(makeAtom('main', SHA_MAIN, atomVariant), { status: 200 })
+      }
+      if (url === 'https://github.com/me/mono/commits/dev.atom') {
+        return new Response(makeAtom('dev', SHA_DEV, atomVariant), { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/mono/${SHA_MAIN}/plugins/foo/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'foo', version: '1.0.0' })), { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/mono/${SHA_DEV}/plugins/foo/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'foo', version: '1.1.0' })), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const db = createManifestD1()
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: db })
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const post = (body: Record<string, unknown>) =>
+      runtime.fetch!(
+        new Request(`${BASE}/admin/manifest/plugins`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(body) }),
+        env,
+        createExecutionContext(),
+      )
+
+    // /tree/main/plugins/foo 与默认分支 main 一致：无分支警告
+    const mainPreview = await post({ source: 'https://github.com/me/mono/tree/main/plugins/foo', dryRun: true })
+    expect(mainPreview.status).toBe(200)
+    expect(await mainPreview.json()).toMatchObject({ ok: true, warnings: [] })
+
+    // 只有 <id> 头部时同样能识别默认分支
+    atomVariant = 'id'
+    const mainReal = await post({ source: 'https://github.com/me/mono/tree/main/plugins/foo', build: false })
+    expect(mainReal.status).toBe(200)
+    expect(((await mainReal.json()) as { warnings?: string[] }).warnings).toBeUndefined()
+
+    // /tree/dev/plugins/foo：dryRun 与真实安装都附带明确指名默认分支 main 的提醒
+    atomVariant = 'link'
+    const expectedWarning = '链接指定了分支 dev：这次装的是它的最新提交，但以后检查更新、一键更新都会跟默认分支 main 走，不会跟 dev'
+    const devPreview = await post({ source: 'https://github.com/me/mono/tree/dev/plugins/foo', dryRun: true })
+    expect(devPreview.status).toBe(200)
+    expect(((await devPreview.json()) as { warnings: string[] }).warnings).toContain(expectedWarning)
+
+    const devReal = await post({ source: 'https://github.com/me/mono/tree/dev/plugins/foo', build: false })
+    expect(devReal.status).toBe(200)
+    expect(((await devReal.json()) as { warnings?: string[] }).warnings).toContain(expectedWarning)
+
+    expect(fetched.some((u) => u.includes('api.github.com'))).toBe(false)
+  })
+
+  it('commits.atom 探测失败不阻断安装，取消未读错误响应体并回退到柔性提示', async () => {
+    let cancelled = 0
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url === 'https://github.com/me/qflarebot-plugin-hello/commits.atom') {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('upstream error'))
+          },
+          cancel() {
+            cancelled++
+          },
+        })
+        return new Response(stream, { status: 503 })
+      }
+      if (url === 'https://github.com/me/qflarebot-plugin-hello/commits/dev.atom') {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Grit::Commit/${SHA_DEV}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/qflarebot-plugin-hello/${SHA_DEV}/packages/sub/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'subhello', version: '1.2.3' })), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const db = createManifestD1()
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: db })
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const post = (body: Record<string, unknown>) =>
+      runtime.fetch!(
+        new Request(`${BASE}/admin/manifest/plugins`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(body) }),
+        env,
+        createExecutionContext(),
+      )
+
+    const expectedFallback =
+      '链接指定了分支 dev：这次装的是它的最新提交，但以后检查更新、一键更新都会跟仓库的默认分支（dev 就是默认分支的话可以忽略）走，不会跟 dev'
+
+    const previewRes = await post({
+      source: 'https://github.com/me/qflarebot-plugin-hello/tree/dev/packages/sub',
+      dryRun: true,
+    })
+    expect(previewRes.status).toBe(200)
+    expect(((await previewRes.json()) as { warnings: string[] }).warnings).toContain(expectedFallback)
+
+    const realRes = await post({
+      source: 'https://github.com/me/qflarebot-plugin-hello/tree/dev/packages/sub',
+      build: false,
+    })
+    expect(realRes.status).toBe(200)
+    expect(((await realRes.json()) as { warnings?: string[] }).warnings).toContain(expectedFallback)
+    expect(cancelled).toBe(2)
+  })
+
+  it('极简 commits.atom 无头部默认分支时按首条提交区分，且 7 位 hex 分支名也能正确探测', async () => {
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url === 'https://github.com/me/minimal/commits.atom') {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Grit::Commit/${SHA_MAIN}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === 'https://github.com/me/minimal/commits/same.atom') {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Grit::Commit/${SHA_MAIN}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === 'https://github.com/me/minimal/commits/deadbee.atom') {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Grit::Commit/${SHA_DEV}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/minimal/${SHA_MAIN}/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'min', version: '1.0.0' })), { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/minimal/${SHA_DEV}/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'min', version: '1.1.0' })), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: createManifestD1() })
+    const post = (body: Record<string, unknown>) =>
+      runtime.fetch!(
+        new Request(`${BASE}/admin/manifest/plugins`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(body) }),
+        env,
+        createExecutionContext(),
+      )
+
+    // defaultSha === sha 且无默认分支名：不产生噪音警告
+    const sameRes = await post({ source: 'https://github.com/me/minimal/tree/same', dryRun: true })
+    expect(sameRes.status).toBe(200)
+    expect(((await sameRes.json()) as { warnings: string[] }).warnings).toEqual([])
+
+    // 7 位 hex 分支名 deadbee 指向 SHA_DEV（不以 deadbee 开头且 != SHA_MAIN）：走默认分支兜底提示
+    const hexBranchRes = await post({ source: 'https://github.com/me/minimal/tree/deadbee', dryRun: true })
+    expect(hexBranchRes.status).toBe(200)
+    expect(((await hexBranchRes.json()) as { warnings: string[] }).warnings).toEqual([
+      '链接指定了分支 deadbee：这次装的是它的最新提交，但以后检查更新、一键更新都会跟仓库的默认分支走，不会跟 deadbee',
+    ])
+  })
+
+  it.each([
+    {
+      label: '含斜杠默认分支 release/v1.0',
+      atomXml: `<feed><link type="text/html" rel="alternate" href="https://github.com/me/special/commits/release/v1.0"/><entry><id>tag:github.com,2008:Grit::Commit/${SHA_MAIN}</id></entry></feed>`,
+      matchingSource: 'me/special@release/v1.0',
+      matchingAtomUrl: 'https://github.com/me/special/commits/release/v1.0.atom',
+      expectedDefault: 'release/v1.0',
+    },
+    {
+      label: '百分号编码的非 ASCII 默认分支 %E5%BC%80%E5%8F%91 → 开发',
+      atomXml: `<feed><link type="text/html" rel="alternate" href="https://github.com/me/special/commits/%E5%BC%80%E5%8F%91"/><entry><id>tag:github.com,2008:Grit::Commit/${SHA_MAIN}</id></entry></feed>`,
+      matchingSource: 'https://github.com/me/special/tree/%E5%BC%80%E5%8F%91',
+      matchingAtomUrl: 'https://github.com/me/special/commits/%E5%BC%80%E5%8F%91.atom',
+      expectedDefault: '开发',
+    },
+    {
+      label: 'XML 实体转义的默认分支 a&amp;b → a&b',
+      atomXml: `<feed><id>tag:github.com,2008:/me/special/commits/a&amp;b</id><entry><id>tag:github.com,2008:Grit::Commit/${SHA_MAIN}</id></entry></feed>`,
+      matchingSource: 'me/special@a&b',
+      matchingAtomUrl: 'https://github.com/me/special/commits/a%26b.atom',
+      expectedDefault: 'a&b',
+    },
+  ])('默认分支名解析（$label）：同名静默、异名准确展示解码后的默认分支名', async ({ atomXml, matchingSource, matchingAtomUrl, expectedDefault }) => {
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url === 'https://github.com/me/special/commits.atom') return new Response(atomXml, { status: 200 })
+      if (url === matchingAtomUrl) {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Grit::Commit/${SHA_MAIN}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === 'https://github.com/me/special/commits/dev.atom') {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Grit::Commit/${SHA_DEV}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/special/${SHA_MAIN}/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'special', version: '1.0.0' })), { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/special/${SHA_DEV}/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'special', version: '1.1.0' })), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: createManifestD1() })
+    const post = (body: Record<string, unknown>) =>
+      runtime.fetch!(
+        new Request(`${BASE}/admin/manifest/plugins`, { method: 'POST', headers: jsonHeaders, body: JSON.stringify(body) }),
+        env,
+        createExecutionContext(),
+      )
+
+    const sameRes = await post({ source: matchingSource, dryRun: true })
+    expect(sameRes.status).toBe(200)
+    expect(((await sameRes.json()) as { warnings: string[] }).warnings).toEqual([])
+
+    const otherRes = await post({ source: 'me/special@dev', dryRun: true })
+    expect(otherRes.status).toBe(200)
+    expect(((await otherRes.json()) as { warnings: string[] }).warnings).toEqual([
+      `链接指定了分支 dev：这次装的是它的最新提交，但以后检查更新、一键更新都会跟默认分支 ${expectedDefault} 走，不会跟 dev`,
+    ])
+  })
+
+  it('commits/<ref>.atom 快速失败时立即中止并行探测的 commits.atom，不挂起等待超时', async () => {
+    let atomSignal: AbortSignal | null | undefined
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input)
+      if (url === 'https://github.com/me/qflarebot-plugin-hello/commits/missing.atom') {
+        return new Response('Not Found', { status: 404 })
+      }
+      if (url === 'https://github.com/me/qflarebot-plugin-hello/commits.atom') {
+        atomSignal = init?.signal
+        return await new Promise<Response>((_resolve, reject) => {
+          const onAbort = () => reject(init?.signal?.reason ?? new Error('aborted'))
+          if (init?.signal?.aborted) {
+            onAbort()
+            return
+          }
+          init?.signal?.addEventListener('abort', onAbort, { once: true })
+        })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: createManifestD1() })
+    const res = await runtime.fetch!(
+      new Request(`${BASE}/admin/manifest/plugins`, {
+        method: 'POST',
+        headers: jsonHeaders,
+        body: JSON.stringify({ source: 'https://github.com/me/qflarebot-plugin-hello/tree/missing', dryRun: true }),
+      }),
+      env,
+      createExecutionContext(),
+    )
+    expect(res.status).toBe(400)
+    expect(atomSignal).toBeInstanceOf(AbortSignal)
+    expect(atomSignal?.aborted).toBe(true)
+  })
+})
+
+describe('暂存变更（build: false）恢复到线上一致时的账本收敛', () => {
+  it('暂存安装 A 后再暂存撤销 A：回到与线上一致时自动收敛 pending 账本且不触发构建', async () => {
+    const { call, db } = setup({}, [deployed('echo', { from: 'repo', source: 'file:../../plugins/echo/dist/plugin.js' })])
+    const staged = await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', build: false })
+    expect(staged.res.status).toBe(200)
+    expect(staged.data.build).toMatchObject({ skipped: true, reason: expect.stringContaining('暂不构建') })
+
+    const cancel = await call('/admin/manifest/plugins/hello?build=false', {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    expect(cancel.status).toBe(200)
+    const cancelBody = (await cancel.json()) as { build: { skipped?: boolean; reason?: string; buildUuid?: string } }
+    expect(cancelBody.build).toEqual({ skipped: true, reason: '插件清单已与线上部署一致，不需要构建' })
+
+    // 账本里不再残留 pending 记录，且没有触发任何构建
+    const rows = await listInstalls(db)
+    expect(rows.filter((r) => r.action === 'build')).toEqual([])
+    expect(rows.filter((r) => r.status === 'pending')).toEqual([])
+    expect(rows.map((r) => [r.action, r.name, r.status]).sort()).toEqual([
+      ['install', 'hello', 'ok'],
+      ['uninstall', 'hello', 'ok'],
+    ])
+  })
+
+  it('暂存安装 A + B 后仅移除 A（build: false）：保留 B 的暂存状态且不触发构建', async () => {
+    const { call, db } = setup({}, [deployed('echo', { from: 'repo', source: 'file:../../plugins/echo/dist/plugin.js' })])
+    expect((await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', build: false })).res.status).toBe(200)
+    expect((await install(call, { source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4', build: false })).res.status).toBe(200)
+
+    const removeA = await call('/admin/manifest/plugins/hello?build=false', {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    expect(removeA.status).toBe(200)
+    const body = (await removeA.json()) as { build: { skipped?: boolean; reason?: string } }
+    expect(body.build).toMatchObject({ skipped: true, reason: expect.stringContaining('暂不构建') })
+
+    // B 仍暂存在 D1 清单中，账本仍为 pending 且未触发构建
+    const list = await managed(call)
+    expect(list.inSync).toBe(false)
+    expect(list.plugins.map((p) => p.name)).toEqual(['greeter'])
+    const rows = await listInstalls(db)
+    expect(rows.filter((r) => r.action === 'build')).toEqual([])
+    expect(rows.every((r) => r.status === 'pending')).toBe(true)
+  })
+
+  it('有构建正在进行中时（building=true）：build: false 恢复到线上一致返回暂不构建，不收敛 pending 也不再触发构建', async () => {
+    const { call, db } = setup({}, [deployed('echo', { from: 'repo', source: 'file:../../plugins/echo/dist/plugin.js' })])
+    // 第一次安装触发了 build-9（目前处于 building）
+    const first = await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' })
+    expect(first.res.status).toBe(200)
+    expect(first.data.build).toEqual({ buildUuid: 'build-9' })
+
+    const cancel = await call('/admin/manifest/plugins/hello?build=false', {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    expect(cancel.status).toBe(200)
+    expect(((await cancel.json()) as { build: Record<string, unknown> }).build).toMatchObject({
+      skipped: true,
+      reason: expect.stringContaining('暂不构建'),
+    })
+
+    const rows = await listInstalls(db)
+    expect(rows.filter((r) => r.action === 'build')).toHaveLength(1)
+    expect(rows.find((r) => r.action === 'uninstall')).toMatchObject({ name: 'hello', status: 'pending', buildUuid: null })
+  })
+
+  it('老部署无出处信息（liveManifestHash 为 null）：build: false 撤销后返回暂不构建，不收敛 pending', async () => {
+    const { call, db } = setup({}, [definePlugin({ name: 'echo', version: '1.0.0' })])
+    expect((await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', build: false })).res.status).toBe(200)
+
+    const cancel = await call('/admin/manifest/plugins/hello?build=false', {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${ADMIN}` },
+    })
+    expect(cancel.status).toBe(200)
+    expect(((await cancel.json()) as { build: Record<string, unknown> }).build).toMatchObject({
+      skipped: true,
+      reason: expect.stringContaining('暂不构建'),
+    })
+
+    const rows = await listInstalls(db)
+    expect(rows.filter((r) => r.action === 'build')).toEqual([])
+    expect(rows.map((r) => [r.action, r.status]).sort()).toEqual([
+      ['install', 'pending'],
+      ['uninstall', 'pending'],
+    ])
   })
 })

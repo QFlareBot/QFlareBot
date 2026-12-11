@@ -50,6 +50,7 @@ watch(pending, (p) => {
     <div class="mt-5 flex flex-wrap justify-end gap-2">
       <!-- 危险操作默认聚焦「取消」，回车不会误删 -->
       <QButton :data-autofocus="view.danger || undefined" @click="settle(null)">{{ view.cancelText ?? '取消' }}</QButton>
+      <QButton v-if="view.secondaryText" @click="settle({ checked, secondary: true })">{{ view.secondaryText }}</QButton>
       <QButton :variant="view.danger ? 'destructive' : 'primary'" :data-autofocus="!view.danger || undefined" @click="settle({ checked })">
         {{ view.confirmText ?? '确定' }}
       </QButton>

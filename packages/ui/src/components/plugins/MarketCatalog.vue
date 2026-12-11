@@ -1,14 +1,16 @@
 <script setup lang="ts">
-/** 插件市场：读插件目录的 index.json，搜索、按标签筛；勾选几个一起装，只构建一次 */
+/** 插件市场：读插件目录的 index.json，搜索、按标签筛；勾选几个一起装，只构建一次或暂存待构建 */
 import { PackageSearch, X } from 'lucide-vue-next'
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { api } from '../../api/client.js'
 import type { ManagedPluginsResult } from '../../api/types.js'
+import type { BuildState } from '../../composables/useBuildState.js'
 import { useCatalogInstall } from '../../composables/useCatalogInstall.js'
 import { useStatus } from '../../composables/useStatus.js'
 import { useToast } from '../../composables/useToast.js'
 import { CATALOG_INDEX_URL, fetchCatalog, type CatalogPlugin } from '../../lib/catalog.js'
+import { pendingChanges } from '../../lib/pendingChanges.js'
 import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
 import QEmpty from '../ui/QEmpty.vue'
@@ -17,6 +19,7 @@ import QSkeleton from '../ui/QSkeleton.vue'
 import CatalogItem from './CatalogItem.vue'
 import CatalogPreviewDialog from './CatalogPreviewDialog.vue'
 
+const props = defineProps<{ build?: BuildState }>()
 const { plugins, status, refresh } = useStatus()
 const { push } = useToast()
 const route = useRoute()
@@ -25,7 +28,25 @@ const router = useRouter()
 const catalog = ref<CatalogPlugin[]>([])
 const loadState = ref<'loading' | 'ready' | 'error'>('loading')
 const loadError = ref('')
-const managed = ref<ManagedPluginsResult | null>(null)
+const localManaged = ref<ManagedPluginsResult | null>(null)
+const managed = computed(() => (props.build ? props.build.managed.value : localManaged.value))
+const pendingCount = computed(() => (props.build ? props.build.changes.value.length : pendingChanges(localManaged.value).length))
+
+let loadSeq = 0
+let disposed = false
+
+async function refreshManaged() {
+  if (props.build) {
+    await props.build.refreshManaged()
+    return
+  }
+  try {
+    const m = await api.managedPlugins()
+    if (!disposed) localManaged.value = m
+  } catch {
+    if (!disposed) localManaged.value = null
+  }
+}
 
 /** 已装的（线上在跑的，加上写进清单、还没上线的）：name → 来源 */
 const installed = computed(() => {
@@ -34,7 +55,25 @@ const installed = computed(() => {
   for (const m of managed.value?.plugins ?? []) if (!map.has(m.name)) map.set(m.name, { source: m.source, pending: true })
   return map
 })
-const install = useCatalogInstall()
+
+// —— 筛选与勾选 ——
+const query = ref('')
+const activeTag = ref<string | null>(null)
+const selected = ref(new Set<string>())
+
+// 在其他标签页暂存/安装或构建上线后，清掉已装项的残留勾选，避免 <KeepAlive> 切回来时出现勾选且禁用的僵死状态
+watch(installed, (map) => {
+  for (const name of [...selected.value]) {
+    if (map.has(name)) selected.value.delete(name)
+  }
+})
+
+const install = useCatalogInstall({
+  onMutated(done) {
+    for (const name of done) selected.value.delete(name)
+    void refreshManaged()
+  },
+})
 
 /** 装着同名插件、但来源不是目录里这个仓库（也可能只是仓库改过名） */
 function installedFrom(p: CatalogPlugin): string | null {
@@ -42,11 +81,6 @@ function installedFrom(p: CatalogPlugin): string | null {
   const repo = source ? (/^git:([^@]+)@/.exec(source)?.[1] ?? null) : null
   return repo && repo.toLowerCase() !== p.repo.toLowerCase() ? repo : null
 }
-
-// —— 筛选与勾选 ——
-const query = ref('')
-const activeTag = ref<string | null>(null)
-const selected = ref(new Set<string>())
 
 const tags = computed(() => {
   const counts = new Map<string, number>()
@@ -80,8 +114,6 @@ function installOne(p: CatalogPlugin) {
   void install.startPreview([p])
 }
 
-let loadSeq = 0
-let disposed = false
 onBeforeUnmount(() => {
   disposed = true
   // 卸载时推进序号，确保在途的目录请求或深链接预检回包全部丢弃
@@ -93,16 +125,8 @@ async function loadCatalog() {
   const seq = ++loadSeq
   loadState.value = 'loading'
   loadError.value = ''
-  const managedReady = managed.value
-    ? Promise.resolve()
-    : api
-        .managedPlugins()
-        .then((m) => {
-          if (!disposed) managed.value = m
-        })
-        .catch(() => {
-          if (!disposed) managed.value = null
-        })
+  // 父页面传入 build 时由父页面的 useBuildState 负责首次拉取；未传时自行拉一次
+  const managedReady = props.build || managed.value ? Promise.resolve() : refreshManaged()
   const statusReady = status.value ? Promise.resolve() : refresh()
   try {
     const list = await fetchCatalog()
@@ -120,8 +144,14 @@ async function loadCatalog() {
     .map((s) => s.trim())
     .filter(Boolean)
   if (!wanted.length) return
-  // 等线上 status 与 D1 清单都落稳再过滤，避免深链接冷启动把已装插件再次拉去预检
-  await Promise.all([managedReady, statusReady])
+  // 等线上 status 与 D1 清单都落稳再过滤，避免深链接冷启动把已装插件再次拉去预检；
+  // 传 reuseInflight: true 复用父页面 onMounted 已发出的在途请求，避免冷启动重复拉取
+  const deepLinkManagedReady = props.build
+    ? props.build.managed.value
+      ? Promise.resolve()
+      : props.build.refreshManaged({ reuseInflight: true })
+    : managedReady
+  await Promise.all([deepLinkManagedReady, statusReady])
   if (seq !== loadSeq) return
   // 清掉参数：刷新页面不再自动预检一遍
   void router.replace({ query: { ...route.query, install: undefined } })
@@ -199,10 +229,13 @@ onMounted(() => void loadCatalog())
     <CatalogPreviewDialog
       :rows="install.rows.value"
       :installing="install.installing.value"
+      :submitting-mode="install.submittingMode.value"
       :installable-count="install.installableRows.value.length"
       :blocked="install.blocked.value"
+      :pending-count="pendingCount"
       @cancel="install.cancel"
-      @confirm="install.confirm"
+      @stage="install.stage()"
+      @confirm="install.confirm()"
     />
   </div>
 </template>

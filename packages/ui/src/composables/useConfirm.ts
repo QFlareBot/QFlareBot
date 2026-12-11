@@ -7,15 +7,18 @@ export interface ConfirmOptions {
   /** 显示在正文下面的黄色提示，例如「有插件依赖它」 */
   warning?: string
   confirmText?: string
+  /** 附加的次要确认操作（如「仅暂存，稍后构建」），点它返回 `{ checked, secondary: true }` */
+  secondaryText?: string
   cancelText?: string
   danger?: boolean
   /** 附带的勾选项（如「同时清空数据」），默认不勾 */
   checkbox?: { label: string; hint?: string }
 }
 
-/** 确认返回勾选状态；取消返回 null */
+/** 确认返回勾选状态（secondary 为真表示点了次要确认按钮）；取消返回 null */
 export interface ConfirmResult {
   checked: boolean
+  secondary?: boolean
 }
 
 interface Pending extends ConfirmOptions {

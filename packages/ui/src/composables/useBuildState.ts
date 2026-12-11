@@ -22,16 +22,30 @@ export function useBuildState() {
   const managedByName = computed(() => new Map((managed.value?.plugins ?? []).map((p) => [p.name, p])))
   const changes = computed(() => pendingChanges(managed.value))
 
-  /** 拉不到（未绑定 D1、老版本 Worker）就当没有：面板其余部分照常能用 */
-  async function refreshManaged(): Promise<void> {
-    try {
-      const res = await api.managedPlugins()
-      if (disposed) return
-      managed.value = res
-    } catch {
-      if (disposed) return
-      managed.value = null
-    }
+  let managedInflight: Promise<void> | null = null
+  let managedSeq = 0
+  /**
+   * 拉不到（未绑定 D1、老版本 Worker）就当没有：面板其余部分照常能用。
+   * 默认始终发新请求并用序号守卫丢弃过期回包，避免变更后的刷新被在途旧请求覆盖；
+   * 仅冷启动只读等待（如深链接）传 `{ reuseInflight: true }` 复用在途请求。
+   */
+  function refreshManaged(opts: { reuseInflight?: boolean } = {}): Promise<void> {
+    if (opts.reuseInflight && managedInflight) return managedInflight
+    const seq = ++managedSeq
+    const task: Promise<void> = (async () => {
+      try {
+        const res = await api.managedPlugins()
+        if (disposed || seq !== managedSeq) return
+        managed.value = res
+      } catch {
+        if (disposed || seq !== managedSeq) return
+        managed.value = null
+      }
+    })().finally(() => {
+      if (managedInflight === task) managedInflight = null
+    })
+    managedInflight = task
+    return task
   }
   const managedOf = (p: PluginInfo): ManagedPlugin | undefined => managedByName.value.get(p.name)
 
@@ -97,14 +111,15 @@ export function useBuildState() {
     disposed = true
   })
 
-  // —— 重新构建：重试失败的构建 ——
+  // —— 重新构建：触发或重试构建 ——
   const rebuilding = ref(false)
   async function rebuild() {
+    if (rebuilding.value) return
     rebuilding.value = true
     try {
       await api.triggerBuild()
       if (disposed) return
-      push('已触发重新构建，完成后插件自动上线', 'success')
+      push('已触发构建，完成后插件自动上线', 'success')
     } catch (e) {
       if (disposed) return
       push(`触发构建失败：${(e as Error).message}`, 'error')

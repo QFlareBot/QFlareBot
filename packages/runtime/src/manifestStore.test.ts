@@ -16,6 +16,7 @@ import {
   manifestHash,
   markPendingBuilding,
   parseGitSource,
+  parseInstallSourceInput,
   rawManifestUrl,
   removePendingCleanup,
   resetManifestSchema,
@@ -66,6 +67,50 @@ describe('parseGitSource', () => {
     expect(rawManifestUrl({ owner: 'me', repo: 'r', sha: 'a1b2c3d4' }, true)).toBe(
       'https://raw.githubusercontent.com/me/r/a1b2c3d4/dist/manifest.json',
     )
+  })
+})
+
+describe('parseInstallSourceInput', () => {
+  const FULL_SHA = 'a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0'
+
+  it('GitHub /tree/<40 位 SHA>[/<subdir>] 直接作为已钉住来源，不再多跑一次解析', () => {
+    expect(parseInstallSourceInput(`https://github.com/me/repo/tree/${FULL_SHA.toUpperCase()}`)).toEqual({
+      kind: 'pinned',
+      source: `git:me/repo@${FULL_SHA}`,
+      git: { owner: 'me', repo: 'repo', sha: FULL_SHA },
+    })
+    expect(parseInstallSourceInput(`https://github.com/me/repo/tree/${FULL_SHA}/packages/sub/`)).toEqual({
+      kind: 'pinned',
+      source: `git:me/repo@${FULL_SHA}#packages/sub`,
+      git: { owner: 'me', repo: 'repo', sha: FULL_SHA, subdir: 'packages/sub' },
+    })
+  })
+
+  it('git: 与 owner/repo 带 7..40 位 SHA 保持 pinned；GitHub /tree/<短 SHA 或分支> 走 resolve', () => {
+    expect(parseInstallSourceInput('git:me/repo@a1b2c3d#pkgs/p')).toEqual({
+      kind: 'pinned',
+      source: 'git:me/repo@a1b2c3d#pkgs/p',
+      git: { owner: 'me', repo: 'repo', sha: 'a1b2c3d', subdir: 'pkgs/p' },
+    })
+    expect(parseInstallSourceInput('me/repo@A1B2C3D4')).toEqual({
+      kind: 'pinned',
+      source: 'git:me/repo@a1b2c3d4',
+      git: { owner: 'me', repo: 'repo', sha: 'a1b2c3d4' },
+    })
+    expect(parseInstallSourceInput('https://github.com/me/repo/tree/a1b2c3d/packages/sub')).toEqual({
+      kind: 'resolve',
+      owner: 'me',
+      repo: 'repo',
+      ref: 'a1b2c3d',
+      subdir: 'packages/sub',
+    })
+    expect(parseInstallSourceInput('https://github.com/me/repo/tree/main/packages/sub')).toEqual({
+      kind: 'resolve',
+      owner: 'me',
+      repo: 'repo',
+      ref: 'main',
+      subdir: 'packages/sub',
+    })
   })
 })
 

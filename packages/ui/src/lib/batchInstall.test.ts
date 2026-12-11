@@ -38,7 +38,7 @@ describe('writeBatch', () => {
       ],
       api,
     )
-    expect(res).toEqual({ done: ['a', 'w'], failed: [], warnings: ['w：新增权限 r2'], build: { ok: true } })
+    expect(res).toEqual({ done: ['a', 'w'], failed: [], failedByName: {}, warnings: ['w：新增权限 r2'], build: { ok: true } })
     expect(calls.map((c) => c.opts)).toEqual([{ build: false }, { build: false }])
     expect(api.builds).toBe(1)
   })
@@ -70,6 +70,7 @@ describe('writeBatch', () => {
     )
     expect(res.done).toEqual(['ok'])
     expect(res.failed).toEqual(['bad：冲突', 'x：依赖未满足：nobody'])
+    expect(res.failedByName).toEqual({ bad: '冲突', x: '依赖未满足：nobody' })
     expect(calls.map((c) => c.source)).toEqual(['git:x', 'git:bad', 'git:ok', 'git:x'])
     expect(api.builds).toBe(1)
   })
@@ -81,5 +82,20 @@ describe('writeBatch', () => {
 
     const broken = fakeApi({ 'git:a': {} }, { buildFails: true })
     expect((await writeBatch([{ name: 'a', source: 'git:a' }], broken.api)).build).toEqual({ ok: false, error: 'boom' })
+  })
+
+  it('传 build: false 时只写入清单（含依赖重试），不触发构建并返回 build: null', async () => {
+    const { api, calls } = fakeApi({ 'git:poster': { needs: ['render'] }, 'git:render-kit': { provides: ['render'] } })
+    const res = await writeBatch(
+      [
+        { name: 'poster', source: 'git:poster' },
+        { name: 'render-kit', source: 'git:render-kit' },
+      ],
+      api,
+      { build: false },
+    )
+    expect(res).toEqual({ done: ['render-kit', 'poster'], failed: [], failedByName: {}, warnings: [], build: null })
+    expect(calls.map((c) => c.opts)).toEqual([{ build: false }, { build: false }, { build: false }])
+    expect(api.builds).toBe(0)
   })
 })

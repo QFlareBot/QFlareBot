@@ -4,7 +4,7 @@
  */
 import { doExportName } from '@qqbot/projector/runtime'
 import type { Manifest } from '@qqbot/sdk'
-import { BUILD_DEFERRED, buildAfterChange } from './buildTrigger.js'
+import { buildAfterChange, deferBuildAfterChange } from './buildTrigger.js'
 import { error, json } from './http.js'
 import { dependentsOf, knownManifests } from './installChecks.js'
 import {
@@ -126,7 +126,8 @@ export async function uninstallManifestPlugin(
 
   // 就地触发构建：只改 D1 清单的话，插件还留在正在运行的 bundle 里——卸载等于没生效。
   // 触发失败不回滚卸载（清单已经改了，回滚只会更乱），如实报出来让用户手动重试。
-  const build = opts.build === false ? BUILD_DEFERRED : await buildAfterChange(scope, deps, hash)
+  const build =
+    opts.build === false ? await deferBuildAfterChange(scope, deps, hash) : await buildAfterChange(scope, deps, hash)
 
   let purged: PurgeReport | null = null
   let purgeError: string | undefined

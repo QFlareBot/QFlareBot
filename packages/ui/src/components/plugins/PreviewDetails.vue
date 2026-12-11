@@ -3,7 +3,7 @@
 import type { InstallPreview } from '../../api/types.js'
 import QBadge from '../ui/QBadge.vue'
 
-defineProps<{ preview: InstallPreview; notice?: string | null }>()
+defineProps<{ preview: InstallPreview }>()
 </script>
 
 <template>
@@ -34,9 +34,8 @@ defineProps<{ preview: InstallPreview; notice?: string | null }>()
         </dd>
       </div>
     </dl>
-    <ul v-if="preview.warnings.length || notice" class="flex flex-col gap-1 rounded-md bg-warning-bg px-3 py-2 text-xs text-warning">
+    <ul v-if="preview.warnings.length" class="flex flex-col gap-1 rounded-md bg-warning-bg px-3 py-2 text-xs text-warning">
       <li v-for="w in preview.warnings" :key="w">{{ w }}</li>
-      <li v-if="notice">{{ notice }}</li>
     </ul>
     <pre v-if="preview.durableObjects" class="rounded-md bg-warning-bg px-3 py-2 font-mono text-xs whitespace-pre-wrap text-warning">{{ preview.durableObjects.message }}</pre>
   </div>

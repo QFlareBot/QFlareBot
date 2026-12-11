@@ -189,9 +189,10 @@ export type InstallSourceInput =
 
 /**
  * 解析安装端点的宽松来源：
- * - 完整或短 SHA 的 `git:owner/repo@<7..40 hex>[#subdir]` 直接作为已钉住的来源
+ * - 完整或短 SHA 的 `git:owner/repo@<7..40 hex>[#subdir]`、`owner/repo@<7..40 hex>[#subdir]`，
+ *   以及带完整 40 位 SHA 的 GitHub `/tree/<40 hex>[/<subdir>]` 链接直接作为已钉住的来源
  * - `git:owner/repo[@latest|<branch>][#subdir]`、`owner/repo[@latest|<branch>][#subdir]`、
- *   GitHub 仓库 / `/tree/<branch>[/<subdir>]` 链接返回 `kind: 'resolve'`，由后端通过 commits.atom 解析为 40 位 SHA
+ *   GitHub 仓库 / `/tree/<branch|short-sha>[/<subdir>]` 链接返回 `kind: 'resolve'`，由后端通过 commits.atom 解析为 40 位 SHA
  */
 export function parseInstallSourceInput(raw: string): InstallSourceInput | null {
   const s = raw.trim()
@@ -231,6 +232,11 @@ export function parseInstallSourceInput(raw: string): InstallSourceInput | null 
   }
   const subdir = normalizeUrlSubdir(rawSub)
   if (subdir === null) return null
+  if (ref && /^[0-9a-fA-F]{40}$/.test(ref)) {
+    const sha = ref.toLowerCase()
+    const normalized = `git:${owner!}/${repo!}@${sha}${subdir ? `#${subdir}` : ''}`
+    return { kind: 'pinned', source: normalized, git: { owner: owner!, repo: repo!, sha, ...(subdir ? { subdir } : {}) } }
+  }
   return { kind: 'resolve', owner: owner!, repo: repo!, ref, ...(subdir ? { subdir } : {}) }
 }
 

@@ -380,6 +380,9 @@ export interface UninstallResult {
     purged: boolean
     hook: 'none' | 'ok' | 'failed'
     hookError?: string
+    purgeError?: string
+    /** 线上跑的是同名仓库内置插件（本次仅移除了未上线的 D1 覆盖，不会清数据也不需要构建） */
+    liveIsBuiltin?: boolean
     kvKeys?: number
     tables?: string[]
     r2Objects?: number

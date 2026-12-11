@@ -66,4 +66,35 @@ describe('useBuildState', () => {
     await vi.advanceTimersByTimeAsync(10_000)
     expect(buildsSpy).not.toHaveBeenCalled()
   })
+
+  it('传 reuseInflight: true 时复用在途请求；默认调用始终发新请求且过期旧回包不会覆盖最新状态', async () => {
+    let resolveFirst!: (res: ManagedPluginsResult) => void
+    let resolveSecond!: (res: ManagedPluginsResult) => void
+    const managedSpy = vi
+      .spyOn(api, 'managedPlugins')
+      .mockImplementationOnce(() => new Promise((r) => { resolveFirst = r }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveSecond = r }))
+
+    const scope = effectScope()
+    const state = scope.run(() => useBuildState())!
+
+    // (a) reuseInflight: true 合并到在途请求（共 1 次请求）
+    const p1 = state.refreshManaged()
+    const p1Reused = state.refreshManaged({ reuseInflight: true })
+    expect(managedSpy).toHaveBeenCalledTimes(1)
+
+    // (b) 默认 refreshManaged()（变更后刷新）发起新请求（共 2 次请求）
+    const p2 = state.refreshManaged()
+    expect(managedSpy).toHaveBeenCalledTimes(2)
+
+    // 新请求先回来，旧请求后回来：旧回包被序号守卫丢弃，不覆盖最新状态
+    resolveSecond({ ...buildingManaged, hash: 'fresh', building: false })
+    await p2
+    expect(state.managed.value?.hash).toBe('fresh')
+
+    resolveFirst({ ...buildingManaged, hash: 'stale', building: false })
+    await Promise.all([p1, p1Reused])
+    expect(state.managed.value?.hash).toBe('fresh')
+    scope.stop()
+  })
 })

@@ -21,6 +21,33 @@ import type { AdminDeps } from './admin.js'
 /** 安装、升级、卸载之后的构建结果：触发了、触发失败、或者不需要 */
 type BuildResponse = { buildUuid: string } | { error: string } | { skipped: true; reason: string }
 
+const BUILD_IN_SYNC: BuildResponse = { skipped: true, reason: '插件清单已与线上部署一致，不需要构建' }
+
+/**
+ * 若 D1 期望清单已与线上这份部署一致且没有构建在跑，直接把当前 pending 账本记录收敛为 ok。
+ * 先读在途账本、再复核当前清单哈希：所有写路径都是「先改清单、再插 pending」，
+ * 所以只要 inFlight 里出现了并发写入的新 pending，后面的 currentHash 就一定不等于 live；
+ * 反之并发写入落在这之后时，其 id 不在 pendingIds 里，也不会被 settlePendingInstalls 误标成 ok。
+ */
+async function trySettleIfSynced(
+  scope: RequestScope,
+  deps: AdminDeps,
+  hash: string,
+): Promise<{ settled: true; response: BuildResponse } | { settled: false; currentHash: string }> {
+  const db = scope.env.DB
+  if (!db) return { settled: false, currentHash: hash }
+  const live = await liveManifestHash(deps.registry)
+  if (live === null || live !== hash) return { settled: false, currentHash: hash }
+  const inFlight = await listInFlightInstalls(db)
+  const currentHash = await manifestHash(await listManifestPlugins(db))
+  if (currentHash !== live) return { settled: false, currentHash }
+  const building = inFlight.some((r) => r.status === 'building')
+  if (building) return { settled: false, currentHash }
+  const pendingIds = inFlight.filter((r) => r.status === 'pending').map((r) => r.id)
+  await settlePendingInstalls(db, pendingIds)
+  return { settled: true, response: BUILD_IN_SYNC }
+}
+
 /**
  * 改完清单之后要不要构建。
  *
@@ -34,33 +61,26 @@ export async function buildAfterChange(
   // 调用方改完清单后算的 manifestHash：那之后它没再写过清单，这里和 triggerProjectionBuild 都不必再查一次 D1
   hash: string,
 ): Promise<BuildResponse> {
-  const db = scope.env.DB
-  let buildHash = hash
-  if (db) {
-    const live = await liveManifestHash(deps.registry)
-    if (live !== null && live === hash) {
-      // 先读在途账本、再复核当前清单哈希：所有写路径都是「先改清单、再插 pending」，
-      // 所以只要 inFlight 里出现了并发写入的新 pending，后面的 currentHash 就一定不等于 live；
-      // 反之并发写入落在这之后时，其 id 不在 pendingIds 里，也不会被 settlePendingInstalls 误标成 ok。
-      const inFlight = await listInFlightInstalls(db)
-      const currentHash = await manifestHash(await listManifestPlugins(db))
-      if (currentHash === live) {
-        const building = inFlight.some((r) => r.status === 'building')
-        if (!building) {
-          const pendingIds = inFlight.filter((r) => r.status === 'pending').map((r) => r.id)
-          await settlePendingInstalls(db, pendingIds)
-          return { skipped: true, reason: '插件清单已与线上部署一致，不需要构建' }
-        }
-      } else {
-        buildHash = currentHash
-      }
-    }
-  }
-  const build = await triggerProjectionBuild(scope, deps, undefined, buildHash)
+  const synced = await trySettleIfSynced(scope, deps, hash)
+  if (synced.settled) return synced.response
+  const build = await triggerProjectionBuild(scope, deps, undefined, synced.currentHash)
   return build.ok ? { buildUuid: build.buildUuid } : { error: build.error }
 }
 
 export const BUILD_DEFERRED: BuildResponse = { skipped: true, reason: '按请求暂不构建：改完之后调一次 POST /admin/builds' }
+
+/**
+ * 按请求暂不构建（`build: false`）：不触发构建，但如果这次改动恰好把 D1 清单恢复成了与线上部署一致
+ * （例如暂存装了 A 又暂存移除 A），仍把当前 pending 账本记录收敛为 ok，避免留下无人触发的过期 pending。
+ */
+export async function deferBuildAfterChange(
+  scope: RequestScope,
+  deps: AdminDeps,
+  hash: string,
+): Promise<BuildResponse> {
+  const synced = await trySettleIfSynced(scope, deps, hash)
+  return synced.settled ? synced.response : BUILD_DEFERRED
+}
 
 // ---------- 构建触发与账本 ----------
 

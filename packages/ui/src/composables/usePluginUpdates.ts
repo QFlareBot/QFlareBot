@@ -30,12 +30,15 @@ export function usePluginUpdates(build: BuildState) {
   const selected = ref(new Set<string>())
   const checking = ref('')
   const checkingAll = ref(false)
+  const checkingBusy = computed(() => checkingAll.value || !!checking.value)
   const updating = ref('')
-  const updatingBatch = ref(false)
+  const batchMode = ref<'build' | 'stage' | null>(null)
+  const updatingBatch = computed(() => batchMode.value !== null)
+  let checkSeq = 0
 
-  /** 能检查更新的：面板装的，而且线上就是 D1 里那一份——升级还没生效的先别叠加新的 */
+  /** 能检查更新的：面板装的、没在卸载中，而且线上就是 D1 里那一份——升级还没生效的先别叠加新的 */
   function canCheck(p: PluginInfo): boolean {
-    if (!p.installed) return false
+    if (!p.installed || p.removing) return false
     const m = build.managedOf(p)
     return !m || m.state === 'deployed'
   }
@@ -48,9 +51,10 @@ export function usePluginUpdates(build: BuildState) {
     return u.version && u.version !== p.version ? `${u.version} · ${sha}` : `新提交 ${sha}（版本号未变）`
   }
 
-  /** 查一个插件；有更新返回 true。新增了 DO 类的不默认勾上 */
-  async function applyCheck(p: PluginInfo): Promise<boolean> {
+  /** 查一个插件；有更新返回 true。新增了 DO 类的不默认勾上；回包过期或状态已变时丢弃结果 */
+  async function applyCheck(p: PluginInfo, seq: number): Promise<boolean> {
     const res = await api.checkPluginUpdate(p.name)
+    if (seq !== checkSeq || !canCheck(p)) return false
     if (res.upToDate || !res.latestSource) {
       checkedLatest.value[p.name] = true
       delete available.value[p.name]
@@ -71,12 +75,16 @@ export function usePluginUpdates(build: BuildState) {
   }
 
   async function checkOne(p: PluginInfo) {
+    if (checkingBusy.value || updatingBatch.value || !!updating.value) return
+    const seq = ++checkSeq
     checking.value = p.name
     try {
-      const found = await applyCheck(p)
+      const found = await applyCheck(p, seq)
+      if (seq !== checkSeq || !canCheck(p)) return
       const u = available.value[p.name]
       push(found && u ? `${p.displayName} 有更新：${updateLabel(p, u)}` : `${p.displayName} 已是最新`, 'success')
     } catch (e) {
+      if (seq !== checkSeq) return
       delete checkedLatest.value[p.name]
       push((e as Error).message, 'error')
     } finally {
@@ -86,20 +94,26 @@ export function usePluginUpdates(build: BuildState) {
 
   async function checkAll() {
     const targets = checkable.value
-    if (!targets.length || checkingAll.value) return
+    if (!targets.length || checkingBusy.value || updatingBatch.value || !!updating.value) return
+    const seq = ++checkSeq
     checkingAll.value = true
     let found = 0
     const errors: string[] = []
-    await eachLimit(targets, 4, async (p) => {
-      try {
-        if (await applyCheck(p)) found += 1
-      } catch (e) {
-        errors.push(`${p.name}：${(e as Error).message}`)
-      }
-    })
-    checkingAll.value = false
+    try {
+      await eachLimit(targets, 4, async (p) => {
+        if (seq !== checkSeq) return
+        try {
+          if (await applyCheck(p, seq)) found += 1
+        } catch (e) {
+          if (seq === checkSeq) errors.push(`${p.name}：${(e as Error).message}`)
+        }
+      })
+    } finally {
+      checkingAll.value = false
+    }
+    if (seq !== checkSeq) return
     if (errors.length) push(`有 ${errors.length} 个检查失败：${errors.join('；')}`, 'warning')
-    push(found ? `${found} 个插件有更新，勾选后点「更新选中」只构建一次` : '全部已是最新', 'success')
+    push(found ? `${found} 个插件有更新，勾选后可「暂存选中」或直接更新构建` : '全部已是最新', 'success')
   }
 
   function toggleSelected(name: string, on: boolean) {
@@ -108,46 +122,61 @@ export function usePluginUpdates(build: BuildState) {
   }
 
   /**
-   * 勾选的按依赖顺序逐个写进清单（build: false，不构建），全部写完只触发一次构建。
+   * 勾选的按依赖顺序逐个写进清单（build: false，不构建）；默认全部写完只触发一次构建，传 `{ build: false }` 仅暂存。
    *
    * 顺序与市场批量安装同一个 installOrder：新版本可能依赖同一批里别的插件（新）提供的服务，排在提供者前面会被拒。
    * 检查更新拿不到新版本的 depends / services，只能按线上这一份排（依赖关系一般不变）；
    * 新版本新加的依赖关系由 writeBatch 在「依赖未满足」时排到后面重试兜住。
    * 同一批的插件不算已经提供了服务，否则它们全都「就绪」、排序等于没排。
    */
-  async function updateSelected() {
+  async function updateSelected(opts: { build?: boolean } = {}) {
     const names = [...selected.value].filter((n) => available.value[n])
-    if (!names.length || updatingBatch.value) return
-    updatingBatch.value = true
-    const batch = new Set(names)
-    const live = new Map(plugins.value.map((p) => [p.name, p]))
-    const provided = new Set(plugins.value.filter((p) => !batch.has(p.name)).flatMap((p) => [p.name, ...p.services]))
-    const ordered = installOrder(
-      names.map((name) => ({
-        name,
-        depends: live.get(name)?.depends ?? [],
-        provides: [name, ...(live.get(name)?.services ?? [])],
-        source: available.value[name]!.source,
-      })),
-      provided,
-    )
-    const { done, failed, warnings, build: triggered } = await writeBatch(ordered, api)
-    for (const n of done) {
-      delete available.value[n]
-      selected.value.delete(n)
+    if (!names.length || checkingBusy.value || updatingBatch.value || !!updating.value) return
+    checkSeq += 1
+    const deferBuild = opts.build === false
+    batchMode.value = deferBuild ? 'stage' : 'build'
+    try {
+      const batch = new Set(names)
+      const live = new Map(plugins.value.map((p) => [p.name, p]))
+      const provided = new Set(plugins.value.filter((p) => !batch.has(p.name)).flatMap((p) => [p.name, ...p.services]))
+      const ordered = installOrder(
+        names.map((name) => ({
+          name,
+          depends: live.get(name)?.depends ?? [],
+          provides: [name, ...(live.get(name)?.services ?? [])],
+          source: available.value[name]!.source,
+        })),
+        provided,
+      )
+      const { done, failed, warnings, build: triggered } = await writeBatch(ordered, api, { build: !deferBuild })
+      for (const n of done) {
+        delete available.value[n]
+        selected.value.delete(n)
+      }
+      if (deferBuild) {
+        if (done.length) push(`已暂存 ${done.length} 个插件更新到待构建清单，可继续安装、更新或卸载其他插件后一并构建`, 'success')
+      } else if (triggered?.ok) {
+        push(`已提交 ${done.length} 个插件的更新，只触发了一次构建，上线后版本号会变化`, 'success')
+      } else if (triggered) {
+        push(`${done.length} 个更新已写进清单，但触发构建失败：${triggered.error}——可在「未上线的改动」里重新构建`, 'warning')
+      }
+      if (failed.length) push(`有 ${failed.length} 个没更新：${failed.join('；')}`, 'error')
+      if (warnings.length) push(`提醒：${warnings.join('；')}`, 'warning')
+    } catch (e) {
+      push((e as Error).message, 'error')
+    } finally {
+      batchMode.value = null
+      void build.refreshAll()
     }
-    if (triggered?.ok) push(`已提交 ${done.length} 个插件的更新，只触发了一次构建，上线后版本号会变化`, 'success')
-    else if (triggered) push(`${done.length} 个更新已写进清单，但触发构建失败：${triggered.error}——可在「未上线的改动」里重新构建`, 'warning')
-    if (failed.length) push(`有 ${failed.length} 个没更新：${failed.join('；')}`, 'error')
-    if (warnings.length) push(`提醒：${warnings.join('；')}`, 'warning')
-    updatingBatch.value = false
-    void build.refreshAll()
   }
+
+  const stageSelected = () => updateSelected({ build: false })
 
   /** 单个更新：钉在检查时看到的那个 commit，就地构建 */
   async function updateOne(p: PluginInfo) {
     const u = available.value[p.name]
-    if (!u) return
+    if (!u || checkingBusy.value || updatingBatch.value || !!updating.value) return
+    checkSeq += 1
     updating.value = p.name
     try {
       const res = await api.installPlugin(u.source)
@@ -170,7 +199,9 @@ export function usePluginUpdates(build: BuildState) {
     selected,
     checking,
     checkingAll,
+    checkingBusy,
     updating,
+    batchMode,
     updatingBatch,
     canCheck,
     checkable,
@@ -180,6 +211,7 @@ export function usePluginUpdates(build: BuildState) {
     checkAll,
     toggleSelected,
     updateSelected,
+    stageSelected,
     updateOne,
   }
 }

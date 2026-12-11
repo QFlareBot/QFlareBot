@@ -213,3 +213,26 @@ describe('api/client session 与 401 处理', () => {
     expect(onLogout).toHaveBeenCalledTimes(1)
   })
 })
+
+describe('api.uninstallPlugin 参数编码', () => {
+  it('兼容旧的 boolean 参数，同时支持 { purge, build: false } 组合', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) => jsonResponse(200, { ok: true }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await api.uninstallPlugin('foo')
+    await api.uninstallPlugin('foo', true)
+    await api.uninstallPlugin('foo', false)
+    await api.uninstallPlugin('foo', { build: false })
+    await api.uninstallPlugin('foo', { purge: true, build: false })
+    await api.uninstallPlugin('foo', { purge: true, build: true })
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [init?.method, url])).toEqual([
+      ['DELETE', '/admin/manifest/plugins/foo'],
+      ['DELETE', '/admin/manifest/plugins/foo?purge=true'],
+      ['DELETE', '/admin/manifest/plugins/foo'],
+      ['DELETE', '/admin/manifest/plugins/foo?build=false'],
+      ['DELETE', '/admin/manifest/plugins/foo?purge=true&build=false'],
+      ['DELETE', '/admin/manifest/plugins/foo?purge=true'],
+    ])
+  })
+})

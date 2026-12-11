@@ -170,18 +170,19 @@ async function patchBuildRows(
   }
 }
 
-/** 卡死收敛：超过 24h 仍是非终态的记录按失败处理，避免账本永远"构建中"（实际结果未知）。纯 D1，不联网 */
+/** 卡死收敛：超过 24h 仍是非终态的记录按失败处理，避免账本永远"构建中"或"待构建"。纯 D1，不联网 */
 async function settleStaleRecords(db: D1Database, rows: InstallRecord[]): Promise<void> {
   const STALE_MS = 24 * 60 * 60 * 1000
-  const message = '构建状态超过 24h 未同步，已按失败处理（实际结果未知）'
+  const buildingStaleMessage = '构建状态超过 24h 未同步，已按失败处理（实际结果未知）'
+  const stagedStaleMessage = '暂存超过 24h 未触发构建，可点重新构建或撤销'
   for (const row of rows) {
     if (!inFlight(row) || Date.now() - row.ts <= STALE_MS) continue
     if (row.buildUuid) {
-      await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', error: message })
+      await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', error: buildingStaleMessage })
     } else {
-      await updateInstallById(db, row.id, { status: 'failed', error: message })
+      await updateInstallById(db, row.id, { status: 'failed', error: stagedStaleMessage })
       row.status = 'failed'
-      row.error = message
+      row.error = stagedStaleMessage
     }
   }
 }

@@ -178,9 +178,16 @@ export const api = {
     }>('POST', `/manifest/plugins/${encodeURIComponent(name)}/update`),
   triggerBuild: (branch?: string) => request<TriggerBuildResult>('POST', '/builds', branch ? { branch } : undefined),
   builds: () => request<{ ok: true; builds: InstallRecord[]; syncError?: string }>('GET', '/builds'),
-  /** purge 为真时连插件数据一起清；默认保留，之后会在存储页列为孤儿 */
-  uninstallPlugin: (name: string, purge = false) =>
-    request<UninstallResult>('DELETE', `/manifest/plugins/${encodeURIComponent(name)}${purge ? '?purge=true' : ''}`),
+  /** purge 为真时连插件数据一起清；默认保留，之后会在存储页列为孤儿。build: false 只写清单不立即构建 */
+  uninstallPlugin: (name: string, opts: boolean | { purge?: boolean; build?: boolean } = false) => {
+    const purge = typeof opts === 'boolean' ? opts : Boolean(opts.purge)
+    const deferBuild = typeof opts === 'object' && opts.build === false
+    const qs = new URLSearchParams()
+    if (purge) qs.set('purge', 'true')
+    if (deferBuild) qs.set('build', 'false')
+    const suffix = qs.toString()
+    return request<UninstallResult>('DELETE', `/manifest/plugins/${encodeURIComponent(name)}${suffix ? `?${suffix}` : ''}`)
+  },
   /** 细粒度 API 令牌（供开发 Agent / CLI / 脚本按权限调用管理 API） */
   tokens: () => request<ApiTokensListResult>('GET', '/tokens'),
   createToken: (body: { name: string; scopes: string[]; expiresInDays: number | null }) =>

@@ -1,6 +1,6 @@
 import { hasAnyScope, insufficientScopeResponse } from './apiTokens.js'
 import type { AuthResult } from './auth.js'
-import { BUILD_DEFERRED, buildAfterChange } from './buildTrigger.js'
+import { buildAfterChange, deferBuildAfterChange } from './buildTrigger.js'
 import { error, json, readJson, readTextWithLimit } from './http.js'
 import {
   blockingProblem,
@@ -88,18 +88,21 @@ export async function installManifestPlugin(
   if (body?.dryRun === true) {
     const preview = await previewInstall(source, scope, deps, body.batchPreview === true)
     if (!preview.ok) return error(preview.error, preview.status, preview.code)
+    if (resolved.notice) preview.preview.warnings.push(resolved.notice)
     return json({ ok: true, dryRun: true, ...preview.preview })
   }
 
   // acknowledgeDurableObjects 已废弃：照旧把它读进来（老面板会传），但不再影响任何判断
   const out = await installFromSource(source, scope, deps)
   if (!out.ok) return error(out.error, out.status, out.code)
+  if (resolved.notice) out.warnings.push(resolved.notice)
 
   // 就地触发构建：只改 D1 清单的话，插件根本不在正在运行的 bundle 里——装了等于没装。
   // 卸载与一键更新一直是这么做的，安装以前漏了，靠面板前端补发一次；
   // 于是 curl / 脚本装完什么都不会发生，账本留一条 pending 挂到 24h 后被收敛成失败。
   // 触发失败不回滚安装（清单已经改了，回滚只会更乱），如实报出来让用户重试构建。
-  const build = body?.build === false ? BUILD_DEFERRED : await buildAfterChange(scope, deps, out.hash)
+  const build =
+    body?.build === false ? await deferBuildAfterChange(scope, deps, out.hash) : await buildAfterChange(scope, deps, out.hash)
   return json({
     ok: true,
     plugin: out.plugin,
@@ -128,7 +131,7 @@ async function previewInstall(
   scope: RequestScope,
   deps: AdminDeps,
   batchPreview: boolean,
-): Promise<{ ok: true; preview: Record<string, unknown> } | Failure> {
+): Promise<{ ok: true; preview: Record<string, unknown> & { warnings: string[] } } | Failure> {
   const inspected = await inspectSource(source, scope, deps)
   if (!inspected.ok) return inspected
   const blocked = blockingProblem(inspected, deps)
@@ -200,26 +203,110 @@ class ResolveCommitError extends Error {
   }
 }
 
+const HEX_REF = /^[0-9a-f]{7,40}$/i
+
+interface CommitsAtomFeed {
+  sha: string | null
+  defaultBranch: string | null
+}
+
+function decodeXmlEntities(s: string): string {
+  return s.replace(/&(?:amp|lt|gt|quot|apos|#[xX][0-9a-fA-F]+|#\d+);/g, (entity) => {
+    switch (entity) {
+      case '&amp;':
+        return '&'
+      case '&lt;':
+        return '<'
+      case '&gt;':
+        return '>'
+      case '&quot;':
+        return '"'
+      case '&apos;':
+        return "'"
+      default: {
+        const code =
+          entity.startsWith('&#x') || entity.startsWith('&#X')
+            ? parseInt(entity.slice(3, -1), 16)
+            : parseInt(entity.slice(2, -1), 10)
+        return Number.isFinite(code) && code >= 0 && code <= 0x10ffff ? String.fromCodePoint(code) : entity
+      }
+    }
+  })
+}
+
+function decodeBranchSegments(raw: string): string | null {
+  const cleaned = raw.replace(/[?#].*$/, '').replace(/^\/+|\/+$/g, '')
+  if (!cleaned) return null
+  return cleaned
+    .split('/')
+    .map((seg) => {
+      try {
+        return decodeURIComponent(seg)
+      } catch {
+        return seg
+      }
+    })
+    .join('/')
+}
+
 /**
- * 从仓库的 commits.atom（或指定分支/tag 的 commits/<ref>.atom）解析最新 commit。
- * 不走匿名 GitHub API：Workers 共享出口 IP，60 次/小时的限额会被打爆；atom feed 宽松且无需鉴权。
- * 私有仓库的 atom 401/404——只支持公开仓库。
+ * 从 commits.atom 的 feed 头部（第一个 `<entry>` 之前）解析仓库默认分支名。
+ * GitHub 的 `commits.atom` 头部带 `<link rel="alternate" href="https://github.com/<o>/<r>/commits/<branch>"/>`
+ * 与 `<id>tag:github.com,2008:/<o>/<r>/commits/<branch></id>`，无需走受限的 api.github.com。
  */
-export async function resolveLatestCommit(
+function parseDefaultBranchFromAtom(xml: string): string | null {
+  const entryIdx = xml.search(/<entry[\s>]/i)
+  const header = entryIdx === -1 ? xml : xml.slice(0, entryIdx)
+
+  for (const match of header.matchAll(/<link\b[^>]*>/gi)) {
+    const tag = match[0]
+    if (!/\brel\s*=\s*(?:"alternate"|'alternate')/i.test(tag)) continue
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag)
+    const rawHref = hrefMatch?.[1] ?? hrefMatch?.[2]
+    if (!rawHref) continue
+    const href = decodeXmlEntities(rawHref)
+    const commitsMatch = /^https?:\/\/(?:www\.)?github\.com\/[^/]+\/[^/]+\/commits\/(.+)$/i.exec(href)
+    if (commitsMatch?.[1]) {
+      const branch = decodeBranchSegments(commitsMatch[1])
+      if (branch) return branch
+    }
+  }
+
+  const idMatch = /<id>\s*tag:github\.com,\d+:\/[^/]+\/[^/]+\/commits\/([^<]+)<\/id>/i.exec(header)
+  if (idMatch?.[1]) {
+    const branch = decodeBranchSegments(decodeXmlEntities(idMatch[1].trim()))
+    if (branch) return branch
+  }
+
+  return null
+}
+
+function parseFirstCommitShaFromAtom(xml: string): string | null {
+  const firstEntry = /<entry\b[^>]*>[\s\S]*?<\/entry>/i.exec(xml)?.[0] ?? ''
+  const sha = /commit\/([0-9a-f]{40})<\/id>/i.exec(firstEntry)?.[1]
+  return sha ? sha.toLowerCase() : null
+}
+
+/** 拉取仓库的 commits.atom（或指定 ref 的 commits/<ref>.atom）并解析首条提交与 feed 头部默认分支 */
+async function fetchCommitsAtom(
   owner: string,
   repo: string,
   fetchImpl: typeof fetch,
   ref?: string | null,
-): Promise<string> {
+  signal?: AbortSignal,
+): Promise<CommitsAtomFeed> {
   const encodedRef = ref ? ref.split('/').map(encodeURIComponent).join('/') : null
   const url = encodedRef
     ? `https://github.com/${owner}/${repo}/commits/${encodedRef}.atom`
     : `https://github.com/${owner}/${repo}/commits.atom`
+  const fetchSignal = signal
+    ? AbortSignal.any([AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS), signal])
+    : AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS)
   let res: Response
   try {
     res = await fetchImpl(url, {
       redirect: 'follow',
-      signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+      signal: fetchSignal,
     })
   } catch (err) {
     throw new ResolveCommitError(
@@ -235,21 +322,68 @@ export async function resolveLatestCommit(
       res.status === 404 ? 400 : 502,
     )
   }
+  if (signal?.aborted) {
+    await res.body?.cancel().catch(() => {})
+    throw signal.reason ?? new Error('aborted')
+  }
   const xml = await readTextWithLimit(res, GITHUB_BODY_MAX_BYTES)
-  const firstEntry = /<entry>[\s\S]*?<\/entry>/.exec(xml)?.[0] ?? ''
-  const sha = /commit\/([0-9a-f]{40})<\/id>/i.exec(firstEntry)?.[1]
+  return {
+    sha: parseFirstCommitShaFromAtom(xml),
+    defaultBranch: parseDefaultBranchFromAtom(xml),
+  }
+}
+
+/** 探测仓库默认分支的 commits.atom：仅用于生成非默认分支提示，任何错误均静默吞掉、绝不阻断安装 */
+async function fetchDefaultBranchAtom(
+  owner: string,
+  repo: string,
+  fetchImpl: typeof fetch,
+  signal?: AbortSignal,
+): Promise<CommitsAtomFeed | null> {
+  try {
+    return await fetchCommitsAtom(owner, repo, fetchImpl, null, signal)
+  } catch {
+    return null
+  }
+}
+
+function branchNotice(ref: string, sha: string, defaultAtom: CommitsAtomFeed | null): string | undefined {
+  if (defaultAtom?.defaultBranch) {
+    if (ref === defaultAtom.defaultBranch) return undefined
+    return `链接指定了分支 ${ref}：这次装的是它的最新提交，但以后检查更新、一键更新都会跟默认分支 ${defaultAtom.defaultBranch} 走，不会跟 ${ref}`
+  }
+  if (defaultAtom?.sha) {
+    if (defaultAtom.sha === sha) return undefined
+    return `链接指定了分支 ${ref}：这次装的是它的最新提交，但以后检查更新、一键更新都会跟仓库的默认分支走，不会跟 ${ref}`
+  }
+  return `链接指定了分支 ${ref}：这次装的是它的最新提交，但以后检查更新、一键更新都会跟仓库的默认分支（${ref} 就是默认分支的话可以忽略）走，不会跟 ${ref}`
+}
+
+/**
+ * 从仓库的 commits.atom（或指定分支/tag 的 commits/<ref>.atom）解析最新 commit。
+ * 不走匿名 GitHub API：Workers 共享出口 IP，60 次/小时的限额会被打爆；atom feed 宽松且无需鉴权。
+ * 私有仓库的 atom 401/404——只支持公开仓库。
+ */
+export async function resolveLatestCommit(
+  owner: string,
+  repo: string,
+  fetchImpl: typeof fetch,
+  ref?: string | null,
+): Promise<string> {
+  const { sha } = await fetchCommitsAtom(owner, repo, fetchImpl, ref)
   if (!sha) throw new ResolveCommitError('commits.atom 里没有解析到 commit——仓库或分支是空的？', 400)
-  return sha.toLowerCase()
+  return sha
 }
 
 /**
  * 把宽松来源（GitHub URL、`owner/repo`、`git:owner/repo@latest`、`git:owner/repo@branch`）解析为钉住 SHA 的
  * `git:<owner>/<repo>@<sha>[#<subdir>]`；已经是精确 commit SHA 时零额外网络请求。
+ * 指定非默认分支时附带提醒，避免用户误以为后续检查更新会继续跟踪该分支。
  */
 async function resolveInstallSource(
   rawSource: string,
   fetchImpl: typeof fetch,
-): Promise<{ ok: true; source: string } | { ok: false; error: string; status: number }> {
+): Promise<{ ok: true; source: string; notice?: string } | { ok: false; error: string; status: number }> {
   const parsed = parseInstallSourceInput(rawSource)
   if (!parsed) {
     return {
@@ -259,19 +393,53 @@ async function resolveInstallSource(
     }
   }
   if (parsed.kind === 'pinned') return { ok: true, source: parsed.source }
-  try {
-    const sha = await resolveLatestCommit(parsed.owner, parsed.repo, fetchImpl, parsed.ref)
-    return {
-      ok: true,
-      source: gitSourceAt(
-        { owner: parsed.owner, repo: parsed.repo, sha, ...(parsed.subdir ? { subdir: parsed.subdir } : {}) },
-        sha,
-      ),
+
+  const ref = parsed.ref
+  if (ref === null) {
+    try {
+      const sha = await resolveLatestCommit(parsed.owner, parsed.repo, fetchImpl)
+      return {
+        ok: true,
+        source: gitSourceAt(
+          { owner: parsed.owner, repo: parsed.repo, sha, ...(parsed.subdir ? { subdir: parsed.subdir } : {}) },
+          sha,
+        ),
+      }
+    } catch (err) {
+      if (err instanceof ResolveCommitError) return { ok: false, status: err.status, error: err.message }
+      return { ok: false, status: 502, error: err instanceof Error ? err.message : String(err) }
     }
+  }
+
+  const looksLikeHex = HEX_REF.test(ref)
+  // 非 hex ref 必然是分支或标签，并行拉 commits.atom 省掉一次往返；hex ref 可能是短 SHA，先只拉目标提交
+  const defaultAtomAbort = looksLikeHex ? null : new AbortController()
+  const defaultAtomPromise = defaultAtomAbort
+    ? fetchDefaultBranchAtom(parsed.owner, parsed.repo, fetchImpl, defaultAtomAbort.signal)
+    : null
+
+  let sha: string
+  try {
+    sha = await resolveLatestCommit(parsed.owner, parsed.repo, fetchImpl, ref)
   } catch (err) {
+    defaultAtomAbort?.abort()
+    await defaultAtomPromise
     if (err instanceof ResolveCommitError) return { ok: false, status: err.status, error: err.message }
     return { ok: false, status: 502, error: err instanceof Error ? err.message : String(err) }
   }
+
+  const source = gitSourceAt(
+    { owner: parsed.owner, repo: parsed.repo, sha, ...(parsed.subdir ? { subdir: parsed.subdir } : {}) },
+    sha,
+  )
+
+  if (looksLikeHex && sha.startsWith(ref.toLowerCase())) {
+    return { ok: true, source }
+  }
+
+  const defaultAtom = defaultAtomPromise ? await defaultAtomPromise : await fetchDefaultBranchAtom(parsed.owner, parsed.repo, fetchImpl)
+  const notice = branchNotice(ref, sha, defaultAtom)
+  return { ok: true, source, ...(notice ? { notice } : {}) }
 }
 
 /** 同一个仓库（连同子目录）钉到另一个 commit 的 source：`git:<owner>/<repo>@<sha>[#<子目录>]` */
