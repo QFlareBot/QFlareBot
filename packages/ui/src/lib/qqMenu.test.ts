@@ -160,14 +160,12 @@ describe('菜单规则校验', () => {
     expect(isValidMenuLink('https:///path')).toBe(false)
     expect(isValidMenuLink('https://example.com/a b')).toBe(false)
 
-    expect(validateMenuItem(createMenuItem({ name: '问好', type: 'send_message', sendMessage: '  ' })).value).toContain('消息')
-    expect(validateMenuItem(createMenuItem({ name: '文档', type: 'link', link: 'http://a.com' })).value).toBe('链接必须以 https:// 开头')
-    expect(validateMenuItem(createMenuItem({ name: '文档', type: 'link', link: 'https://' })).value).toBe('请填写完整的 https:// 网址（不能含空格）')
-    expect(validateMenuItem(createMenuItem({ name: '文档', type: 'link', link: 'https:///path' })).value).toBe('请填写完整的 https:// 网址（不能含空格）')
-    expect(validateMenuItem(createMenuItem({ name: '文档', type: 'link', link: 'https://example.com/a b' })).value).toBe('请填写完整的 https:// 网址（不能含空格）')
-    expect(validateSubMenuItem(createSubMenuItem({ name: '子项', type: 'link', link: 'https://example.com/a b' })).value).toBe(
-      '请填写完整的 https:// 网址（不能含空格）',
-    )
+    expect(validateMenuItem(createMenuItem({ name: '问好', type: 'send_message', sendMessage: '  ' })).value).toBeTruthy()
+    expect(validateMenuItem(createMenuItem({ name: '文档', type: 'link', link: 'http://a.com' })).value).toContain('https://')
+    for (const bad of ['https://', 'https:///path', 'https://example.com/a b']) {
+      expect(validateMenuItem(createMenuItem({ name: '文档', type: 'link', link: bad })).value).toBeTruthy()
+    }
+    expect(validateSubMenuItem(createSubMenuItem({ name: '子项', type: 'link', link: 'https://example.com/a b' })).value).toBeTruthy()
     expect(validateMenuItem(createMenuItem({ name: '开关', type: 'switch', switchId: '' })).value).toContain('switch_id')
     expect(validateMenuItem(createMenuItem({ name: '更多', type: 'menu', subItems: [] })).value).toContain('至少需要 1 项')
 

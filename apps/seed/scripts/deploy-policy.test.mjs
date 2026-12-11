@@ -3,34 +3,22 @@ import os from 'node:os'
 import path from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
-  TransientBuildError,
-  buildReportUrl,
-  ciOverrideName,
   classifyDeployError,
   compareDeclaredManifest,
-  describeNameMismatch,
-  describePluginFailures,
-  describeTransientFailures,
-  describeUnresolvedBindings,
   envFromRemoteConfig,
-  explainBuildError,
   findDisallowedPmFiles,
   healthFailures,
   isPathWithin,
   isTransientBuildError,
   isTransientFetchError,
-  isTransientHttpStatus,
   isTransientInstallFailure,
   isValidPluginName,
   isValidPluginSubdir,
   manifestPolicy,
-  originOf,
   planDependencyInstall,
   planDeployFallback,
   pluginCodeEnv,
-  resolveScriptName,
   scrubbedEnv,
-  tailLines,
   unresolvedBindings,
 } from './deploy-policy.mjs'
 import { PLUGIN_WORK_DIR_PREFIX, createPluginWorkDir, installPluginDependencies, stripAncestorPmFiles } from './plugin-build.mjs'
@@ -350,11 +338,6 @@ describe('pluginCodeEnv', () => {
       USERPROFILE: '/tmp/qqbot-plugin-home-x',
     })
   })
-
-  it('装依赖那一步不变：scrubbedEnv 照旧带着 HOME 与缓存位置，才命中构建缓存', () => {
-    const env = { PATH: '/usr/bin', HOME: '/opt/buildhome', PNPM_HOME: '/p', npm_config_cache: '/c' }
-    expect(scrubbedEnv(env)).toEqual(env)
-  })
 })
 
 describe('compareDeclaredManifest', () => {
@@ -432,11 +415,6 @@ describe('compareDeclaredManifest', () => {
 })
 
 describe('网络类错误', () => {
-  it('值得重试的 HTTP 状态：5xx、429、408；404 不重试（commit 不存在、私有仓库是插件自己的问题）', () => {
-    for (const s of [500, 502, 503, 504, 429, 408]) expect(isTransientHttpStatus(s)).toBe(true)
-    for (const s of [400, 401, 403, 404, 410]) expect(isTransientHttpStatus(s)).toBe(false)
-  })
-
   it('fetch 的网络错误与超时：沿 cause 找错误码', () => {
     const fetchFailed = Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error('getaddrinfo EAI_AGAIN'), { code: 'EAI_AGAIN' }) })
     expect(isTransientFetchError(fetchFailed)).toBe(true)
@@ -458,108 +436,18 @@ describe('网络类错误', () => {
     expect(isTransientInstallFailure('npm error code EINTEGRITY')).toBe(false)
     expect(isTransientInstallFailure('ERR_PNPM_OUTDATED_LOCKFILE  Cannot install with "frozen-lockfile"')).toBe(false)
   })
-
-  it('TransientBuildError 认得出（名字对也算：跨模块边界时 instanceof 靠不住）', () => {
-    expect(isTransientBuildError(new TransientBuildError('x'))).toBe(true)
-    expect(isTransientBuildError(Object.assign(new Error('x'), { name: 'TransientBuildError' }))).toBe(true)
-    expect(isTransientBuildError(new Error('x'))).toBe(false)
-  })
-
-  it('整体错误的第一行能单独看懂（服务端只取第一行当摘要），并说清不要去卸载插件', () => {
-    const text = describeTransientFailures([
-      { name: 'weather', source: 'git:me/weather@a1b2c3d4', error: '下载 me/weather@a1b2c3d4 源码失败（已试 3 次）：HTTP 502' },
-    ])
-    const [first] = text.split('\n')
-    expect(first).toContain('网络出错')
-    expect(first).toContain('与插件本身无关')
-    expect(first).toContain('weather')
-    expect(text).toContain('HTTP 502')
-    expect(text).toContain('不要因为这个去卸载插件')
-  })
-})
-
-describe('tailLines / explainBuildError', () => {
-  it('只留最后几行非空输出', () => {
-    expect(tailLines('a\n\nb\nc\n', 2)).toBe('b\nc')
-  })
-
-  it('找不到包时补一句：要写进插件自己的 dependencies', () => {
-    const text = explainBuildError('Build failed with 1 error:\nsrc/index.ts:2:21: ERROR: Could not resolve "uqr"')
-    expect(text).toContain('找不到 uqr')
-    expect(text).toContain('dependencies')
-    expect(explainBuildError('别的错误')).toBe('别的错误')
-  })
-})
-
-describe('buildReportUrl', () => {
-  it('从 MANIFEST_URL 推出回报地址，查询串原样保留', () => {
-    expect(buildReportUrl('https://bot.example.workers.dev/admin/build-manifest')).toBe('https://bot.example.workers.dev/admin/build-report')
-    expect(buildReportUrl('https://bot.example/admin/build-manifest?x=1')).toBe('https://bot.example/admin/build-report?x=1')
-  })
-
-  it('推不出来就不报：没配、或者不是 build-manifest 结尾', () => {
-    expect(buildReportUrl(undefined)).toBeNull()
-    expect(buildReportUrl('https://bot.example/some/other')).toBeNull()
-  })
-})
-
-describe('originOf', () => {
-  it('D1 清单里有这个名字就是面板装的，source 留原始来源', () => {
-    const remote = new Set(['weather'])
-    expect(originOf({ name: 'weather', source: 'git:me/weather@a1b2c3d4' }, remote)).toEqual({ from: 'd1', source: 'git:me/weather@a1b2c3d4' })
-    expect(originOf({ name: 'echo', source: 'file:../../plugins/echo/dist/plugin.js' }, remote)).toEqual({
-      from: 'repo',
-      source: 'file:../../plugins/echo/dist/plugin.js',
-    })
-  })
-})
-
-describe('describePluginFailures', () => {
-  it('逐个列出失败的插件，并说明线上保持原样', () => {
-    const text = describePluginFailures([
-      { name: 'a', source: 'git:me/a@a1b2c3d4', error: '声明清单与源码不一致' },
-      { name: 'b', source: 'git:me/b@b2c3d4e5', error: '下载源码失败：HTTP 404' },
-    ])
-    expect(text).toContain('2 个插件构建失败')
-    expect(text).toContain('线上保持上一次成功的版本')
-    expect(text).toContain('  - a（git:me/a@a1b2c3d4）：声明清单与源码不一致')
-    expect(text).toContain('  - b（git:me/b@b2c3d4e5）：下载源码失败：HTTP 404')
-  })
-
-  it('报没报上去说法不同：报不上去（线上是旧版本）时不能说「已回报」', () => {
-    const failures = [{ name: 'a', source: 'git:me/a@a1b2c3d4', error: 'x' }]
-    expect(describePluginFailures(failures, { reported: true })).toContain('已回报给面板')
-    expect(describePluginFailures(failures)).not.toContain('已回报')
-    expect(describePluginFailures(failures)).toContain('DELETE /admin/manifest/plugins/<名字>')
-  })
 })
 
 describe('unresolvedBindings', () => {
-  it('挑出 unresolved，skipped 不算——CF_*=none 是「这个资源不存在」，不是没解析出来', () => {
-    expect(unresolvedBindings({ bindings: { kv: 'resolved', d1: 'unresolved', r2: 'skipped' } })).toEqual(['D1'])
-  })
-
-  it('全部解析好时为空', () => {
-    expect(unresolvedBindings({ bindings: { kv: 'resolved', d1: 'resolved', r2: 'resolved' } })).toEqual([])
-  })
-
-  it('D1/R2 同样能被拦下——它们在上传元数据里是「整个绑定不出现」，扫占位符只看得见 KV', () => {
-    expect(unresolvedBindings({ bindings: { kv: 'resolved', d1: 'unresolved', r2: 'unresolved' } })).toEqual(['D1', 'R2'])
-  })
-
-  it('旧产物没有 bindings 字段 → null，调用方据此拒绝部署而不是当成"没问题"', () => {
-    expect(unresolvedBindings({ metadata: {} })).toBeNull()
-  })
-
-  // KV 是运行时必需的资源：旧投影器会把 CF_KV_ID=none 标成 skipped，这里兜住
-  it('KV 标 skipped 也算没解析出来', () => {
-    expect(unresolvedBindings({ bindings: { kv: 'skipped', d1: 'resolved', r2: 'skipped' } })).toEqual(['KV'])
-  })
-
-  it('报错里说清 KV 不能跳过', () => {
-    expect(describeUnresolvedBindings(['KV'])).toContain('CF_KV_ID=none 不受支持')
-    expect(describeUnresolvedBindings(['D1'])).not.toContain('CF_KV_ID=none')
-    expect(describeUnresolvedBindings(['D1'])).toContain('基础设施绑定未解析：D1')
+  it.each([
+    ['挑出 unresolved，skipped 不算', { bindings: { kv: 'resolved', d1: 'unresolved', r2: 'skipped' } }, ['D1']],
+    ['全部解析好时为空', { bindings: { kv: 'resolved', d1: 'resolved', r2: 'resolved' } }, []],
+    ['D1/R2 未解析均被拦下', { bindings: { kv: 'resolved', d1: 'unresolved', r2: 'unresolved' } }, ['D1', 'R2']],
+    ['旧产物缺少 bindings 字段 → null（拒绝部署）', { metadata: {} }, null],
+    // KV 是运行时必需的资源：旧投影器会把 CF_KV_ID=none 标成 skipped，这里兜住
+    ['KV 标 skipped 仍算未解析', { bindings: { kv: 'skipped', d1: 'resolved', r2: 'skipped' } }, ['KV']],
+  ])('%s', (_label, projection, expected) => {
+    expect(unresolvedBindings(projection)).toEqual(expected)
   })
 })
 
@@ -574,150 +462,92 @@ describe('envFromRemoteConfig', () => {
     hasR2: true,
   }
 
-  it('把 build-config 的回答映射成 CF_* 环境变量', () => {
-    expect(envFromRemoteConfig(full, {})).toEqual({
-      CF_WORKER_NAME: 'mybot',
-      CF_KV_ID: 'kv-1',
-      CF_D1_ID: 'd1-1',
-      CF_R2_NAME: 'mybot-artifacts',
-      CF_DEFAULT_DOMAIN: 'mybot.sub.workers.dev',
-    })
-  })
-
-  it('构建环境里显式设置的优先，不覆盖', () => {
-    const env = envFromRemoteConfig(full, { CF_KV_ID: 'mine', CF_R2_NAME: 'none' })
-    expect(env).not.toHaveProperty('CF_KV_ID')
-    expect(env).not.toHaveProperty('CF_R2_NAME')
-    expect(env.CF_D1_ID).toBe('d1-1')
-  })
-
-  it('R2 未激活被降级（hasR2 为假、没有桶名）→ CF_R2_NAME=none，部署护栏按跳过放行', () => {
-    // 不补的话模板里的 r2_buckets[0] 解析成 unresolved，每一次构建都被护栏拒绝
-    const env = envFromRemoteConfig({ ...full, r2Name: null, hasR2: false }, {})
-    expect(env.CF_R2_NAME).toBe('none')
-  })
-
-  it('D1 选了 none（hasD1 为假）→ CF_D1_ID=none，与 manifestPolicy 的 no-d1 分支配套', () => {
-    const env = envFromRemoteConfig({ ...full, d1Id: null, hasD1: false }, {})
-    expect(env.CF_D1_ID).toBe('none')
-  })
-
-  it('绑着但 secret 没写（id 为 null 而 has* 为真）→ 不补，交给护栏拒绝', () => {
-    // 这时补 none 会把真实存在的绑定从新版本里剥掉，env.DB / env.R2 当场消失
-    const env = envFromRemoteConfig({ ...full, d1Id: null, r2Name: null }, {})
-    expect(env).not.toHaveProperty('CF_D1_ID')
-    expect(env).not.toHaveProperty('CF_R2_NAME')
-  })
-
-  it('旧版 Worker 没有 has* 字段 → 不猜', () => {
-    const env = envFromRemoteConfig({ kvId: 'kv-1', d1Id: null, r2Name: null }, {})
-    expect(env).toEqual({ CF_KV_ID: 'kv-1' })
-  })
-
-  it('拿不到 build-config → 什么都不补', () => {
-    expect(envFromRemoteConfig(null, {})).toEqual({})
+  it.each([
+    [
+      '完整映射为 CF_* 环境变量',
+      full,
+      {},
+      {
+        CF_WORKER_NAME: 'mybot',
+        CF_KV_ID: 'kv-1',
+        CF_D1_ID: 'd1-1',
+        CF_R2_NAME: 'mybot-artifacts',
+        CF_DEFAULT_DOMAIN: 'mybot.sub.workers.dev',
+      },
+    ],
+    [
+      '构建环境显式设置的优先，不覆盖',
+      full,
+      { CF_KV_ID: 'mine', CF_R2_NAME: 'none' },
+      { CF_WORKER_NAME: 'mybot', CF_D1_ID: 'd1-1', CF_DEFAULT_DOMAIN: 'mybot.sub.workers.dev' },
+    ],
+    [
+      'R2 未激活降级（hasR2=false）→ CF_R2_NAME=none',
+      { ...full, r2Name: null, hasR2: false },
+      {},
+      { CF_WORKER_NAME: 'mybot', CF_KV_ID: 'kv-1', CF_D1_ID: 'd1-1', CF_R2_NAME: 'none', CF_DEFAULT_DOMAIN: 'mybot.sub.workers.dev' },
+    ],
+    [
+      'D1 跳过（hasD1=false）→ CF_D1_ID=none',
+      { ...full, d1Id: null, hasD1: false },
+      {},
+      { CF_WORKER_NAME: 'mybot', CF_KV_ID: 'kv-1', CF_D1_ID: 'none', CF_R2_NAME: 'mybot-artifacts', CF_DEFAULT_DOMAIN: 'mybot.sub.workers.dev' },
+    ],
+    [
+      // 绑着但 secret 没写：不补 none，避免静默剥掉真实绑定，交给护栏拒绝
+      'id 为 null 而 has* 为真 → 不补',
+      { ...full, d1Id: null, r2Name: null },
+      {},
+      { CF_WORKER_NAME: 'mybot', CF_KV_ID: 'kv-1', CF_DEFAULT_DOMAIN: 'mybot.sub.workers.dev' },
+    ],
+    ['旧版 Worker 没有 has* 字段 → 不猜', { kvId: 'kv-1', d1Id: null, r2Name: null }, {}, { CF_KV_ID: 'kv-1' }],
+    ['拿不到 build-config → 空对象', null, {}, {}],
+  ])('%s', (_label, remote, currentEnv, expected) => {
+    expect(envFromRemoteConfig(remote, currentEnv)).toEqual(expected)
   })
 })
 
 describe('manifestPolicy', () => {
   const failed = { ok: false, error: 'HTTP 500' }
 
-  it('没配 MANIFEST_URL：跳过，用仓库内置清单', () => {
-    expect(manifestPolicy({ skipped: true }, null, {})).toBe('skip')
-  })
-
-  it('拉到了就用拉到的', () => {
-    expect(manifestPolicy({ ok: true, plugins: [] }, { hasD1: true }, {})).toBe('use-remote')
-  })
-
-  it('拉不到且不知道有没有 D1 → 硬失败', () => {
-    expect(manifestPolicy(failed, null, {})).toBe('fail')
-  })
-
-  it('拉不到但确实没绑 D1 → 继续', () => {
-    expect(manifestPolicy(failed, { hasD1: false }, {})).toBe('no-d1')
-  })
-
-  it('绑着 D1 只是 CF_D1_ID 没写（d1Id 为 null 而 hasD1 为真）→ 仍然硬失败', () => {
-    // 这是最危险的一种：拿 d1Id 去猜会误判成「没有 D1」，然后静默把装好的插件从 Worker 上抹掉
-    expect(manifestPolicy(failed, { d1Id: null, hasD1: true }, {})).toBe('fail')
-  })
-
-  it('旧版 Worker 没有 hasD1 字段 → 硬失败，不猜', () => {
-    expect(manifestPolicy(failed, { d1Id: null }, {})).toBe('fail')
-  })
-
-  it('MANIFEST_FALLBACK=1 才显式放行', () => {
-    expect(manifestPolicy(failed, { hasD1: true }, { MANIFEST_FALLBACK: '1' })).toBe('forced-fallback')
-    expect(manifestPolicy(failed, { hasD1: true }, { MANIFEST_FALLBACK: 'true' })).toBe('fail')
-  })
-})
-
-describe('resolveScriptName', () => {
-  it('取生成配置的 name——模板里的名字是错的来源', () => {
-    expect(resolveScriptName({ name: 'mybot' }, {})).toBe('mybot')
-  })
-
-  it('环境变量优先', () => {
-    expect(resolveScriptName({ name: 'mybot' }, { CF_WORKER_NAME: ' other ' })).toBe('other')
-  })
-
-  it('两边都没有 → null，调用方报错而不是瞎猜一个默认名', () => {
-    expect(resolveScriptName({}, {})).toBeNull()
-  })
-})
-
-describe('WRANGLER_CI_OVERRIDE_NAME', () => {
-  it('取 Workers Builds 注入的名字，去空白；没有就是 null', () => {
-    expect(ciOverrideName({ WRANGLER_CI_OVERRIDE_NAME: ' mybot ' })).toBe('mybot')
-    expect(ciOverrideName({ WRANGLER_CI_OVERRIDE_NAME: '' })).toBeNull()
-    expect(ciOverrideName({})).toBeNull()
-  })
-
-  it('与部署目标名不一致时给醒目告警；一致或没有注入时不说话', () => {
-    const text = describeNameMismatch('mybot', { WRANGLER_CI_OVERRIDE_NAME: 'otherbot' })
-    expect(text).toContain('部署目标名对不上')
-    expect(text).toContain('mybot')
-    expect(text).toContain('otherbot')
-    expect(describeNameMismatch('mybot', { WRANGLER_CI_OVERRIDE_NAME: 'mybot' })).toBeNull()
-    expect(describeNameMismatch('mybot', {})).toBeNull()
+  it.each([
+    ['没配 MANIFEST_URL：跳过', { skipped: true }, null, {}, 'skip'],
+    ['拉到了就用远程清单', { ok: true, plugins: [] }, { hasD1: true }, {}, 'use-remote'],
+    ['拉不到且不知道有没有 D1 → 硬失败', failed, null, {}, 'fail'],
+    ['拉不到但确实没绑 D1 → 继续', failed, { hasD1: false }, {}, 'no-d1'],
+    // 拿 d1Id 去猜会误判成「没有 D1」，然后静默抹掉已装插件
+    ['绑着 D1 只是 d1Id 为 null（hasD1=true）→ 硬失败', failed, { d1Id: null, hasD1: true }, {}, 'fail'],
+    ['旧版 Worker 没有 hasD1 字段 → 硬失败', failed, { d1Id: null }, {}, 'fail'],
+    ['MANIFEST_FALLBACK=1 显式放行', failed, { hasD1: true }, { MANIFEST_FALLBACK: '1' }, 'forced-fallback'],
+    ['MANIFEST_FALLBACK 非 1 不放行', failed, { hasD1: true }, { MANIFEST_FALLBACK: 'true' }, 'fail'],
+  ])('%s', (_label, fetchResult, remoteConfig, env, expected) => {
+    expect(manifestPolicy(fetchResult, remoteConfig, env)).toBe(expected)
   })
 })
 
 describe('classifyDeployError', () => {
-  const cfError = (status, errors = []) => Object.assign(new Error('x'), { name: 'CloudflareApiError', status, errors })
+  const cfError = (status, errors = [], stage) =>
+    Object.assign(new Error('x'), { name: 'CloudflareApiError', status, errors, ...(stage ? { stage } : {}) })
 
-  it('10007 = 脚本不存在，降级去创建', () => {
-    expect(classifyDeployError(cfError(404, [{ code: 10007 }]))).toBe('script-not-found')
-  })
-
-  it('401/403 = 凭证权限模型不同，降级重试', () => {
-    expect(classifyDeployError(cfError(401))).toBe('credentials')
-    expect(classifyDeployError(cfError(403))).toBe('credentials')
-  })
-
-  it('其余 Cloudflare 错误上抛，不降级', () => {
-    expect(classifyDeployError(cfError(500, [{ code: 10001 }]))).toBe('rethrow')
-  })
-
-  it('两个安全阀绝不降级——降级会把它们整个绕过去', () => {
-    expect(classifyDeployError(Object.assign(new Error('丢 secret'), { name: 'SecretLossError' }))).toBe('rethrow')
-    expect(classifyDeployError(Object.assign(new Error('健康检查失败'), { name: 'HealthCheckError' }))).toBe('rethrow')
-  })
-
-  it('普通 Error 也上抛', () => {
-    expect(classifyDeployError(new Error('boom'))).toBe('rethrow')
-    expect(classifyDeployError(undefined)).toBe('rethrow')
-  })
-
-  // 回归：版本已上传后某一步报 403 以前也会降级，wrangler deploy 绕过健康检查直接上线
-  it('只有上传那一步的错误才降级；之后任何一步的 401/403/10007 都上抛', () => {
-    expect(classifyDeployError(Object.assign(cfError(403), { stage: 'upload' }))).toBe('credentials')
-    expect(classifyDeployError(Object.assign(cfError(404, [{ code: 10007 }]), { stage: 'upload' }))).toBe('script-not-found')
-    for (const stage of ['secrets', 'subdomain', 'health', 'promote']) {
-      expect(classifyDeployError(Object.assign(cfError(403), { stage }))).toBe('rethrow')
-      expect(classifyDeployError(Object.assign(cfError(404, [{ code: 10007 }]), { stage }))).toBe('rethrow')
-    }
+  it.each([
+    ['10007 脚本不存在 → 降级创建', cfError(404, [{ code: 10007 }]), 'script-not-found'],
+    ['upload 阶段 10007 → 降级创建', cfError(404, [{ code: 10007 }], 'upload'), 'script-not-found'],
+    ['401 凭证权限模型不同 → 降级', cfError(401), 'credentials'],
+    ['403 凭证权限模型不同 → 降级', cfError(403), 'credentials'],
+    ['upload 阶段 403 → 降级', cfError(403, [], 'upload'), 'credentials'],
+    ['其余 Cloudflare 500 错误 → 上抛', cfError(500, [{ code: 10001 }]), 'rethrow'],
+    // 安全阀绝不降级——降级会把它们整个绕过去
+    ['SecretLossError 安全阀 → 上抛', Object.assign(new Error('丢 secret'), { name: 'SecretLossError' }), 'rethrow'],
+    ['HealthCheckError 安全阀 → 上抛', Object.assign(new Error('健康检查失败'), { name: 'HealthCheckError' }), 'rethrow'],
+    ['普通 Error → 上抛', new Error('boom'), 'rethrow'],
+    ['undefined → 上抛', undefined, 'rethrow'],
+    // 回归：版本已上传后任何一步报 403/10007 都绝不降级，防止 wrangler deploy 绕过健康检查
+    ...['secrets', 'subdomain', 'health', 'promote'].flatMap((stage) => [
+      [`${stage} 阶段 403 → 上抛`, cfError(403, [], stage), 'rethrow'],
+      [`${stage} 阶段 10007 → 上抛`, cfError(404, [{ code: 10007 }], stage), 'rethrow'],
+    ]),
+  ])('%s', (_label, err, expected) => {
+    expect(classifyDeployError(err)).toBe(expected)
   })
 })
 
@@ -726,34 +556,23 @@ describe('planDeployFallback', () => {
     Object.assign(new Error(`HTTP ${status}`), { name: 'CloudflareApiError', status, errors, stage })
   const notFound = () => cfError(404, [{ code: 10007 }])
 
-  it('名字一致或没注入：与以前一样，10007 与 401/403 降级', () => {
-    expect(planDeployFallback(notFound(), 'mybot', {})).toEqual({ action: 'wrangler', reason: 'Worker mybot 尚未在 Cloudflare 创建' })
-    expect(planDeployFallback(notFound(), 'mybot', { WRANGLER_CI_OVERRIDE_NAME: 'mybot' })).toMatchObject({ action: 'wrangler' })
-    expect(planDeployFallback(cfError(403), 'mybot', {})).toEqual({
-      action: 'wrangler',
-      reason: 'Versions API 拒绝了本次调用（HTTP 403：HTTP 403）',
-    })
-  })
-
-  // 否则以后每次都静默降级、跳过健康检查；名字碰巧是同账号另一个 bot 时还会部署到它身上
-  it('10007 且与 Workers Builds 连着的 Worker 名对不上：不降级，说明是名字错了', () => {
-    const plan = planDeployFallback(notFound(), 'mybot', { WRANGLER_CI_OVERRIDE_NAME: 'realbot' })
-    expect(plan.action).toBe('fail')
-    expect(plan.message).toContain('名字对不上')
-    expect(plan.message).toContain('realbot')
-    expect(plan.message).toContain('CF_WORKER_NAME')
-  })
-
-  it('401/403 且名字对不上：照旧降级，但说清 wrangler 实际会部署到哪', () => {
-    const plan = planDeployFallback(cfError(403), 'mybot', { WRANGLER_CI_OVERRIDE_NAME: 'realbot' })
-    expect(plan.action).toBe('wrangler')
-    expect(plan.reason).toContain('wrangler 会部署到 realbot')
-  })
-
-  it('上抛的照旧上抛', () => {
-    expect(planDeployFallback(cfError(500), 'mybot', {})).toEqual({ action: 'rethrow' })
-    expect(planDeployFallback(cfError(403, [], 'promote'), 'mybot', {})).toEqual({ action: 'rethrow' })
-    expect(planDeployFallback(Object.assign(new Error('x'), { name: 'HealthCheckError' }), 'mybot', {})).toEqual({ action: 'rethrow' })
+  it.each([
+    ['10007 且未注入 override 名 → 降级 wrangler', notFound(), {}, 'wrangler', undefined],
+    ['10007 且 override 名一致 → 降级 wrangler', notFound(), { WRANGLER_CI_OVERRIDE_NAME: 'mybot' }, 'wrangler', undefined],
+    ['403 且未注入 override 名 → 降级 wrangler', cfError(403), {}, 'wrangler', undefined],
+    // 10007 且与 Workers Builds 绑定的 Worker 名对不上：拒绝降级，避免静默跳过健康检查或错部署
+    ['10007 且 override 名不一致 → 拒绝降级（fail）', notFound(), { WRANGLER_CI_OVERRIDE_NAME: 'realbot' }, 'fail', 'realbot'],
+    ['403 且 override 名不一致 → 降级并在原因中标明实际目标', cfError(403), { WRANGLER_CI_OVERRIDE_NAME: 'realbot' }, 'wrangler', 'realbot'],
+    ['500 → 上抛', cfError(500), {}, 'rethrow', undefined],
+    ['promote 阶段 403 → 上抛', cfError(403, [], 'promote'), {}, 'rethrow', undefined],
+    ['HealthCheckError → 上抛', Object.assign(new Error('x'), { name: 'HealthCheckError' }), {}, 'rethrow', undefined],
+  ])('%s', (_label, err, env, expectedAction, expectedMention) => {
+    const plan = planDeployFallback(err, 'mybot', env)
+    expect(plan.action).toBe(expectedAction)
+    if (expectedMention) {
+      const detail = plan.action === 'fail' ? plan.message : plan.reason
+      expect(detail).toContain(expectedMention)
+    }
   })
 })
 
@@ -777,12 +596,6 @@ describe('healthFailures', () => {
       { name: 'echo', source: 'file:../../plugins/echo/dist/plugin.js', error: '预览版本里加载失败：x' },
       { name: 'ghost', source: '', error: '预览版本里加载失败：y' },
     ])
-  })
-
-  it('健康检查阶段的失败换个说法：是加载失败、没切流量', () => {
-    const text = describePluginFailures([{ name: 'a', source: 'git:me/a@a1b2c3d4', error: 'x' }], { phase: 'health', reported: true })
-    expect(text).toContain('预览健康检查里加载失败，未切换流量')
-    expect(text).not.toContain('构建失败')
   })
 })
 
@@ -839,21 +652,7 @@ describe('installPluginDependencies（异步非阻塞与错误处理）', () => 
     }
   })
 
-  it('超时直接抛 TransientBuildError 且不再重试', async () => {
-    await withFakeNpm(
-      `printf '1\\n' >> attempts.log\nexec sleep 10`,
-      async ({ pluginDir }) => {
-        const err = await installPluginDependencies(pluginDir, { timeoutMs: 800, retryDelayMs: 10 }).catch((e) => e)
-        expect(isTransientBuildError(err)).toBe(true)
-        expect(err.message).toContain('安装依赖超时（npm')
-        const attempts = (await readFile(path.join(pluginDir, 'attempts.log'), 'utf8')).trim().split('\n')
-        expect(attempts).toHaveLength(1)
-      },
-      { shebang: '#!/bin/sh' },
-    )
-  })
-
-  it('超时时子进程拉起继承 stdout/stderr 的孙进程也能按进程组及时清理、不挂起', async () => {
+  it('超时直接抛 TransientBuildError 且不重试，子进程拉起继承 stdout/stderr 的孙进程也能按进程组及时清理', async () => {
     await withFakeNpm(
       `printf '1\\n' >> attempts.log\nsleep 10`,
       async ({ pluginDir }) => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { createBridge } from './index.js'
 import { CHANNEL } from './protocol.js'
 
@@ -22,7 +22,6 @@ function setup(opts: SetupOptions = {}) {
 
   const mediaTarget = new EventTarget()
   const media = Object.assign(mediaTarget, { matches: opts.dark ?? false })
-  const addMediaListenerSpy = vi.spyOn(media, 'addEventListener')
   const removeMediaListenerSpy = vi.spyOn(media, 'removeEventListener')
   vi.stubGlobal('matchMedia', () => media)
 
@@ -58,10 +57,13 @@ function setup(opts: SetupOptions = {}) {
     tokenOf,
     fetchSpy,
     setSystemDark,
-    addMediaListenerSpy,
     removeMediaListenerSpy,
   }
 }
+
+beforeEach(() => {
+  vi.useFakeTimers()
+})
 
 afterEach(() => {
   vi.useRealTimers()
@@ -86,7 +88,9 @@ describe('createBridge（页面端）', () => {
 
   it('超时后才完成握手时补报最新草稿状态', async () => {
     const s = setup()
-    const bridge = await createBridge({ timeout: 1 })
+    const pending = createBridge({ timeout: 50 })
+    vi.advanceTimersByTime(50)
+    const bridge = await pending
     s.parent.postMessage.mockClear()
     bridge.setDirty(true)
     expect(s.parent.postMessage).not.toHaveBeenCalled()
@@ -136,7 +140,9 @@ describe('createBridge（页面端）', () => {
 
   it('没有面板应答时按独立模式工作，令牌取地址里的 ?token=', async () => {
     const s = setup()
-    const bridge = await createBridge({ timeout: 10 })
+    const pending = createBridge({ timeout: 50 })
+    vi.advanceTimersByTime(50)
+    const bridge = await pending
     expect(bridge.embedded).toBe(false)
     expect(await s.tokenOf(bridge)).toBe('Bearer from-url')
   })
@@ -154,28 +160,19 @@ describe('createBridge（页面端）', () => {
     s.send(s.init('n1', 'secret-token', '/p/foo'))
     const bridge = await pending
 
-    // 同源相对路径 & 已有 base 前缀
-    expect(await s.tokenOf(bridge, '/api/config')).toBe('Bearer secret-token')
-    expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe('/p/foo/api/config')
-
-    expect(await s.tokenOf(bridge, '/p/foo/api/config')).toBe('Bearer secret-token')
-    expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe('/p/foo/api/config')
-
-    expect(await s.tokenOf(bridge, '/p/foo')).toBe('Bearer secret-token')
-    expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe('/p/foo')
-
-    expect(await s.tokenOf(bridge, '/p/foo?a=1')).toBe('Bearer secret-token')
-    expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe('/p/foo?a=1')
-
-    expect(await s.tokenOf(bridge, '/p/foo#top')).toBe('Bearer secret-token')
-    expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe('/p/foo#top')
-
-    expect(await s.tokenOf(bridge, 'https://bot.example/p/foo/api/config')).toBe('Bearer secret-token')
-    expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe('https://bot.example/p/foo/api/config')
-
-    // 前缀边界：/p/foo2/api 不属于 /p/foo，应拼上 base 而不是漏判
-    expect(await s.tokenOf(bridge, '/p/foo2/api')).toBe('Bearer secret-token')
-    expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe('/p/foo/p/foo2/api')
+    // 同源相对路径、已有 base 前缀与前缀边界（/p/foo2/api 不属于 /p/foo）
+    for (const [input, expectedUrl] of [
+      ['/api/config', '/p/foo/api/config'],
+      ['/p/foo/api/config', '/p/foo/api/config'],
+      ['/p/foo', '/p/foo'],
+      ['/p/foo?a=1', '/p/foo?a=1'],
+      ['/p/foo#top', '/p/foo#top'],
+      ['https://bot.example/p/foo/api/config', 'https://bot.example/p/foo/api/config'],
+      ['/p/foo2/api', '/p/foo/p/foo2/api'],
+    ] as const) {
+      expect(await s.tokenOf(bridge, input)).toBe('Bearer secret-token')
+      expect(s.fetchSpy.mock.calls.at(-1)![0]).toBe(expectedUrl)
+    }
 
     // 跨源 / 协议相对 / 反斜杠 / 降级协议 / 不同端口：绝不附带 Authorization，也不拼 base
     for (const external of [
@@ -231,7 +228,6 @@ describe('createBridge（页面端）', () => {
   })
 
   it('收到 init 后立即清理握手超时定时器；destroy 清理监听器、ResizeObserver、回调并移除连接缓存', async () => {
-    vi.useFakeTimers()
     const observe = vi.fn()
     const disconnect = vi.fn()
     class FakeResizeObserver {
@@ -279,7 +275,6 @@ describe('createBridge（页面端）', () => {
   })
 
   it('超时后 destroy 会取消挂起的 load 补发 ready 定时器', async () => {
-    vi.useFakeTimers()
     const s = setup({ readyState: 'loading' })
     const pending = createBridge({ timeout: 50 })
     vi.advanceTimersByTime(50)

@@ -183,104 +183,40 @@ describe('ensureReady', () => {
     expect(lifecycleFailure('flaky')).toBeUndefined()
   })
 
-  it('并发冷启动竞态下不会同时置位 ready 与 failed：先成功后失败不污染失败态，先失败后成功清除失败态', async () => {
-    // 场景 1：请求 1 的 onBoot 先成功标记 ready，请求 2 的 onBoot 后抛错，不能再写入 failed
-    {
-      const env = { KV: createKV() } as unknown as RuntimeEnv
-      const gates = [deferred(), deferred()]
-      let attempt = 0
-      const def = {
-        name: 'race-boot',
-        hooks: {
-          onBoot: async () => {
-            const idx = attempt++
-            await gates[idx]!.promise
-            if (idx === 1) throw new Error('并发瞬时失败')
-          },
+  it.each([
+    { name: 'race-boot', hook: 'onBoot' as const, failIdx: 1, strict: true },
+    { name: 'race-install', hook: 'onInstall' as const, failIdx: 1, strict: true },
+    { name: 'race-recover', hook: 'onBoot' as const, failIdx: 0, strict: false },
+  ])('并发冷启动竞态（$name）：ready 与 failed 绝不同时置位', async ({ name, hook, failIdx, strict }) => {
+    const env = { KV: createKV() } as unknown as RuntimeEnv
+    const gates = [deferred(), deferred()]
+    let attempt = 0
+    const def = {
+      name,
+      hooks: {
+        [hook]: async () => {
+          const idx = attempt++
+          await gates[idx]!.promise
+          if (idx === failIdx) throw new Error('并发瞬时失败')
         },
-      } as unknown as PluginDefinition<unknown>
+      },
+    } as unknown as PluginDefinition<unknown>
 
-      const r1 = ensureReady(registered('race-boot'), def, env, contexts, logger, true)
-      const r2 = ensureReady(registered('race-boot'), def, env, contexts, logger, true)
-      await tick()
-      expect(attempt).toBe(2)
+    const r1 = ensureReady(registered(name), def, env, contexts, logger, strict)
+    const r2 = ensureReady(registered(name), def, env, contexts, logger, strict)
+    await tick()
+    expect(attempt).toBe(2)
 
-      gates[0]!.resolve()
-      await r1
-      expect(isLifecycleReady('race-boot')).toBe(true)
-      expect(lifecycleFailure('race-boot')).toBeUndefined()
+    gates[0]!.resolve()
+    await r1
+    expect(isLifecycleReady(name)).toBe(failIdx !== 0)
+    if (failIdx === 0) expect(lifecycleFailure(name)).toContain('并发瞬时失败')
 
-      gates[1]!.resolve()
-      await r2
-      // ready 与 failed 绝不同时置位，后续 strict 调用正常通过
-      expect(isLifecycleReady('race-boot')).toBe(true)
-      expect(lifecycleFailure('race-boot')).toBeUndefined()
-      await expect(ensureReady(registered('race-boot'), def, env, contexts, logger, true)).resolves.toBeUndefined()
-    }
-
-    // 场景 2：请求 1 的 onInstall 先成功标记 ready，请求 2 的 onInstall 后抛错，同样不污染 failed
-    {
-      const kv = createKV()
-      const env = { KV: kv } as unknown as RuntimeEnv
-      const gates = [deferred(), deferred()]
-      let attempt = 0
-      const def = {
-        name: 'race-install',
-        hooks: {
-          onInstall: async () => {
-            const idx = attempt++
-            await gates[idx]!.promise
-            if (idx === 1) throw new Error('并发建表瞬时失败')
-          },
-        },
-      } as unknown as PluginDefinition<unknown>
-
-      const r1 = ensureReady(registered('race-install'), def, env, contexts, logger, true)
-      const r2 = ensureReady(registered('race-install'), def, env, contexts, logger, true)
-      await tick()
-      expect(attempt).toBe(2)
-
-      gates[0]!.resolve()
-      await r1
-      gates[1]!.resolve()
-      await r2
-      expect(isLifecycleReady('race-install')).toBe(true)
-      expect(lifecycleFailure('race-install')).toBeUndefined()
-      await expect(ensureReady(registered('race-install'), def, env, contexts, logger, true)).resolves.toBeUndefined()
-    }
-
-    // 场景 3：请求 1 先失败写入 failed，请求 2 后成功时应清除 failed 并置位 ready
-    {
-      const env = { KV: createKV() } as unknown as RuntimeEnv
-      const gates = [deferred(), deferred()]
-      let attempt = 0
-      const def = {
-        name: 'race-recover',
-        hooks: {
-          onBoot: async () => {
-            const idx = attempt++
-            await gates[idx]!.promise
-            if (idx === 0) throw new Error('首发瞬时失败')
-          },
-        },
-      } as unknown as PluginDefinition<unknown>
-
-      const r1 = ensureReady(registered('race-recover'), def, env, contexts, logger)
-      const r2 = ensureReady(registered('race-recover'), def, env, contexts, logger)
-      await tick()
-      expect(attempt).toBe(2)
-
-      gates[0]!.resolve()
-      await r1
-      expect(isLifecycleReady('race-recover')).toBe(false)
-      expect(lifecycleFailure('race-recover')).toContain('首发瞬时失败')
-
-      gates[1]!.resolve()
-      await r2
-      expect(isLifecycleReady('race-recover')).toBe(true)
-      expect(lifecycleFailure('race-recover')).toBeUndefined()
-      await expect(ensureReady(registered('race-recover'), def, env, contexts, logger, true)).resolves.toBeUndefined()
-    }
+    gates[1]!.resolve()
+    await r2
+    expect(isLifecycleReady(name)).toBe(true)
+    expect(lifecycleFailure(name)).toBeUndefined()
+    await expect(ensureReady(registered(name), def, env, contexts, logger, true)).resolves.toBeUndefined()
   })
 
   it('瞬时初始化失败在退避期内不重复轰炸，过退避期后可在同一 isolate 自动恢复', async () => {

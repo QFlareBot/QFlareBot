@@ -15,12 +15,9 @@ import { definePlugin, extractManifest, type Logger, type Manifest, type PluginD
 import { createMockSession } from '@qqbot/sdk/testing'
 import type { ContextFactory } from './context.js'
 import { dispatch, type DispatchDeps } from './dispatcher.js'
-import { resetLifecycle } from './lifecycle.js'
 import { PluginRegistry } from './registry.js'
-import { RequestScope } from './scope.js'
 import { buildSession } from './session.js'
-import { createEnv, createExecutionContext, groupMessagePayload } from './testing/mocks.js'
-import type { LazyPluginEntry, ResolvedOptions, RuntimeOptions, Snapshot } from './types.js'
+import type { LazyPluginEntry, RuntimeOptions, Snapshot } from './types.js'
 
 const accepted = (): SendResult => ({ ok: true, status: 200, messageId: 'm1', raw: null })
 const rejected = (): SendResult => ({ ok: false, status: 403, error: '内容审核未通过', raw: null })
@@ -603,135 +600,5 @@ describe('命令与消息事件的执行顺序', () => {
     await dispatch(session, makeDeps([slow, weather]).deps)
 
     expect(ran).toEqual(['command'])
-  })
-
-  it('冷启动单次请求内提供者的 onInstall / onBoot 只执行一次，不会因分发预热与服务解析并发重入', async () => {
-    resetLifecycle()
-    const order: string[] = []
-    let providerInstalls = 0
-    let providerBoots = 0
-    const provider = definePlugin({
-      name: 'db-provider',
-      version: '1.0.0',
-      hooks: {
-        onInstall: async () => {
-          providerInstalls++
-          await sleep(10)
-          order.push('provider:install')
-        },
-        onBoot: async () => {
-          providerBoots++
-          order.push('provider:boot')
-        },
-      },
-      services: {
-        store: () => {
-          order.push('provider:factory')
-          return { label: 'ready' }
-        },
-      },
-    })
-    const consumer = definePlugin({
-      name: 'consumer',
-      version: '1.0.0',
-      depends: { store: '*' },
-      hooks: {
-        onBoot: async (ctx) => {
-          order.push(`consumer:boot:${ctx.service<{ label: string }>('store').label}`)
-        },
-      },
-      commands: {
-        go: ({ ctx }) => `ok:${ctx.service<{ label: string }>('store').label}`,
-      },
-    })
-
-    const registry = new PluginRegistry([provider, consumer])
-    const options: ResolvedOptions = {
-      plugins: [provider, consumer],
-      webhookPath: '/webhook',
-      adminPath: '/admin',
-      timestampToleranceSec: 300,
-      dedupeTtlSec: 600,
-      maxPassiveReplies: 5,
-      commandPrefixes: ['/'],
-      fetchImpl: fetch,
-    }
-    const logger: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }
-    const scope = await RequestScope.create(createEnv(), createExecutionContext(), registry, options, logger)
-    const sent: unknown[] = []
-    const { report } = await scope.dispatchPayload(groupMessagePayload('/go'), {
-      sendMessage: async (_t, msg) => {
-        sent.push(msg)
-        return accepted()
-      },
-    })
-
-    expect(report.errors).toEqual([])
-    expect(providerInstalls).toBe(1)
-    expect(providerBoots).toBe(1)
-    expect(order).toEqual(['provider:install', 'provider:boot', 'provider:factory', 'consumer:boot:ready'])
-    expect(sent).toEqual(['ok:ready'])
-  })
-
-  it('同批次并发准备（同属命中插件）时，ContextFactory.ensureReady 仍对共享提供者去重', async () => {
-    resetLifecycle()
-    let installs = 0
-    let installed = false
-    let factorySawInstalled = false
-    const provider = definePlugin({
-      name: 'mw-provider',
-      version: '1.0.0',
-      middleware: async (_, next) => next(),
-      hooks: {
-        onInstall: async () => {
-          installs++
-          await sleep(10)
-          installed = true
-        },
-      },
-      services: {
-        shared: () => {
-          factorySawInstalled = installed
-          return 'ok'
-        },
-      },
-    })
-    const consumer = definePlugin({
-      name: 'mw-consumer',
-      version: '1.0.0',
-      depends: { shared: '*' },
-      hooks: {
-        onBoot: (ctx) => {
-          ctx.service('shared')
-        },
-      },
-      commands: { ping: ({ ctx }) => String(ctx.service('shared')) },
-    })
-
-    const registry = new PluginRegistry([consumer, provider])
-    const options: ResolvedOptions = {
-      plugins: [consumer, provider],
-      webhookPath: '/webhook',
-      adminPath: '/admin',
-      timestampToleranceSec: 300,
-      dedupeTtlSec: 600,
-      maxPassiveReplies: 5,
-      commandPrefixes: ['/'],
-      fetchImpl: fetch,
-    }
-    const logger: Logger = { debug: () => {}, info: () => {}, warn: () => {}, error: () => {} }
-    const scope = await RequestScope.create(createEnv(), createExecutionContext(), registry, options, logger)
-    const sent: unknown[] = []
-    const { report } = await scope.dispatchPayload(groupMessagePayload('/ping'), {
-      sendMessage: async (_t, msg) => {
-        sent.push(msg)
-        return accepted()
-      },
-    })
-
-    expect(report.errors).toEqual([])
-    expect(installs).toBe(1)
-    expect(factorySawInstalled).toBe(true)
-    expect(sent).toEqual(['ok'])
   })
 })

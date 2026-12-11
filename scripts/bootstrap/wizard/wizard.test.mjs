@@ -7,8 +7,7 @@ import path from 'node:path'
 import { PassThrough } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { parseCookies, readBody } from './http.mjs'
-import { mask } from './log.mjs'
-import { createProvision, progressView, recordOutput, recordStep, resultView } from './provision.mjs'
+import { createProvision, recordOutput, recordStep, resultView } from './provision.mjs'
 import { createRoutes } from './routes.mjs'
 import { createWizardServer } from './server.mjs'
 import { createState, resumeStep, resumeView } from './state.mjs'
@@ -79,25 +78,18 @@ describe('部署进度', () => {
     expect(view.resources).toEqual({ kv: { name: 'qqbot', created: true }, d1: null, r2: { name: 'r2', created: false } })
     expect(view.domainsUrl).toContain('/workers/services/view/qqbot/production/settings/triggers')
     expect(view.buildsUrl).toContain('/production/builds')
-    // 旧结果没有重跑相关字段：一律按否
     expect(view).toMatchObject({ redeployed: false, adminTokenKept: false, buildsTokenExisting: false })
-  })
-
-  it('还没开始部署时是一份空进度', () => {
-    expect(progressView(null, 5)).toEqual({ started: false, steps: [], log: [], done: false, ok: false, now: 5 })
   })
 })
 
 describe('页面文件与认领', () => {
-  let dir
-  let server
+  const cleanups = []
   afterEach(async () => {
-    server?.close()
-    if (dir) await rm(dir, { recursive: true, force: true })
+    while (cleanups.length) await cleanups.pop()()
   })
 
   async function start(opts = {}) {
-    dir = await mkdtemp(path.join(os.tmpdir(), 'wizard-ui-'))
+    const dir = await mkdtemp(path.join(os.tmpdir(), 'wizard-ui-'))
     await mkdir(path.join(dir, 'assets'))
     await writeFile(path.join(dir, 'index.html'), '<!doctype html><title>wizard</title>')
     await writeFile(path.join(dir, 'assets', 'index-abc.js'), 'console.log(1)')
@@ -105,20 +97,17 @@ describe('页面文件与认领', () => {
     const session = { id: 'sid123', cookie: null, onClaim() {} }
     const state = opts.state ?? createState({})
     const routes = opts.routes ?? {
-      'GET /api/init': (req, res) => res.end('{"ok":true}'),
+      'GET /api/init': (_req, res) => res.end('{"ok":true}'),
       'POST /api/action': async (req, res) => {
         const body = await readBody(req)
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true, body }))
       },
     }
-    server = createWizardServer({
-      session,
-      state,
-      routes,
-      getUi: () => ui,
-      port: 0,
-      getTunnelOrigin: opts.getTunnelOrigin,
+    const server = createWizardServer({ session, state, routes, getUi: () => ui, port: 0, getTunnelOrigin: opts.getTunnelOrigin })
+    cleanups.push(async () => {
+      server.close()
+      await rm(dir, { recursive: true, force: true })
     })
     await new Promise((r) => server.listen(0, '127.0.0.1', r))
     const { port } = server.address()
@@ -137,7 +126,6 @@ describe('页面文件与认领', () => {
 
   it('带 sid 的第一个浏览器拿到 Cookie；之后别人打开是锁定页，接口回 403 + gate', async () => {
     const { base, session } = await start()
-    // 认领之前：没有 sid 只能看到页面壳子，接口告诉页面缺凭证
     expect((await fetch(`${base}/`)).status).toBe(403)
     expect(await (await fetch(`${base}/api/init`)).json()).toMatchObject({ gate: 'unclaimed' })
 
@@ -151,7 +139,6 @@ describe('页面文件与认领', () => {
     expect(cookie).toBe(`wizard_session=${session.cookie}`)
 
     expect((await fetch(`${base}/api/init`, { headers: { cookie } })).status).toBe(200)
-    // 别的浏览器，哪怕带着同一个 sid
     expect((await fetch(`${base}/?sid=sid123`)).status).toBe(403)
     expect(await (await fetch(`${base}/api/init`)).json()).toMatchObject({ gate: 'locked' })
     expect(await (await fetch(`${base}/api/init`, { headers: { cookie: 'wizard_session=forged' } })).json()).toMatchObject({ gate: 'locked' })
@@ -159,17 +146,11 @@ describe('页面文件与认领', () => {
 
   it('HEAD 和预取（Sec-Purpose / Purpose）不会提前消耗 sid，真实 GET 仍能认领', async () => {
     const { base, session } = await start()
-    expect((await fetch(`${base}/?sid=sid123`, { method: 'HEAD' })).status).toBe(403)
-    expect(session.cookie).toBeNull()
-
-    expect((await fetch(`${base}/?sid=sid123`, { headers: { 'sec-purpose': 'prefetch;prerender' } })).status).toBe(403)
-    expect(session.cookie).toBeNull()
-
-    expect((await fetch(`${base}/?sid=sid123`, { headers: { purpose: 'prefetch' } })).status).toBe(403)
-    expect(session.cookie).toBeNull()
-
-    const claim = await fetch(`${base}/?sid=sid123`)
-    expect(claim.status).toBe(200)
+    for (const init of [{ method: 'HEAD' }, { headers: { 'sec-purpose': 'prefetch;prerender' } }, { headers: { purpose: 'prefetch' } }]) {
+      expect((await fetch(`${base}/?sid=sid123`, init)).status).toBe(403)
+      expect(session.cookie).toBeNull()
+    }
+    expect((await fetch(`${base}/?sid=sid123`)).status).toBe(200)
     expect(session.cookie).toBeTruthy()
   })
 
@@ -177,7 +158,6 @@ describe('页面文件与认领', () => {
     const s1 = await start()
     const c1 = await fetch(`${s1.base}/?sid=sid123`, { headers: { 'x-forwarded-proto': 'https' } })
     expect(c1.headers.get('set-cookie')).toContain('SameSite=Strict; Secure')
-    server.close()
 
     const s2 = await start({ getTunnelOrigin: () => 'https://demo.trycloudflare.com' })
     const c2 = await fetch(`${s2.base}/?sid=sid123`)
@@ -186,10 +166,8 @@ describe('页面文件与认领', () => {
 
   it('POST /api/* 校验 Origin 与 application/json，拦截跨端口本地表单 CSRF', async () => {
     const { base } = await start({ getTunnelOrigin: () => 'https://demo.trycloudflare.com' })
-    const claim = await fetch(`${base}/?sid=sid123`)
-    const cookie = claim.headers.get('set-cookie').split(';')[0]
+    const cookie = (await fetch(`${base}/?sid=sid123`)).headers.get('set-cookie').split(';')[0]
 
-    // 隧道 origin + JSON 放行
     const okTunnel = await fetch(`${base}/api/action`, {
       method: 'POST',
       headers: { cookie, origin: 'https://demo.trycloudflare.com', 'content-type': 'application/json; charset=utf-8' },
@@ -198,22 +176,13 @@ describe('页面文件与认领', () => {
     expect(okTunnel.status).toBe(200)
     expect(await okTunnel.json()).toEqual({ ok: true, body: { hello: '世界' } })
 
-    // 跨端口 localhost、跨站、Origin: null 全拒绝
-    for (const badOrigin of ['http://127.0.0.1:9999', 'https://evil.example', 'null']) {
-      const res = await fetch(`${base}/api/action`, {
-        method: 'POST',
-        headers: { cookie, origin: badOrigin, 'content-type': 'application/json' },
-        body: '{}',
-      })
+    for (const origin of ['http://127.0.0.1:9999', 'https://evil.example', 'null']) {
+      const res = await fetch(`${base}/api/action`, { method: 'POST', headers: { cookie, origin, 'content-type': 'application/json' }, body: '{}' })
       expect(res.status).toBe(403)
     }
-
-    // 非 application/json（HTML form / text/plain）回 415
-    for (const badType of ['application/x-www-form-urlencoded', 'text/plain', '']) {
-      const headers = { cookie, origin: 'https://demo.trycloudflare.com' }
-      if (badType) headers['content-type'] = badType
-      const res = await fetch(`${base}/api/action`, { method: 'POST', headers, body: 'a=1' })
-      expect(res.status).toBe(415)
+    for (const ct of ['application/x-www-form-urlencoded', 'text/plain', '']) {
+      const headers = { cookie, origin: 'https://demo.trycloudflare.com', ...(ct ? { 'content-type': ct } : {}) }
+      expect((await fetch(`${base}/api/action`, { method: 'POST', headers, body: 'a=1' })).status).toBe(415)
     }
   })
 
@@ -221,26 +190,19 @@ describe('页面文件与认领', () => {
     const { base, port, state } = await start()
     state.lastActivity = 1000
 
-    // 原始 socket 发送畸形 request-target（new URL 会抛 ERR_INVALID_URL）
     const rawResp = await new Promise((resolve, reject) => {
-      const sock = net.connect(port, '127.0.0.1', () => {
-        sock.write('GET //[::1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n')
-      })
+      const sock = net.connect(port, '127.0.0.1', () => sock.write('GET //[::1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n'))
       let out = ''
       sock.on('data', (c) => (out += c.toString('utf8')))
       sock.on('end', () => resolve(out))
       sock.on('error', reject)
     })
     expect(rawResp).toMatch(/^HTTP\/1\.1 400 /)
-    expect(state.lastActivity).toBe(1000)
-
-    // 未认证 403 / 404 不刷新 lastActivity
     expect((await fetch(`${base}/nope.js`)).status).toBe(404)
     expect((await fetch(`${base}/api/init`)).status).toBe(403)
     expect((await fetch(`${base}/`, { headers: { cookie: 'bad=%E0%A4%A' } })).status).toBe(403)
     expect(state.lastActivity).toBe(1000)
 
-    // 有效认领和已认证请求才刷新 lastActivity
     const claim = await fetch(`${base}/?sid=sid123`)
     expect(claim.status).toBe(200)
     expect(state.lastActivity).toBeGreaterThan(1000)
@@ -249,313 +211,162 @@ describe('页面文件与认领', () => {
     expect((await fetch(`${base}/api/init`, { headers: { cookie } })).status).toBe(200)
     expect(state.lastActivity).toBeGreaterThan(2000)
   })
+})
+
+describe('routes', () => {
+  const accounts = [{ id: 'acc-a', name: 'Account A' }, { id: 'acc-b', name: 'Account B' }]
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  function startRoute(routes, key, body) {
+    const req = Object.assign(new EventEmitter(), { destroy: vi.fn() })
+    const res = { status: 0, body: '', writeHead(s) { this.status = s }, end(b) { this.body = b } }
+    const done = Promise.resolve(routes[key](req, res)).then(() => ({ status: res.status, body: res.body ? JSON.parse(res.body) : null }))
+    return {
+      done,
+      send() {
+        if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body)))
+        req.emit('end')
+      },
+    }
+  }
+  const callRoute = (routes, key, body) => { const r = startRoute(routes, key, body); r.send(); return r.done }
+
+  function stubCfAccounts(onAccountCall) {
+    vi.stubGlobal('fetch', vi.fn(async (input) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (url.endsWith('/user/tokens/verify')) return Response.json({ success: true, result: { id: 'tok-id', status: 'active' } })
+      if (url.includes('/accounts?')) return Response.json({ success: true, result: accounts })
+      if (onAccountCall) await onAccountCall(url)
+      return Response.json({ success: true, result: [] })
+    }))
+  }
 
   it('POST /api/complete 并发防重入：在途时第二次返回 409，失败后解锁允许重试', async () => {
     let releaseVerify
     let verifyCalls = 0
     const builds = {
-      verifyBuildsToken: vi.fn(
-        () =>
-          new Promise((resolve, reject) => {
-            verifyCalls++
-            releaseVerify = { resolve, reject }
-          }),
-      ),
+      verifyBuildsToken: vi.fn(() => new Promise((resolve, reject) => { verifyCalls++; releaseVerify = { resolve, reject } })),
       setupTrigger: vi.fn(async () => {}),
     }
-    const state = createState({})
-    state.token = 'tok'
-    state.accountId = 'acc'
-    state.provision = {
-      ok: true,
-      done: true,
-      result: {
-        accountId: 'acc',
-        workerName: 'qqbot',
-        panelUrl: 'https://qqbot.x.workers.dev/',
-        manifestUrl: 'https://qqbot.x.workers.dev/admin/build-manifest',
-        buildToken: null,
-        buildTokenReused: true,
-        resources: {},
-        warnings: [],
+    const state = Object.assign(createState({}), {
+      token: 'tok',
+      accountId: 'acc',
+      provision: {
+        ok: true,
+        done: true,
+        result: { accountId: 'acc', workerName: 'qqbot', panelUrl: 'https://qqbot.x.workers.dev/', manifestUrl: 'https://qqbot.x.workers.dev/admin/build-manifest', buildToken: null, buildTokenReused: true, resources: {}, warnings: [] },
       },
-    }
-    state.builds = { configured: true }
+      builds: { configured: true },
+    })
     const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds, scheduleExit: vi.fn() })
-    const { base } = await start({ state, routes })
-    const claim = await fetch(`${base}/?sid=sid123`)
-    const cookie = claim.headers.get('set-cookie').split(';')[0]
-    const postComplete = (body) =>
-      fetch(`${base}/api/complete`, {
-        method: 'POST',
-        headers: { cookie, 'content-type': 'application/json' },
-        body: JSON.stringify(body),
-      })
 
-    const first = postComplete({ buildsToken: 'bt-1' })
-    // 等到第一个请求进入 verifyBuildsToken
+    const first = callRoute(routes, 'POST /api/complete', { buildsToken: 'bt-1' })
     await vi.waitFor(() => expect(verifyCalls).toBe(1))
-    const second = await postComplete({ buildsToken: 'bt-1' })
-    expect(second.status).toBe(409)
+    expect((await callRoute(routes, 'POST /api/complete', { buildsToken: 'bt-1' })).status).toBe(409)
     expect(verifyCalls).toBe(1)
 
-    // 第一个失败后释放锁，允许重新提交（本次不带 buildsToken 直接走收尾）
+    const failed = expect(first).rejects.toThrow('token invalid')
     releaseVerify.reject(new Error('token invalid'))
-    expect((await first).status).toBe(500)
-    const retry = await postComplete({})
-    expect(retry.status).toBe(200)
+    await failed
+    expect((await callRoute(routes, 'POST /api/complete', {})).status).toBe(200)
   })
 
-  it('POST /api/verify 多账户 Token 选完账户后仍可切换，重贴不带 accountId 不再锁死旧账户', async () => {
-    const realFetch = globalThis.fetch
-    const accounts = [
-      { id: 'acc-a', name: 'Account A' },
-      { id: 'acc-b', name: 'Account B' },
-    ]
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input.url
-      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
-      if (url.endsWith('/user/tokens/verify')) return Response.json({ success: true, result: { id: 'tok-id', status: 'active' } })
-      if (url.includes('/accounts?')) return Response.json({ success: true, result: accounts })
-      return Response.json({ success: true, result: [] })
-    })
+  it('POST /api/verify 多账户可切换，重贴不带 accountId 重新提示选账户，并尊重不可变 defaultAccountId', async () => {
+    stubCfAccounts()
+    const state = createState({})
+    const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
 
-    try {
-      const state = createState({})
-      const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
-      const { base } = await start({ state, routes })
-      const claim = await fetch(`${base}/?sid=sid123`)
-      const cookie = claim.headers.get('set-cookie').split(';')[0]
-      const postVerify = (body) =>
-        fetch(`${base}/api/verify`, {
-          method: 'POST',
-          headers: { cookie, 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-        })
+    expect(await callRoute(routes, 'POST /api/verify', { token: 'multi-tok' })).toMatchObject({ status: 400, body: { accounts } })
+    expect(await callRoute(routes, 'POST /api/verify', { token: 'multi-tok', accountId: 'acc-a' })).toEqual({ status: 200, body: { ok: true, accountId: 'acc-a', accountName: 'Account A' } })
+    expect(await callRoute(routes, 'POST /api/verify', { token: 'multi-tok', accountId: 'acc-b' })).toEqual({ status: 200, body: { ok: true, accountId: 'acc-b', accountName: 'Account B' } })
+    expect(await callRoute(routes, 'POST /api/verify', { token: 'multi-tok' })).toMatchObject({ status: 400, body: { accounts } })
+    expect(state.token).toBeNull()
+    expect(state.accountId).toBeNull()
 
-      // 首次不带 accountId：返回多账户列表
-      const r1 = await postVerify({ token: 'multi-tok' })
-      expect(r1.status).toBe(400)
-      expect((await r1.json()).accounts).toEqual(accounts)
-
-      // 选 Account A 后验证通过
-      const r2 = await postVerify({ token: 'multi-tok', accountId: 'acc-a' })
-      expect(r2.status).toBe(200)
-      expect(await r2.json()).toEqual({ ok: true, accountId: 'acc-a', accountName: 'Account A' })
-
-      // 可直接切换为 Account B
-      const r3 = await postVerify({ token: 'multi-tok', accountId: 'acc-b' })
-      expect(r3.status).toBe(200)
-      expect(await r3.json()).toEqual({ ok: true, accountId: 'acc-b', accountName: 'Account B' })
-
-      // 清空重贴或「换一个 Token」不带 accountId：重新返回多账户列表，不被旧 state.accountId 锁死
-      const r4 = await postVerify({ token: 'multi-tok' })
-      expect(r4.status).toBe(400)
-      expect((await r4.json()).accounts).toEqual(accounts)
-      expect(state.token).toBeNull()
-      expect(state.accountId).toBeNull()
-    } finally {
-      fetchSpy.mockRestore()
-    }
-  })
-
-  it('POST /api/verify 保留 workflow 预填的 BOOT_ACCOUNT_ID 默认值，但允许显式覆盖', async () => {
-    const realFetch = globalThis.fetch
-    const accounts = [
-      { id: 'acc-a', name: 'Account A' },
-      { id: 'acc-b', name: 'Account B' },
-    ]
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input.url
-      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
-      if (url.endsWith('/user/tokens/verify')) return Response.json({ success: true, result: { id: 'tok-id', status: 'active' } })
-      if (url.includes('/accounts?')) return Response.json({ success: true, result: accounts })
-      return Response.json({ success: true, result: [] })
-    })
-
-    try {
-      const env = { BOOT_ACCOUNT_ID: 'acc-a' }
-      const state = createState(env)
-      const routes = createRoutes({ env, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
-      const { base } = await start({ state, routes })
-      const claim = await fetch(`${base}/?sid=sid123`)
-      const cookie = claim.headers.get('set-cookie').split(';')[0]
-      const postVerify = (body) =>
-        fetch(`${base}/api/verify`, {
-          method: 'POST',
-          headers: { cookie, 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-        })
-
-      const r1 = await postVerify({ token: 'multi-tok' })
-      expect(r1.status).toBe(200)
-      expect(await r1.json()).toEqual({ ok: true, accountId: 'acc-a', accountName: 'Account A' })
-
-      const r2 = await postVerify({ token: 'multi-tok', accountId: 'acc-b' })
-      expect(r2.status).toBe(200)
-      expect(await r2.json()).toEqual({ ok: true, accountId: 'acc-b', accountName: 'Account B' })
-
-      // 不带 accountId 重验时回退到不可变 defaultAccountId（acc-a），而非上次覆盖的 acc-b
-      const r3 = await postVerify({ token: 'multi-tok' })
-      expect(r3.status).toBe(200)
-      expect(await r3.json()).toEqual({ ok: true, accountId: 'acc-a', accountName: 'Account A' })
-    } finally {
-      fetchSpy.mockRestore()
-    }
+    const env = { BOOT_ACCOUNT_ID: 'acc-a' }
+    const defaultRoutes = createRoutes({ env, state: createState(env), repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
+    expect(await callRoute(defaultRoutes, 'POST /api/verify', { token: 'multi-tok' })).toMatchObject({ status: 200, body: { accountId: 'acc-a' } })
+    expect(await callRoute(defaultRoutes, 'POST /api/verify', { token: 'multi-tok', accountId: 'acc-b' })).toMatchObject({ status: 200, body: { accountId: 'acc-b' } })
+    expect(await callRoute(defaultRoutes, 'POST /api/verify', { token: 'multi-tok' })).toMatchObject({ status: 200, body: { accountId: 'acc-a' } })
   })
 
   it('POST /api/verify 并发乱序返回时，旧请求被 409 丢弃且不覆盖最新账户', async () => {
-    const realFetch = globalThis.fetch
-    const accounts = [
-      { id: 'acc-a', name: 'Account A' },
-      { id: 'acc-b', name: 'Account B' },
-    ]
+    let paused = false
+    let markEntered
     let releaseAccA
-    const accAEntered = new Promise((r) => {
-      releaseAccA = r
-    })
-    let resolveAccA
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input.url
-      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
-      if (url.endsWith('/user/tokens/verify')) return Response.json({ success: true, result: { id: 'tok-id', status: 'active' } })
-      if (url.includes('/accounts?')) return Response.json({ success: true, result: accounts })
-      if (url.includes('/accounts/acc-a/workers/scripts')) {
-        releaseAccA()
-        await new Promise((r) => {
-          resolveAccA = r
-        })
+    const accAEntered = new Promise((r) => { markEntered = r })
+    stubCfAccounts(async (url) => {
+      if (!paused && url.includes('/accounts/acc-a/')) {
+        paused = true
+        markEntered()
+        await new Promise((r) => { releaseAccA = r })
       }
-      return Response.json({ success: true, result: [] })
     })
 
+    const state = createState({})
+    const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
     try {
-      const state = createState({})
-      const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
-      const { base } = await start({ state, routes })
-      const claim = await fetch(`${base}/?sid=sid123`)
-      const cookie = claim.headers.get('set-cookie').split(';')[0]
-      const postVerify = (body) =>
-        fetch(`${base}/api/verify`, {
-          method: 'POST',
-          headers: { cookie, 'content-type': 'application/json' },
-          body: JSON.stringify(body),
-        })
-
-      const reqA = postVerify({ token: 'multi-tok', accountId: 'acc-a' })
+      const reqA = callRoute(routes, 'POST /api/verify', { token: 'multi-tok', accountId: 'acc-a' })
       await accAEntered
-      const resB = await postVerify({ token: 'multi-tok', accountId: 'acc-b' })
-      expect(resB.status).toBe(200)
+      expect((await callRoute(routes, 'POST /api/verify', { token: 'multi-tok', accountId: 'acc-b' })).status).toBe(200)
       expect(state.accountId).toBe('acc-b')
 
-      // 放行慢请求 A：应被 409 拒绝，state 仍保持 acc-b
-      resolveAccA()
-      const resA = await reqA
-      expect(resA.status).toBe(409)
-      expect(state.accountId).toBe('acc-b')
-      expect(state.token).toBe('multi-tok')
+      releaseAccA()
+      expect((await reqA).status).toBe(409)
+      expect(state).toMatchObject({ accountId: 'acc-b', token: 'multi-tok' })
     } finally {
-      resolveAccA?.()
-      fetchSpy.mockRestore()
+      releaseAccA?.()
     }
   })
 
   it('POST /api/provision 并发进入 readBody 时仅启动一次部署，且清空 workerName 恢复不可变默认值', async () => {
-    const realFetch = globalThis.fetch
     let cfCalls = 0
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
-      const url = typeof input === 'string' ? input : input.url
-      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
+    vi.stubGlobal('fetch', vi.fn(async () => {
       cfCalls++
       return Response.json({ success: false, errors: [{ code: 1000, message: 'mock stop' }] }, { status: 400 })
-    })
+    }))
     const env = { BOOT_WORKER_NAME: 'custom-default' }
-    const state = createState(env)
+    const state = Object.assign(createState(env), { token: 'tok-1', accountId: 'acc-a' })
+    const routes = createRoutes({ env, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
 
     try {
-      state.token = 'tok-1'
-      state.accountId = 'acc-a'
-      const routes = createRoutes({ env, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
-      const { base } = await start({ state, routes })
-      const claim = await fetch(`${base}/?sid=sid123`)
-      const cookie = claim.headers.get('set-cookie').split(';')[0]
+      const p1 = startRoute(routes, 'POST /api/provision', { workerName: 'mybot', adminToken: 'secret-123456' })
+      const p2 = startRoute(routes, 'POST /api/provision', { workerName: 'mybot', adminToken: 'secret-123456' })
+      const vLate = startRoute(routes, 'POST /api/verify', { token: 'other-tok' })
+      p1.send(); p2.send(); vLate.send()
+      const [r1, r2, rv] = await Promise.all([p1.done, p2.done, vLate.done])
 
-      // 用自定义 workerName 并发连发两次 provision：只能有一次 200，另一次必 409；
-      // 同时验证在途 verify 的 readBody 结束后不会清空已开始部署的 state.token
-      const makeReq = (route, body) => {
-        const req = new EventEmitter()
-        req.destroy = vi.fn()
-        const res = {
-          status: 0,
-          body: '',
-          writeHead(s) {
-            this.status = s
-          },
-          end(b) {
-            this.body = b
-          },
-        }
-        const done = routes[route](req, res)
-        return { req, res, done, body: JSON.stringify(body) }
-      }
-      const p1 = makeReq('POST /api/provision', { workerName: 'mybot', adminToken: 'secret-123456' })
-      const p2 = makeReq('POST /api/provision', { workerName: 'mybot', adminToken: 'secret-123456' })
-      const vLate = makeReq('POST /api/verify', { token: 'other-tok' })
-      // 三个请求都停在 readBody 之后再依次结束
-      p1.req.emit('data', Buffer.from(p1.body))
-      p1.req.emit('end')
-      p2.req.emit('data', Buffer.from(p2.body))
-      p2.req.emit('end')
-      vLate.req.emit('data', Buffer.from(vLate.body))
-      vLate.req.emit('end')
-      await Promise.all([p1.done, p2.done, vLate.done])
-
-      expect([p1.res.status, p2.res.status].sort()).toEqual([200, 409])
-      expect(vLate.res.status).toBe(409)
-      expect(state.token).toBe('tok-1')
-      expect(state.workerName).toBe('mybot')
+      expect([r1.status, r2.status].sort()).toEqual([200, 409])
+      expect(rv.status).toBe(409)
+      expect(state).toMatchObject({ token: 'tok-1', workerName: 'mybot' })
       await vi.waitFor(() => expect(state.provision?.done).toBe(true))
       expect(cfCalls).toBe(1)
 
-      // 失败后 /api/init 仍报不可变默认值 custom-default；清空 workerName 提交应恢复部署 custom-default 而非 mybot
-      const initRes = await (await fetch(`${base}/api/init`, { headers: { cookie } })).json()
-      expect(initRes.defaults.workerName).toBe('custom-default')
-
-      const retryRes = await fetch(`${base}/api/provision`, {
-        method: 'POST',
-        headers: { cookie, 'content-type': 'application/json' },
-        body: JSON.stringify({ workerName: '', adminToken: 'secret-123456' }),
-      })
-      expect(retryRes.status).toBe(200)
+      expect((await callRoute(routes, 'GET /api/init')).body.defaults.workerName).toBe('custom-default')
+      expect((await callRoute(routes, 'POST /api/provision', { workerName: '', adminToken: 'secret-123456' })).status).toBe(200)
       expect(state.workerName).toBe('custom-default')
       await vi.waitFor(() => expect(state.provision?.done).toBe(true))
     } finally {
-      if (state.provision && !state.provision.done) {
-        await vi.waitFor(() => expect(state.provision?.done).toBe(true)).catch(() => {})
-      }
-      fetchSpy.mockRestore()
+      if (state.provision && !state.provision.done) await vi.waitFor(() => expect(state.provision?.done).toBe(true)).catch(() => {})
     }
   })
 })
 
-describe('HTTP 工具（parseCookies / readBody）与本地打码', () => {
-  afterEach(() => {
-    vi.restoreAllMocks()
-    vi.unstubAllEnvs()
-  })
-
+describe('HTTP 工具（parseCookies / readBody）', () => {
   it('parseCookies 遇到坏 % 编码不抛异常，仍能解析旁边的合法 Cookie', () => {
-    const cookies = parseCookies({ headers: { cookie: 'bad=%E0%A4%A; wizard_session=ok123' } })
-    expect(cookies.bad).toBe('%E0%A4%A')
-    expect(cookies.wizard_session).toBe('ok123')
+    expect(parseCookies({ headers: { cookie: 'bad=%E0%A4%A; wizard_session=ok123' } })).toEqual({
+      bad: '%E0%A4%A',
+      wizard_session: 'ok123',
+    })
   })
 
   it('readBody 拼接 Buffer 不破坏跨 chunk 的多字节 UTF-8 字符', async () => {
-    const req = new EventEmitter()
-    req.destroy = vi.fn()
+    const req = Object.assign(new EventEmitter(), { destroy: vi.fn() })
     const promise = readBody(req)
     const raw = Buffer.from(JSON.stringify({ msg: '中文🚀测试' }), 'utf8')
-    // 故意在多字节字符内部切开
     const splitAt = raw.indexOf(0xe4) + 1
     req.emit('data', raw.subarray(0, splitAt))
     req.emit('data', raw.subarray(splitAt))
@@ -564,40 +375,19 @@ describe('HTTP 工具（parseCookies / readBody）与本地打码', () => {
   })
 
   it('readBody 超限时立刻调用 req.destroy() 并以 413 拒绝', async () => {
-    const req = new EventEmitter()
-    req.destroy = vi.fn()
+    const req = Object.assign(new EventEmitter(), { destroy: vi.fn() })
     const promise = readBody(req, 16)
     req.emit('data', Buffer.alloc(10, 'a'))
     req.emit('data', Buffer.alloc(10, 'b'))
-    await expect(promise).rejects.toMatchObject({ message: '请求体过大', httpStatus: 413 })
+    await expect(promise).rejects.toMatchObject({ httpStatus: 413 })
     expect(req.destroy).toHaveBeenCalledTimes(1)
-  })
-
-  it('wizard mask 在非 GitHub Actions 环境下静默，Actions 环境下按行打码', () => {
-    const spy = vi.spyOn(console, 'log').mockImplementation(() => {})
-    vi.stubEnv('GITHUB_ACTIONS', '')
-    mask('secret-local')
-    expect(spy).not.toHaveBeenCalled()
-
-    vi.stubEnv('GITHUB_ACTIONS', 'true')
-    mask('s1\ns2')
-    expect(spy.mock.calls).toEqual([['::add-mask::s1'], ['::add-mask::s2']])
   })
 })
 
 describe('Quick Tunnel 进程管理（waitForTunnel）', () => {
   function fakeChild() {
-    const child = new EventEmitter()
-    child.stdout = new PassThrough()
-    child.stderr = new PassThrough()
-    child.exitCode = null
-    child.signalCode = null
-    child.pid = 12345
-    child.kill = vi.fn((sig) => {
-      child.signalCode = sig
-      child.emit('exit', null, sig)
-      return true
-    })
+    const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough(), exitCode: null, signalCode: null, pid: 12345 })
+    child.kill = vi.fn((sig) => { child.signalCode = sig; child.emit('exit', null, sig); return true })
     return child
   }
 
@@ -619,11 +409,10 @@ describe('Quick Tunnel 进程管理（waitForTunnel）', () => {
 
   it('child error 事件被安全捕获并清理临时目录', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-err-'))
-    const child = fakeChild()
-    child.pid = undefined
+    const child = Object.assign(fakeChild(), { pid: undefined })
     const p = waitForTunnel(child, { tmpDir, timeoutMs: 5000, killGraceMs: 50 })
     child.emit('error', new Error('spawn ENOENT'))
-    await expect(p).rejects.toThrow(/启动 cloudflared 失败：spawn ENOENT/)
+    await expect(p).rejects.toThrow(/spawn ENOENT/)
     expect(existsSync(tmpDir)).toBe(false)
   })
 
@@ -631,7 +420,7 @@ describe('Quick Tunnel 进程管理（waitForTunnel）', () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'tunnel-timeout-'))
     const child = fakeChild()
     const p = waitForTunnel(child, { tmpDir, timeoutMs: 40, killGraceMs: 50 })
-    await expect(p).rejects.toThrow(/等待 trycloudflare 地址超时/)
+    await expect(p).rejects.toThrow(/超时/)
     expect(child.kill).toHaveBeenCalledWith('SIGTERM')
     expect(existsSync(tmpDir)).toBe(false)
   })

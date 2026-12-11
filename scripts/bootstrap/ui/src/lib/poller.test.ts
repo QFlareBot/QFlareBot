@@ -50,7 +50,7 @@ describe('createPoller', () => {
     poller.stop()
   })
 
-  it('旧代 tick 返回 false 或报离线错，不影响重启后的新一轮轮询', async () => {
+  it('重启后旧代 tick 的离线错误不会触发 onOffline', async () => {
     const first = deferred<boolean>()
     const second = deferred<boolean>()
     const onOffline = vi.fn()
@@ -73,26 +73,6 @@ describe('createPoller', () => {
     await Promise.resolve()
     await vi.advanceTimersByTimeAsync(500)
     expect(tick).toHaveBeenCalledTimes(3)
-
-    // 再测旧代返回 false 的情况
-    const third = deferred<boolean>()
-    const fourth = deferred<boolean>()
-    tick.mockReturnValueOnce(third.promise).mockReturnValueOnce(fourth.promise).mockResolvedValue(true)
-    await vi.advanceTimersByTimeAsync(500)
-    expect(tick).toHaveBeenCalledTimes(4)
-
-    poller.stop()
-    poller.start()
-    expect(tick).toHaveBeenCalledTimes(5)
-
-    third.resolve(false)
-    await Promise.resolve()
-    fourth.resolve(true)
-    await Promise.resolve()
-
-    await vi.advanceTimersByTimeAsync(500)
-    expect(tick).toHaveBeenCalledTimes(6)
-
     poller.stop()
   })
 

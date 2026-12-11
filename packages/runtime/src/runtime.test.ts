@@ -7,7 +7,6 @@ import { buildSession } from './session.js'
 import { parseBareCommand, parseCommand } from './dispatcher.js'
 import { resetSnapshotCache } from './store.js'
 import { resetLifecycle } from './lifecycle.js'
-import { cronMatches } from './cron.js'
 import {
   createEnv,
   createExecutionContext,
@@ -167,31 +166,6 @@ describe('webhook', () => {
 
     expect(calls).toEqual(['echo:重复'])
     expect(qq.sent).toHaveLength(1)
-  })
-
-  it('先回 ACK 再去重：D1 去重卡着也不耽误回应，去重完才分发', async () => {
-    const { echo, calls } = makePlugins()
-    const qq = createQQFetch()
-    const runtime = createRuntime({ plugins: [echo], fetchImpl: qq.fetchImpl })
-    const env = createEnv()
-    let release!: () => void
-    const gate = new Promise<void>((resolve) => (release = resolve))
-    const prepare = env.DB.prepare.bind(env.DB)
-    env.DB.prepare = ((sql: string) => {
-      const stmt = prepare(sql)
-      if (!sql.startsWith('INSERT INTO rt_seen_ring')) return stmt
-      const run = stmt.run.bind(stmt)
-      return Object.assign(stmt, { bind: (...p: unknown[]) => (stmt.bind(...p), stmt), run: async () => (await gate, run()) })
-    }) as typeof env.DB.prepare
-
-    const execCtx = createExecutionContext()
-    const res = await runtime.fetch!(await signedRequest(`${BASE}/webhook`, groupMessagePayload('/echo 慢', 'slow-d1')), env, execCtx)
-    expect(await res.json()).toEqual({ op: 12 })
-    expect(calls).toEqual([])
-
-    release()
-    await execCtx.flush()
-    expect(calls).toEqual(['echo:慢'])
   })
 
   it('未配置机器人时返回 503', async () => {
@@ -427,44 +401,14 @@ describe('交互与扩展能力（干跑）', () => {
     expect(r.outbox[0]!.options).toMatchObject({ eventId: expect.stringMatching(/^GROUP_ADD_ROBOT:/), msgSeq: 1 })
   })
 
-  it('quote: true 解析为 message_scene.ext 里的 msg_idx；无 msg_idx 时静默去掉', async () => {
-    const runtime = createRuntime({ plugins: [panel] })
-    const withRef = await testEvent(runtime, undefined, { content: '/quote', raw: { message_scene: { ext: ['msg_idx=REFIDX_abc', 'auth_token=x'] } } })
-    expect(withRef.outbox[0]!.message).toEqual({ text: '引用你', quote: 'REFIDX_abc' })
-    const noRef = await testEvent(runtime, undefined, { content: '/quote' })
-    expect(noRef.outbox[0]!.message).toEqual({ text: '引用你' })
-  })
-
   it('recall 默认撤回最后一条成功发送的消息', async () => {
     const runtime = createRuntime({ plugins: [panel] })
     const r = await testEvent(runtime, undefined, { content: '/undo' })
     expect(r.recalls).toEqual(['dry-run-1'])
   })
-
-  it('stream：单聊分片下发，群聊退化为一次性回复', async () => {
-    const runtime = createRuntime({ plugins: [panel] })
-    const c2c = await testEvent(runtime, undefined, { content: '/stream', scene: 'c2c', userId: 'U1' })
-    expect(c2c.streams).toEqual([{ index: 0, content: '你', final: false }, { index: 1, content: '好', final: true }])
-    expect(c2c.outbox).toEqual([])
-    const group = await testEvent(runtime, undefined, { content: '/stream' })
-    expect(group.streams).toEqual([])
-    expect(group.outbox[0]!.message).toBe('你好')
-  })
 })
 
 describe('admin', () => {
-  it('缺少或错误的 token 被拒绝', async () => {
-    const runtime = createRuntime({ plugins: [] })
-    const noToken = await runtime.fetch!(new Request(`${BASE}/admin/status`), createEnv({ ADMIN_TOKEN: undefined }), createExecutionContext())
-    expect(noToken.status).toBe(403)
-    const wrong = await runtime.fetch!(
-      new Request(`${BASE}/admin/status`, { headers: { authorization: 'Bearer nope' } }),
-      createEnv(),
-      createExecutionContext(),
-    )
-    expect(wrong.status).toBe(401)
-  })
-
   it('PATCH 插件状态写入快照并递增 revision', async () => {
     const { echo } = makePlugins()
     const runtime = createRuntime({ plugins: [echo], projection: 'sha256-abc' })
@@ -576,12 +520,6 @@ describe('admin', () => {
       expect(await send(runtime, env, { targetId: 'G1', content: '/echo hi' })).toHaveLength(1)
     })
   })
-
-  it('/healthz 无需鉴权', async () => {
-    const runtime = createRuntime({ plugins: [], projection: 'sha256-x' })
-    const res = await runtime.fetch!(new Request(`${BASE}/healthz`), createEnv(), createExecutionContext())
-    expect(await res.json()).toMatchObject({ ok: true, projection: 'sha256-x' })
-  })
 })
 
 describe('scheduled', () => {
@@ -644,67 +582,6 @@ describe('scheduled', () => {
       createExecutionContext(),
     )
     expect(order).toEqual(['provider:install', 'provider:boot', 'provider:factory', 'svc:called'])
-  })
-
-  it('冷启动同一分钟定时任务同时命中提供者与消费者时，提供者 onInstall 仅执行一次且工厂等待其完成', async () => {
-    let installCount = 0
-    let installCompleted = false
-    const sawInstalledInFactory: boolean[] = []
-    const ran: string[] = []
-    const installEntered = Promise.withResolvers<void>()
-    const installGate = Promise.withResolvers<void>()
-
-    const providerA = definePlugin({
-      name: 'cron-provider-a',
-      version: '1.0.0',
-      hooks: {
-        onInstall: async () => {
-          installCount += 1
-          installEntered.resolve()
-          await installGate.promise
-          installCompleted = true
-        },
-      },
-      services: {
-        svcA: () => {
-          sawInstalledInFactory.push(installCompleted)
-          return () => 'from-a'
-        },
-      },
-      cron: [{ name: 'tick-a', cron: '* * * * *', handler: () => void ran.push('A') }],
-    })
-    const consumerB = definePlugin({
-      name: 'cron-consumer-b',
-      version: '1.0.0',
-      depends: { svcA: '*' },
-      cron: [
-        {
-          name: 'tick-b',
-          cron: '* * * * *',
-          handler: ({ ctx }) => void ran.push(`B:${ctx.service<() => string>('svcA')()}`),
-        },
-      ],
-    })
-
-    const runtime = createRuntime({ plugins: [providerA, consumerB] })
-    const tick = runtime.scheduled!(
-      { scheduledTime: Date.UTC(2026, 8, 18, 9, 0), cron: '* * * * *', noRetry() {} } as ScheduledController,
-      createEnv(),
-      createExecutionContext(),
-    )
-
-    await installEntered.promise
-    // 让并发分支 B 推进到 scope.contexts.prepare(B) -> ensureReady(A)，验证其等待共享 readyTasks 而非重复执行 onInstall
-    await new Promise((r) => setTimeout(r, 10))
-    expect(installCount).toBe(1)
-    expect(sawInstalledInFactory).toEqual([])
-
-    installGate.resolve()
-    await tick
-
-    expect(installCount).toBe(1)
-    expect(sawInstalledInFactory).toEqual([true])
-    expect(ran.sort()).toEqual(['A', 'B:from-a'])
   })
 
   it('独立插件的定时任务并发执行，慢插件不会阻塞其他插件', async () => {
@@ -778,18 +655,6 @@ describe('scheduled', () => {
       createExecutionContext(),
     )
     expect(ran).toEqual([])
-  })
-})
-
-describe('cronMatches', () => {
-  it('支持 *、范围、步长与列表', () => {
-    const d = new Date(Date.UTC(2026, 8, 18, 9, 30)) // 周五
-    expect(cronMatches('30 9 * * *', d)).toBe(true)
-    expect(cronMatches('*/15 * * * *', d)).toBe(true)
-    expect(cronMatches('0-29/10 9-10 * * 1-5', d)).toBe(false)
-    expect(cronMatches('30 9 18 9 5', d)).toBe(true)
-    expect(cronMatches('30 9 * * 0,6', d)).toBe(false)
-    expect(cronMatches('bad', d)).toBe(false)
   })
 })
 

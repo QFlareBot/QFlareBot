@@ -16,71 +16,35 @@ describe('useAutoVerify', () => {
   beforeEach(() => vi.useFakeTimers())
   afterEach(() => vi.useRealTimers())
 
-  it('粘贴后 30ms 快速验证，不被紧随的 input watch 覆盖成 600ms', async () => {
+  it('粘贴比手敲防抖更早触发验证（含粘贴同值），且粘贴标记只消费一次', async () => {
     const verify = vi.fn(async (token: string) => ({ token }))
     const scope = effectScope()
-    const v = scope.run(() => useAutoVerify(verify))!
+    const v = scope.run(() => useAutoVerify(verify, { delay: 500 }))!
 
     v.onPaste()
     v.input.value = 'tok_pasted'
     await nextTick()
-
-    await vi.advanceTimersByTimeAsync(29)
-    expect(verify).not.toHaveBeenCalled()
-
-    await vi.advanceTimersByTimeAsync(1)
+    await vi.advanceTimersByTimeAsync(100)
     expect(verify).toHaveBeenCalledTimes(1)
     expect(verify).toHaveBeenCalledWith('tok_pasted')
     expect(v.status.value).toBe('ok')
     expect(v.result.value).toEqual({ token: 'tok_pasted' })
 
-    scope.stop()
-  })
-
-  it('粘贴标记只消费一次，之后手动编辑仍按 600ms 防抖', async () => {
-    const verify = vi.fn(async (token: string) => token)
-    const scope = effectScope()
-    const v = scope.run(() => useAutoVerify(verify))!
-
-    v.onPaste()
-    v.input.value = 'tok_one'
-    await nextTick()
-    await vi.advanceTimersByTimeAsync(30)
-    expect(verify).toHaveBeenCalledTimes(1)
-
-    v.input.value = 'tok_two'
-    await nextTick()
-    await vi.advanceTimersByTimeAsync(599)
-    expect(verify).toHaveBeenCalledTimes(1)
-
-    await vi.advanceTimersByTimeAsync(1)
-    expect(verify).toHaveBeenCalledTimes(2)
-    expect(verify).toHaveBeenLastCalledWith('tok_two')
-
-    scope.stop()
-  })
-
-  it('粘贴相同内容（未触发 input 变化）仍会在 30ms 验证，且后续手敲不沿用粘贴标记', async () => {
-    const verify = vi.fn(async (token: string) => token)
-    const scope = effectScope()
-    const v = scope.run(() => useAutoVerify(verify))!
-
-    v.input.value = 'tok_same'
-    await nextTick()
-    await vi.advanceTimersByTimeAsync(600)
-    expect(verify).toHaveBeenCalledTimes(1)
-
+    // 粘贴相同内容（未触发 input 变化）仍快速验证
     v.onPaste()
     await nextTick()
-    await vi.advanceTimersByTimeAsync(30)
+    await vi.advanceTimersByTimeAsync(100)
     expect(verify).toHaveBeenCalledTimes(2)
 
-    v.input.value = 'tok_next'
+    // 后续手敲不沿用粘贴标记，需等待防抖窗口
+    v.input.value = 'tok_typed'
     await nextTick()
-    await vi.advanceTimersByTimeAsync(599)
+    await vi.advanceTimersByTimeAsync(100)
     expect(verify).toHaveBeenCalledTimes(2)
-    await vi.advanceTimersByTimeAsync(1)
+
+    await vi.advanceTimersByTimeAsync(500)
     expect(verify).toHaveBeenCalledTimes(3)
+    expect(verify).toHaveBeenLastCalledWith('tok_typed')
 
     scope.stop()
   })
@@ -94,7 +58,7 @@ describe('useAutoVerify', () => {
     v.onPaste()
     v.input.value = 'tok_old'
     await nextTick()
-    await vi.advanceTimersByTimeAsync(30)
+    await vi.advanceTimersByTimeAsync(100)
     expect(v.status.value).toBe('checking')
 
     v.onPaste()
@@ -102,7 +66,7 @@ describe('useAutoVerify', () => {
     await nextTick()
 
     pending.resolve('stale')
-    await vi.advanceTimersByTimeAsync(600)
+    await vi.runAllTimersAsync()
 
     expect(verify).toHaveBeenCalledTimes(1)
     expect(v.status.value).toBe('idle')

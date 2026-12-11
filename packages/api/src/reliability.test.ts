@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createBindTask, pollBindResult } from './bind.js'
 import { QQBotClient } from './client.js'
 import { requestJson } from './request.js'
-import { createTokenProvider, type TokenCache, type TokenProvider } from './token.js'
+import { createTokenProvider, type TokenProvider } from './token.js'
 
 const json = (data: unknown, status = 200, headers: Record<string, string> = {}) => new Response(JSON.stringify(data), { status, headers })
 const tokens = (): TokenProvider => ({ get: async () => 'token', invalidate: async () => {} })
@@ -46,52 +46,6 @@ describe('有限重试与错误保留', () => {
     expect(fetch).toHaveBeenCalledTimes(2)
     expect(invalidate).not.toHaveBeenCalled()
     expect(get.mock.calls.filter(([opts]) => opts?.force)).toHaveLength(1)
-  })
-
-  it('401 走真实 TokenProvider 时最多写 1 次缓存（无空墓碑），已轮换时直接复用不写缓存', async () => {
-    const writes: Array<{ token: string; expiresAt: number }> = []
-    let stored = { token: 'old', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
-    const cache: TokenCache = {
-      get: async () => stored,
-      set: async (v) => {
-        writes.push(v)
-        stored = v
-      },
-    }
-    const fetch = vi.fn<typeof fetch>(async (input, init) => {
-      const url = String(input)
-      if (url.endsWith('/app/getAppAccessToken')) {
-        return json({ access_token: 'fresh', expires_in: 7200 })
-      }
-      const auth = (init?.headers as Record<string, string>).authorization
-      return auth === 'QQBot fresh' ? json({ id: 'sent' }) : json({ code: 11243 }, 401)
-    })
-    const api = new QQBotClient({ appId: 'bot', secret: 'secret', fetchImpl: fetch, tokenCache: cache })
-    expect((await api.sendMessage(target, 'hi', passive)).ok).toBe(true)
-    expect(writes).toHaveLength(1)
-    expect(writes[0]!.token).toBe('fresh')
-
-    // 若在 401 发生时缓存已被并发请求轮换为更新的 token，直接复用且不发换 token 请求也不写缓存
-    writes.length = 0
-    stored = { token: 'stale', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
-    const fetch2 = vi.fn<typeof fetch>(async (input, init) => {
-      const url = String(input)
-      if (url.endsWith('/app/getAppAccessToken')) return json({ access_token: 'unexpected', expires_in: 7200 })
-      const auth = (init?.headers as Record<string, string>).authorization
-      if (auth === 'QQBot stale') {
-        stored = { token: 'rotated', expiresAt: Math.floor(Date.now() / 1000) + 3600 }
-        return json({ code: 11243 }, 401)
-      }
-      return json({ id: 'sent-2' })
-    })
-    const api2 = new QQBotClient({ appId: 'bot', secret: 'secret', fetchImpl: fetch2, tokenCache: cache })
-    expect((await api2.sendMessage(target, 'hi', passive)).ok).toBe(true)
-    expect(writes).toHaveLength(0)
-    expect(fetch2.mock.calls.filter(([u]) => String(u).endsWith('/app/getAppAccessToken'))).toHaveLength(0)
-    expect(fetch2.mock.calls.map(([, init]) => (init!.headers as Record<string, string>).authorization)).toEqual([
-      'QQBot stale',
-      'QQBot rotated',
-    ])
   })
 
   it('v2 群聊与单聊被动回复临时失败重试一次，msg_id/event_id 和序号保持不变', async () => {

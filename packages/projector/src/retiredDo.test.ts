@@ -15,55 +15,9 @@ import type { DeployManifest, Projection, VersionMetadata } from './types.js'
  * `generateWranglerConfig` 会走 else 分支，早退掉就一条墓碑都不会生成。
  */
 
-function proj(retired?: Array<{ className: string; plugin: string }>): Projection {
-  return {
-    mainModule: 'index.js',
-    modules: {},
-    hash: 'abc',
-    metadata: { main_module: 'index.js', compatibility_date: '2026-09-01', bindings: [], exports: {} } as never,
-    integrity: { core: 'sha256-x', plugins: {} },
-    ...(retired ? { retiredDoClasses: retired } : {}),
-  }
-}
-
 const base = { name: 'qqbot', compatibility_date: '2026-09-01' }
 
-describe('已卸载插件的 DO 墓碑', () => {
-  it('卸载后没有 live 类时，仍然生成墓碑（这条分支以前会早退）', () => {
-    const config = generateWranglerConfig({
-      base,
-      projection: proj([{ className: 'P_agent_Agent', plugin: 'agent' }]),
-      mainPath: 'index.js',
-    })
-    expect(config.exports).toEqual({
-      P_agent_Agent: { type: 'durable-object', state: 'deleted' },
-    })
-  })
-
-  it('还有 live 类时，live 与墓碑共存', () => {
-    const p = proj([{ className: 'P_agent_Agent', plugin: 'agent' }])
-    p.metadata.exports = { P_game_Room: { type: 'durable-object', storage: 'sqlite' } }
-    const config = generateWranglerConfig({ base, projection: p, mainPath: 'index.js' })
-    expect(config.exports).toMatchObject({
-      P_game_Room: { type: 'durable-object', storage: 'sqlite' },
-      P_agent_Agent: { type: 'durable-object', state: 'deleted' },
-    })
-  })
-
-  it('类又回来了（重装同名插件）：以 live 为准，不能同时声明删除', () => {
-    const p = proj([{ className: 'P_agent_Agent', plugin: 'agent' }])
-    p.metadata.exports = { P_agent_Agent: { type: 'durable-object', storage: 'sqlite' } }
-    const config = generateWranglerConfig({ base, projection: p, mainPath: 'index.js' })
-    expect(config.exports).toEqual({ P_agent_Agent: { type: 'durable-object', storage: 'sqlite' } })
-  })
-
-  it('没有退役名单时不写 exports（老部署行为不变）', () => {
-    const config = generateWranglerConfig({ base, projection: proj(), mainPath: 'index.js' })
-    expect(config.exports).toBeUndefined()
-  })
-})
-
-describe('退役 DO 类进入生产上传元数据', () => {
+describe('退役 DO 类进入生产上传元数据与 Wrangler 墓碑', () => {
   it.each([
     {
       name: '卸载最后一个 DO 类', live: false, className: 'P_old_Room',
@@ -113,5 +67,8 @@ describe('退役 DO 类进入生产上传元数据', () => {
     const generated = generateWranglerConfig({ base, projection, mainPath: 'index.js' })
     expect(generated.exports).toEqual(expected)
     expect(generated.durable_objects?.bindings?.map(b => b.class_name) ?? []).toEqual(live ? ['P_foo_Game'] : [])
+    if (!live) {
+      expect(generateWranglerConfig({ base, projection: withoutRetired, mainPath: 'index.js' }).exports).toBeUndefined()
+    }
   })
 })

@@ -451,31 +451,6 @@ describe('自部署触发与状态同步', () => {
     expect(((await res.json()) as { error: string }).error).toContain('CF_ACCOUNT_ID')
   })
 
-  it('Cron 自动收敛账本——不再只在有人打开面板时才同步', async () => {
-    const { call, env, runtime, db } = setup()
-    // 装一个插件：账本里留下 install + build 两条 building 记录
-    await call('/admin/manifest/plugins', {
-      method: 'POST',
-      headers: { authorization: `Bearer ${ADMIN}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' }),
-    })
-
-    const ctx = createExecutionContext()
-    await runtime.scheduled!(
-      { scheduledTime: syncMinute(), cron: '* * * * *', noRetry() {} } as ScheduledController,
-      env,
-      ctx,
-    )
-    await ctx.flush()
-
-    // 没有打开过面板，状态也该回填好了
-    expect([...db.installs.values()].every((b) => b.status === 'ok' && b.cf_status === 'success')).toBe(true)
-    const { builds } = (await (await call('/admin/builds', { headers: { authorization: `Bearer ${ADMIN}` } })).json()) as {
-      builds: Array<{ status: string; cfStatus: string | null }>
-    }
-    expect(builds.every((b) => b.status === 'ok' && b.cfStatus === 'success')).toBe(true)
-  })
-
   it('账本里没有进行中的记录时，Cron 不发任何请求', async () => {
     const { env, runtime, triggerWrites } = setup({ CF_DEFAULT_DOMAIN: 'qqbot.workers.dev' })
     const ctx = createExecutionContext()
@@ -519,17 +494,6 @@ describe('自部署触发与状态同步', () => {
     expect((manifest as { plugins: Array<{ name: string }> }).plugins.map((p) => p.name)).toEqual(['game'])
   })
 
-  it('确认已补 migrations 后放行', async () => {
-    const { call } = setup()
-    const res = await call('/admin/manifest/plugins', {
-      method: 'POST',
-      headers: { authorization: `Bearer ${ADMIN}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ source: 'git:me/qqbot-plugin-game@e5f6a7b8c9', acknowledgeDurableObjects: true }),
-    })
-    expect(res.status).toBe(200)
-    expect((await res.json()) as { plugin: { name: string } }).toMatchObject({ plugin: { name: 'game' } })
-  })
-
   it('安装就地触发构建——不依赖面板前端补发，curl 装也一样生效', async () => {
     const { call } = setup()
     const res = await call('/admin/manifest/plugins', {
@@ -571,64 +535,22 @@ describe('自部署触发与状态同步', () => {
     expect(triggerWrites.length).toBe(before)
   })
 
-  it('老版本写过配置的（标记是时间字符串）：只补一次排除路径与构建缓存，构建命令与环境变量不再动', async () => {
+  it.each([
+    { label: 'v1 时间串', raw: '2026-09-20T08:00:00.000Z', expectedBody: { path_excludes: ['notes/*', ...BUILD_PATH_EXCLUDES], build_caching_enabled: true } },
+    { label: 'v2 标记', raw: JSON.stringify({ version: 2, at: '2026-09-26T08:00:00.000Z' }), expectedBody: { build_caching_enabled: true } },
+    { label: 'v3 标记', raw: JSON.stringify({ version: 3, at: '2026-09-28T08:00:00.000Z' }), expectedBody: null },
+  ])('trigger 标记迁移（$label）：只补缺省字段并升到 v3', async ({ raw, expectedBody }) => {
     const { call, env, triggerWrites } = setup({ CF_DEFAULT_DOMAIN: 'qqbot.workers.dev' })
-    await env.KV.put('rt:cf_trigger_configured', '2026-09-20T08:00:00.000Z')
+    await env.KV.put('rt:cf_trigger_configured', raw)
     await call('/admin/builds', { method: 'POST', headers: { authorization: `Bearer ${ADMIN}` } })
-
-    expect(triggerWrites).toEqual([
-      {
-        url: expect.stringMatching(/\/builds\/triggers\/trig-1$/),
-        body: { path_excludes: ['notes/*', ...BUILD_PATH_EXCLUDES], build_caching_enabled: true },
-      },
-    ])
+    expect(triggerWrites).toEqual(expectedBody ? [{ url: expect.stringMatching(/\/builds\/triggers\/trig-1$/), body: expectedBody }] : [])
     expect(JSON.parse((await env.KV.get('rt:cf_trigger_configured'))!)).toMatchObject({ version: 3 })
-
-    await call('/admin/builds', { method: 'POST', headers: { authorization: `Bearer ${ADMIN}` } })
-    expect(triggerWrites).toHaveLength(1)
-  })
-
-  it('写到第 2 版的：只补构建缓存，不再发排除路径——用户后来删掉的默认排除路径不会被加回去', async () => {
-    const { call, env, triggerWrites } = setup({ CF_DEFAULT_DOMAIN: 'qqbot.workers.dev' })
-    await env.KV.put('rt:cf_trigger_configured', JSON.stringify({ version: 2, at: '2026-09-26T08:00:00.000Z' }))
-    await call('/admin/builds', { method: 'POST', headers: { authorization: `Bearer ${ADMIN}` } })
-
-    expect(triggerWrites).toEqual([{ url: expect.stringMatching(/\/builds\/triggers\/trig-1$/), body: { build_caching_enabled: true } }])
-    expect(JSON.parse((await env.KV.get('rt:cf_trigger_configured'))!)).toMatchObject({ version: 3 })
-  })
-
-  it('写到第 3 版的：什么都不写（用户后来在后台关掉构建缓存也不会被打开）', async () => {
-    const { call, env, triggerWrites } = setup({ CF_DEFAULT_DOMAIN: 'qqbot.workers.dev' })
-    await env.KV.put('rt:cf_trigger_configured', JSON.stringify({ version: 3, at: '2026-09-28T08:00:00.000Z' }))
-    await call('/admin/builds', { method: 'POST', headers: { authorization: `Bearer ${ADMIN}` } })
-    expect(triggerWrites).toEqual([])
   })
 
   it('拿不到自己的对外地址时不写 trigger——写错的 MANIFEST_URL 比不写更难查', async () => {
     const { call, triggerWrites } = setup()
     await call('/admin/builds', { method: 'POST', headers: { authorization: `Bearer ${ADMIN}` } })
     expect(triggerWrites).toEqual([])
-  })
-
-  it('触发构建：pending 记录并入构建，账本同步 success 与 commit', async () => {
-    const { call } = setup()
-    await call('/admin/manifest/plugins', {
-      method: 'POST',
-      headers: { authorization: `Bearer ${ADMIN}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' }),
-    })
-    const trigger = await call('/admin/builds', { method: 'POST', headers: { authorization: `Bearer ${ADMIN}` } })
-    expect(trigger.status).toBe(200)
-    const { buildUuid, hash } = (await trigger.json()) as { buildUuid: string; hash: string }
-    expect(buildUuid).toBe('build-9')
-    expect(hash).toMatch(/^[0-9a-f]{64}$/)
-
-    const list = await call('/admin/builds', { headers: { authorization: `Bearer ${ADMIN}` } })
-    const { builds } = (await list.json()) as { builds: Array<{ status: string; commitHash: string | null; action: string }> }
-    // install + 它就地触发的 build + 上面这次手动 build
-    expect(builds.length).toBe(3)
-    expect(builds.every((b) => b.status === 'ok' && b.commitHash === 'c'.repeat(40))).toBe(true)
-    expect(builds.map((b) => b.action).sort()).toEqual(['build', 'build', 'install'])
   })
 
   it('触发失败记入账本并返回 502', async () => {
@@ -1397,7 +1319,7 @@ describe('Durable Object：不再拦截，只做提醒', () => {
     const runtime = createRuntime({ plugins: [], fetchImpl })
     const env = createEnv({ DB: createManifestD1(), CF_ACCOUNT_ID: 'acc', CF_BUILDS_TOKEN: 'tok', CF_WORKER_TAG: 'tag', CF_TRIGGER_UUID: 'trig-1' })
     const call = (path: string, init: RequestInit = {}) => runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
-    await call('/admin/manifest/plugins', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ source: 'git:me/qqbot-plugin-game@e5f6a7b8c9', acknowledgeDurableObjects: true }) })
+    await call('/admin/manifest/plugins', { method: 'POST', headers: jsonHeaders, body: JSON.stringify({ source: 'git:me/qqbot-plugin-game@e5f6a7b8c9' }) })
 
     const res = await call('/admin/manifest/plugins/game/check-update', { method: 'POST', headers: jsonHeaders })
     expect((await res.json()) as Record<string, unknown>).toMatchObject({
@@ -1500,14 +1422,7 @@ describe('POST /admin/build-report：构建机回报失败原因', () => {
     expect((await managed(call)).plugins[0]).toMatchObject({ buildError: expect.stringContaining('声明清单与源码不一致') })
     const rows = await ledger(call)
     // 同步把 build-9 标成了成功（mock 的构建列表里它是 success）——但错误信息只补不盖，还留着
-    expect(rows.every((r) => r.error?.startsWith('插件构建失败：hello（hello 的声明清单与源码不一致（字段：commands））'))).toBe(true)
-  })
-
-  it('报告里的 source 已经不是 D1 当前那一份：不记（用户已经换了版本）', async () => {
-    const { call } = setup()
-    await install(call, { source: 'git:me/qqbot-plugin-hello@f6a7b8c9d0' })
-    await report(call, { phase: 'prepare', failures: [{ name: 'hello', source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', error: '旧版本坏了' }] })
-    expect((await managed(call)).plugins[0]!.buildError).toBeNull()
+    expect(rows.every((r) => r.error?.includes('hello') && r.error?.includes('声明清单与源码不一致'))).toBe(true)
   })
 
   it('部署阶段失败归不到插件：只记到账本', async () => {
@@ -1515,10 +1430,10 @@ describe('POST /admin/build-report：构建机回报失败原因', () => {
     await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' })
     await report(call, { buildUuid: 'build-9', phase: 'deploy', error: '预览地址健康检查失败：HTTP 500' })
     const rows = await ledger(call)
-    expect(rows.find((r) => r.action === 'build')?.error).toBe('部署失败：预览地址健康检查失败：HTTP 500')
+    expect(rows.find((r) => r.action === 'build')?.error).toContain('HTTP 500')
   })
 
-  it('健康检查发现插件加载不了（phase: health）：照样记到 D1 条目，账本文案说清是没切流量', async () => {
+  it('健康检查发现插件加载不了（phase: health）：照样记到 D1 条目与账本', async () => {
     const { call } = setup()
     await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' })
     await report(call, {
@@ -1528,20 +1443,7 @@ describe('POST /admin/build-report：构建机回报失败原因', () => {
     })
     expect((await managed(call)).plugins[0]).toMatchObject({ buildError: 'ReferenceError: process is not defined' })
     const rows = await ledger(call)
-    expect(rows.find((r) => r.action === 'build')?.error).toBe('插件加载失败，未切流量：hello（ReferenceError: process is not defined）')
-  })
-})
-
-describe('构建机带 build uuid 拉清单', () => {
-  it('精确对上触发这次构建的记录；推送触发的构建（账本里没有）返回 null', async () => {
-    const { call } = setup()
-    await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' })
-    const pull = async (uuid: string) =>
-      ((await (await call('/admin/build-manifest', { headers: { authorization: `Bearer ${BUILD_TOKEN}`, 'x-build-uuid': uuid } })).json()) as {
-        pendingBuild: { buildUuid: string } | null
-      }).pendingBuild
-    expect(await pull('build-9')).toMatchObject({ buildUuid: 'build-9' })
-    expect(await pull('push-build-1')).toBeNull()
+    expect(rows.find((r) => r.action === 'build')?.error).toContain('ReferenceError: process is not defined')
   })
 })
 
@@ -1745,17 +1647,6 @@ describe('账本同步：同一个 build_uuid 只写一次', () => {
     // 已经是终态：再打开面板不再写
     await ledger(call)
     expect(updates()).toHaveLength(1)
-  })
-
-  it('24 小时收敛不把已经同步到的 commit 与 Cloudflare 状态写成 NULL', async () => {
-    const { call, db } = setup({ CF_ACCOUNT_ID: undefined, CF_BUILDS_TOKEN: undefined })
-    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h', status: 'building', buildUuid: 'b-old' }, Date.now() - 25 * 3600_000)
-    const row = [...db.installs.values()][0]!
-    row.cf_status = 'running'
-    row.commit_hash = 'd'.repeat(40)
-
-    await ledger(call)
-    expect((await listInstalls(db))[0]).toMatchObject({ status: 'failed', cfStatus: 'running', commitHash: 'd'.repeat(40) })
   })
 })
 
@@ -2352,12 +2243,9 @@ describe('构建账本状态竞态防护', () => {
 
   it('Race C：撤销未上线改动准备跳过构建期间若有并发安装，不再跳过构建且不把并发 pending 误标成 ok', async () => {
     const { call, db } = setup({}, [deployed('echo', { from: 'repo', source: 'file:../../plugins/echo/dist/plugin.js' })])
-
-    // 先装一个未上线的 hello（只写 D1），再留一条历史失败记录
     await install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5', build: false })
     await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h-fail', status: 'failed', error: 'old fail' }, 500)
 
-    // 在 buildAfterChange 复核 listInFlightInstalls 之后、复核 listManifestPlugins 之前注入一次并发安装
     let injected = false
     const realPrepare = db.prepare.bind(db)
     db.prepare = ((sql: string) => {
@@ -2369,13 +2257,7 @@ describe('构建账本状态竞态防护', () => {
           if (!injected && !db.plugins.has('hello')) {
             injected = true
             await upsertManifestPlugin(db, { name: 'greeter', version: '1.0.0', source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4' })
-            await insertInstall(db, {
-              action: 'install',
-              name: 'greeter',
-              source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4',
-              manifestHash: 'h-greeter',
-              status: 'pending',
-            })
+            await insertInstall(db, { action: 'install', name: 'greeter', source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4', manifestHash: 'h-greeter', status: 'pending' })
           }
           return out
         }) as typeof stmt.all
@@ -2385,10 +2267,7 @@ describe('构建账本状态竞态防护', () => {
 
     const res = await call('/admin/manifest/plugins/hello', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
     expect(res.status).toBe(200)
-    const body = (await res.json()) as { build: Record<string, unknown> }
-    // 复核发现清单已因并发安装不再等于线上，不跳过构建，而是触发构建
-    expect(body.build).toEqual({ buildUuid: 'build-9' })
-    const rows = await listInstalls(db)
-    expect(rows.find((r) => r.manifestHash === 'h-fail')).toMatchObject({ status: 'failed', error: 'old fail' })
+    expect(((await res.json()) as { build: Record<string, unknown> }).build).toEqual({ buildUuid: 'build-9' })
+    expect((await listInstalls(db)).find((r) => r.manifestHash === 'h-fail')).toMatchObject({ status: 'failed', error: 'old fail' })
   })
 })

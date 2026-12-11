@@ -4,11 +4,9 @@ const FOCUSABLE =
   'a[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
 const AUTOFOCUSABLE = `${FOCUSABLE}, area[href], [tabindex], [contenteditable]:not([contenteditable="false"])`
 
-function readStyle(el: HTMLElement): { style: Pick<CSSStyleDeclaration, 'display' | 'visibility'> | undefined; computed: boolean } {
-  const view = el.ownerDocument?.defaultView
-  if (view && typeof view.getComputedStyle === 'function') return { style: view.getComputedStyle(el), computed: true }
-  if (typeof getComputedStyle === 'function') return { style: getComputedStyle(el), computed: true }
-  return { style: el.style, computed: false }
+function readStyle(el: HTMLElement): CSSStyleDeclaration {
+  const view = el.ownerDocument.defaultView
+  return view ? view.getComputedStyle(el) : getComputedStyle(el)
 }
 
 /**
@@ -18,38 +16,32 @@ function readStyle(el: HTMLElement): { style: Pick<CSSStyleDeclaration, 'display
 function isVisible(el: HTMLElement, root: HTMLElement): boolean {
   let cur: HTMLElement | null = el
   let sawVisible = false
-  let hasComputed = false
 
   while (cur) {
-    if (cur.hidden || cur.inert || cur.hasAttribute?.('hidden') || cur.hasAttribute?.('inert')) return false
-    const { style, computed } = readStyle(cur)
-    if (computed) hasComputed = true
-    if (style) {
-      if (style.display === 'none') return false
-      if (style.visibility === 'hidden' || style.visibility === 'collapse') {
-        if (!sawVisible) return false
-      } else if (style.visibility === 'visible') {
-        sawVisible = true
-      }
+    if (cur.hidden || cur.inert || cur.hasAttribute('hidden') || cur.hasAttribute('inert')) return false
+    const style = readStyle(cur)
+    if (style.display === 'none') return false
+    if (style.visibility === 'hidden' || style.visibility === 'collapse') {
+      if (!sawVisible) return false
+    } else if (style.visibility === 'visible') {
+      sawVisible = true
     }
     if (cur === root) break
-    cur = cur.parentElement ?? null
+    cur = cur.parentElement
   }
-  return hasComputed ? true : el.offsetParent !== null || el.style?.position === 'fixed'
+  return true
 }
 
 function isNativeDisabled(el: HTMLElement): boolean {
-  return (el as HTMLButtonElement).disabled === true || Boolean(el.hasAttribute?.('disabled')) || Boolean(el.matches?.(':disabled'))
+  return (el as HTMLButtonElement).disabled === true || el.hasAttribute('disabled') || el.matches(':disabled')
 }
 
 function isDisabled(el: HTMLElement): boolean {
-  return isNativeDisabled(el) || el.getAttribute?.('aria-disabled') === 'true'
+  return isNativeDisabled(el) || el.getAttribute('aria-disabled') === 'true'
 }
 
 function canAutofocus(el: HTMLElement, root: HTMLElement): boolean {
-  if (isDisabled(el) || !isVisible(el, root)) return false
-  if (typeof HTMLElement !== 'undefined' && el instanceof HTMLElement) return el.matches(AUTOFOCUSABLE)
-  return true
+  return !isDisabled(el) && isVisible(el, root) && el.matches(AUTOFOCUSABLE)
 }
 
 function focusables(root: HTMLElement): HTMLElement[] {
@@ -62,14 +54,13 @@ function focusables(root: HTMLElement): HTMLElement[] {
 export function focusFirst(root: HTMLElement): void {
   const auto = root.querySelector<HTMLElement>('[data-autofocus]:not(:disabled):not([aria-disabled="true"])')
   const candidates = [auto && canAutofocus(auto, root) ? auto : null, ...focusables(root), root]
-  const realDom = typeof HTMLElement !== 'undefined' && root instanceof HTMLElement
-  const prev = realDom ? document.activeElement : null
+  const prev = document.activeElement
   const tried = new Set<HTMLElement>()
   for (const el of candidates) {
     if (!el || tried.has(el)) continue
     tried.add(el)
     el.focus({ preventScroll: true })
-    if (!realDom || el.contains(document.activeElement) || (document.activeElement !== prev && root.contains(document.activeElement))) return
+    if (el.contains(document.activeElement) || (document.activeElement !== prev && root.contains(document.activeElement))) return
   }
 }
 

@@ -141,7 +141,7 @@ describe('CloudflareWorkersApi 查询接口', () => {
     const api = new CloudflareWorkersApi({
       accountId: 'a',
       apiToken: 't',
-      baseUrl: 'https://mock.local/v4/',
+      baseUrl: 'https://mock.local/v4///',
       fetchImpl: (async (input: string | URL | Request) => {
         calls.push(String(input))
         return ok({ subdomain: 'x' })

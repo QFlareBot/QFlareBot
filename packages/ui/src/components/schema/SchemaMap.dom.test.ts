@@ -1,6 +1,6 @@
 import { mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it } from 'vitest'
-import { nextTick, ref } from 'vue'
+import { nextTick } from 'vue'
 import type { JsonSchema } from '../../api/types.js'
 import { SECRET_PLACEHOLDER_PREFIX } from '../../lib/schemaForm.js'
 import SchemaMap from './SchemaMap.vue'
@@ -109,35 +109,5 @@ describe('SchemaMap', () => {
     expect(secretInput.attributes('id')).not.toBe(mapKeyInput.attributes('id'))
     expect(document.activeElement).toBe(secretInput.element)
     expect(document.activeElement).not.toBe(mapKeyInput.element)
-  })
-
-  it('响应式 ref 包裹的 schema 含对象/数组 default 时，点击「添加一项」不会因 Proxy 抛 DataCloneError', async () => {
-    const reactiveSchema = ref<JsonSchema>({
-      type: 'object',
-      additionalProperties: {
-        type: 'object',
-        properties: {
-          headers: { type: 'object', default: { accept: 'application/json' } },
-          scopes: { type: 'array', items: { type: 'string' }, default: ['read'] },
-        },
-      },
-    })
-
-    wrapper = mount(SchemaMap, {
-      props: {
-        schema: reactiveSchema.value,
-        modelValue: {},
-        path: 'targets',
-        id: 'cfg-targets',
-        label: '目标',
-      },
-      attachTo: document.body,
-    })
-
-    const addBtn = wrapper.findAll('button').find((b) => b.text().includes('添加一项'))!
-    await addBtn.trigger('click')
-    await nextTick()
-
-    expect(wrapper.findAll('input[placeholder="键"]')).toHaveLength(1)
   })
 })

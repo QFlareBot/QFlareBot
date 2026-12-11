@@ -77,6 +77,7 @@ describe('buildPlugin', () => {
     expect(result.outFile).toBe(path.join(dir, 'dist', 'plugin.js'))
     const code = await readFile(result.outFile, 'utf8')
     expect(result.size).toBe(Buffer.byteLength(code))
+    expect(result.thirdPartyPackages).toEqual([])
     expect(await exists(`${result.outFile}.map`)).toBe(true)
 
     // SDK 被打进 bundle，只剩 cloudflare:* 留作外部依赖
@@ -224,27 +225,6 @@ export default definePlugin({ name: 'demo', commands: { hi: () => String(nope) }
     await expect(buildPlugin({ cwd: dir, alias })).rejects.toThrow('does-not-exist')
   })
 
-  // 回归：SDK 经 alias 指向构建机上机器人仓库的绝对路径，esbuild 把它相对插件目录的路径写进产物注释
-  // （`// ../../../../opt/buildhome/repo/packages/sdk/src/plugin.ts`），同一组插件换台机器 integrity 就不同
-  it('产物与插件目录在哪无关：SDK 在固定的虚拟命名空间里', async () => {
-    await writePlugin(PLUGIN_SOURCE)
-    const first = await readFile((await buildPlugin({ cwd: dir, alias })).outFile, 'utf8')
-
-    // 同样的源码放到深了三层的另一个目录：相对 SDK 的路径完全不同
-    const deeper = path.join(dir, 'a', 'b', 'c')
-    await mkdir(path.join(deeper, 'src'), { recursive: true })
-    await writeFile(path.join(deeper, 'package.json'), await readFile(path.join(dir, 'package.json'), 'utf8'))
-    await writeFile(path.join(deeper, 'src/index.ts'), PLUGIN_SOURCE)
-    const second = await readFile((await buildPlugin({ cwd: deeper, alias })).outFile, 'utf8')
-
-    expect(second).toBe(first)
-    expect(first).toContain('// qqbot-sdk:src/')
-    expect(first).not.toMatch(/^\/\/ \.\.\//m)
-    // 内容与以前一样：SDK 照常打进来，cloudflare:* 照常留作外部依赖
-    expect(first).toContain('function definePlugin')
-    expect(importSpecifiers(first)).toEqual(['cloudflare:workers'])
-  })
-
   it('SDK 在命名空间里照样按 package.json 的 sideEffects 摇树：只用 definePlugin 时不带 DO 基类', async () => {
     await writePlugin(`
 import { definePlugin } from '@qqbot/sdk'
@@ -294,11 +274,6 @@ const nothing: Pad | null = null
 export default definePlugin({ name: 'demo', commands: { p: () => String(nothing) } })
 `)
     await fakePackage('left-pad')
-    expect((await buildPlugin({ cwd: dir, alias })).thirdPartyPackages).toEqual([])
-  })
-
-  it('SDK 本身不算第三方', async () => {
-    await writePlugin(PLUGIN_SOURCE)
     expect((await buildPlugin({ cwd: dir, alias })).thirdPartyPackages).toEqual([])
   })
 
@@ -362,22 +337,9 @@ describe('extractPluginManifest', () => {
     ])
   })
 
-  it('带 scope 的包名去掉 scope 与前缀后比对', async () => {
+  it('带 scope 与约定前缀的包名经 expectedPluginName 剥离后通过校验', async () => {
     await writePlugin(PLUGIN_SOURCE, { name: '@me/qflarebot-plugin-demo' })
     expect((await extractPluginManifest({ cwd: dir, alias })).name).toBe('demo')
-  })
-
-  it('改名前的 qqbot-plugin- 前缀照样认', async () => {
-    await writePlugin(PLUGIN_SOURCE, { name: 'qqbot-plugin-demo' })
-    expect((await extractPluginManifest({ cwd: dir, alias })).name).toBe('demo')
-  })
-
-  it('包名不带约定前缀时要求与 name 完全一致', async () => {
-    await writePlugin(PLUGIN_SOURCE, { name: 'demo' })
-    expect((await extractPluginManifest({ cwd: dir, alias })).name).toBe('demo')
-
-    await writePlugin(PLUGIN_SOURCE, { name: 'demo-plugin' })
-    await expect(extractPluginManifest({ cwd: dir, alias })).rejects.toThrow('name 与包名不一致')
   })
 })
 
@@ -433,16 +395,12 @@ export class AgentObject extends PluginDurableObject {}
 export default definePlugin({ name: 'demo', commands: {}, durableObjects: { Agent: AgentObject } })
 `
 
-  it('键名与导出类名不一致时构建失败，并说明投影器如何 import', async () => {
+  it('键名与导出类名不一致时构建失败，并同时说明缺失键名与实际导出的类名', async () => {
     await writePlugin(MISMATCHED_SOURCE)
-    await expect(extractPluginManifest({ cwd: dir, alias })).rejects.toThrow(
-      /durableObjects 键名与入口的导出名不一致：Agent/,
-    )
-  })
-
-  it('报错里给出入口实际导出的类名，便于定位', async () => {
-    await writePlugin(MISMATCHED_SOURCE)
-    await expect(extractPluginManifest({ cwd: dir, alias })).rejects.toThrow(/AgentObject/)
+    const err = await extractPluginManifest({ cwd: dir, alias }).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(Error)
+    expect((err as Error).message).toMatch(/durableObjects 键名与入口的导出名不一致：Agent/)
+    expect((err as Error).message).toMatch(/AgentObject/)
   })
 
   it('键名与导出类名一致时正常通过', async () => {

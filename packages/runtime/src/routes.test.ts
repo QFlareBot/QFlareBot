@@ -193,6 +193,15 @@ describe('插件路由', () => {
     expect(bridgeRes.status).toBe(200)
     expect(limit).not.toHaveBeenCalled()
 
+    // 其他插件的桥接令牌必须被拒绝（不跨插件越权）
+    const otherBridge = await issueBridge(SECRET, 'other')
+    const crossRes = await runtime.fetch!(
+      new Request(`${BASE}/p/guarded/ui/`, { headers: { authorization: `Bearer ${otherBridge}` } }),
+      createEnv(),
+      createExecutionContext(),
+    )
+    expect(crossRes.status).toBe(401)
+
     const guessed = await runtime.fetch!(
       new Request(`${BASE}/p/guarded/ui/?token=wrong-guess`),
       env,

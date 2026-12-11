@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { installAuthHandler, useAuth } from '../composables/useAuth.js'
+import { useConfirm } from '../composables/useConfirm.js'
 import { api, ApiError, session, setUnauthorizedHandler } from './client.js'
 
 function createMemoryStorage(opts: { throwOnSet?: boolean; throwOnGet?: boolean } = {}) {
@@ -199,11 +200,13 @@ describe('api/client session 与 401 处理', () => {
     localStorage.removeItem('qqbot.session')
     expect(session.get()).toBeNull()
 
-    // 当前标签页仍处于登录态，下一次请求未带 token 收到 401 时必须触发登出同步
+    // 当前标签页仍处于登录态，下一次请求未带 token 收到 401 时必须触发登出同步并结算挂起的确认框
+    const pendingConfirm = useConfirm()({ title: '确认' })
     await expect(api.status()).rejects.toMatchObject({ status: 401 })
     expect((fetchMock.mock.calls[1]![1] as RequestInit).headers).not.toHaveProperty('authorization')
     expect(onLogout).toHaveBeenCalledTimes(1)
     expect(useAuth().loggedIn.value).toBe(false)
+    await expect(pendingConfirm).resolves.toBeNull()
 
     // 当前标签页已登出后，残留的无 token 401（如页面退出时的 live(false)）不再重复触发 onLogout
     await expect(api.live(false)).rejects.toMatchObject({ status: 401 })

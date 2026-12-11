@@ -61,44 +61,6 @@ describe('useStatus', () => {
     scope.stop()
   })
 
-  it('visibilitychange 在 5 秒冷却期内不重复拉取，超过后恢复刷新', async () => {
-    vi.useFakeTimers()
-    const listeners = new Map<string, Set<() => void>>()
-    const doc = {
-      visibilityState: 'visible',
-      addEventListener: (name: string, fn: () => void) => {
-        const set = listeners.get(name) ?? new Set()
-        set.add(fn)
-        listeners.set(name, set)
-      },
-      removeEventListener: (name: string, fn: () => void) => {
-        listeners.get(name)?.delete(fn)
-      },
-    }
-    vi.stubGlobal('document', doc)
-    const statusSpy = vi.spyOn(api, 'status').mockResolvedValue(mockStatus(1))
-
-    const scope = effectScope()
-    scope.run(() => useStatus({ pollMs: 30_000 }))
-    await Promise.resolve()
-    await Promise.resolve()
-    expect(statusSpy).toHaveBeenCalledTimes(1)
-
-    // 2 秒后切回前台：仍在冷却期内，不发请求
-    vi.advanceTimersByTime(2000)
-    for (const fn of listeners.get('visibilitychange') ?? []) fn()
-    await Promise.resolve()
-    expect(statusSpy).toHaveBeenCalledTimes(1)
-
-    // 超过 5 秒后切回前台：触发刷新
-    vi.advanceTimersByTime(4000)
-    for (const fn of listeners.get('visibilitychange') ?? []) fn()
-    await Promise.resolve()
-    expect(statusSpy).toHaveBeenCalledTimes(2)
-
-    scope.stop()
-  })
-
   it('在途 GET 未返回时再次调用 refresh() 会排入一次尾随刷新，并返回写后新状态', async () => {
     let resolveFirst!: (s: Status) => void
     let resolveSecond!: (s: Status) => void

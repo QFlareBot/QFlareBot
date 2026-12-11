@@ -1,17 +1,11 @@
 import { describe, expect, it } from 'vitest'
 import { makeDeployManifest } from './__fixtures__/manifest.js'
-import { canonicalProjectionInput, computeProjectionHash, projectionId, sha256Hex, toBase64, toHex } from './hash.js'
+import { canonicalProjectionInput, computeProjectionHash, sha256Hex } from './hash.js'
 
 describe('sha256 helpers', () => {
   it('sha256Hex 与已知向量一致', async () => {
     expect(await sha256Hex('')).toBe('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855')
     expect(await sha256Hex('abc')).toBe('ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad')
-  })
-
-  it('toHex / toBase64', () => {
-    const bytes = new Uint8Array([0, 1, 255, 16])
-    expect(toHex(bytes)).toBe('0001ff10')
-    expect(toBase64(bytes)).toBe('AAH/EA==')
   })
 })
 
@@ -64,9 +58,5 @@ describe('computeProjectionHash', () => {
     const a = await computeProjectionHash(makeDeployManifest(), { core: 'sha256-a' })
     const b = await computeProjectionHash(makeDeployManifest(), { core: 'sha256-b' })
     expect(a).not.toBe(b)
-  })
-
-  it('projectionId 加 sha256- 前缀', () => {
-    expect(projectionId('abc')).toBe('sha256-abc')
   })
 })

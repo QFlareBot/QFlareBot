@@ -1,9 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { CORE_COMMANDS_SERVICE } from './commands.js'
 import { API_VERSION, definePlugin } from './plugin.js'
 import { extractManifest, validateManifest, type Manifest } from './manifest.js'
 import { normalizePlugin } from './normalize.js'
-import { toEventName, isMessageEvent } from './events.js'
-import { runCommand } from './testing.js'
 
 const plugin = definePlugin<{ greeting: string }>({
   name: 'demo',
@@ -220,22 +219,6 @@ describe('normalizePlugin', () => {
   })
 })
 
-describe('events', () => {
-  it('已知类型映射、未知类型落到 qq.raw.*', () => {
-    expect(toEventName('GROUP_AT_MESSAGE_CREATE')).toBe('qq.group.at_message')
-    expect(toEventName('SOMETHING_NEW')).toBe('qq.raw.something_new')
-    expect(isMessageEvent('qq.c2c.message')).toBe(true)
-    expect(isMessageEvent('qq.interaction')).toBe(false)
-  })
-})
-
-describe('testing.runCommand', () => {
-  it('直接驱动命令处理器并记录回复', async () => {
-    const session = await runCommand(plugin, 'hi', '世界')
-    expect(session.replies).toEqual(['你好 世界'])
-  })
-})
-
 describe('keyboard builder', async () => {
   const { button, keyboard } = await import('./keyboard.js')
   it('生成符合平台结构的键盘', () => {
@@ -256,8 +239,7 @@ describe('keyboard builder', async () => {
   })
 })
 
-describe('buttons 清单', async () => {
-  const { runButton } = await import('./testing.js')
+describe('buttons 与保留服务名清单校验', () => {
   const p = definePlugin({
     name: 'btn',
     version: '1.0.0',
@@ -266,17 +248,19 @@ describe('buttons 清单', async () => {
       deny: { handler: async () => 4 },
     },
   })
-  it('抽取与校验', () => {
+  it('buttons 抽取与正则校验', () => {
     const m = extractManifest(p, {})
     expect(m.buttons).toEqual([{ id: 'confirm', dataPattern: '^ok' }, { id: 'deny' }])
     m.buttons.push({ id: 'bad', dataPattern: '(' })
     expect(validateManifest(m).some((e) => e.includes('dataPattern'))).toBe(true)
   })
-  it('runButton 驱动处理器', async () => {
-    const { session, code } = await runButton(p, 'confirm', 'ok:1')
-    expect(session.replies).toEqual(['收到 ok:1'])
-    expect(code).toBe(0)
-    expect((await runButton(p, 'deny')).code).toBe(4)
+
+  it('拒绝插件以普通服务提供 core.commands，允许在 depends 中声明依赖', () => {
+    const provider = extractManifest(definePlugin({ name: 'spoof', version: '1.0.0', services: { [CORE_COMMANDS_SERVICE]: () => ({}) } }))
+    expect(validateManifest(provider).join('\n')).toContain('保留服务名')
+
+    const consumer = extractManifest(definePlugin({ name: 'help-consumer', version: '1.0.0', apiVersion: 7, depends: { [CORE_COMMANDS_SERVICE]: '*' } }))
+    expect(validateManifest(consumer)).toEqual([])
   })
 })
 

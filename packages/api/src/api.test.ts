@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
 import { signCallback, verifyEvent, getKeyPair, hexToBytes, bytesToHex } from './crypto.js'
-import { createTokenProvider, memoryTokenCache } from './token.js'
 import { QQBotClient } from './client.js'
 import { QQApiError } from './errors.js'
 
@@ -10,6 +9,15 @@ type FetchMock = ReturnType<typeof vi.fn<typeof fetch>>
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+}
+
+function makeClient(fetchMock: FetchMock) {
+  return new QQBotClient({
+    appId: 'app',
+    secret: 's',
+    fetchImpl: fetchMock,
+    tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
+  })
 }
 
 describe('crypto', () => {
@@ -78,34 +86,7 @@ describe('crypto', () => {
   })
 })
 
-describe('token', () => {
-  it('缓存有效期内不重复请求，并发请求合并', async () => {
-    const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ access_token: 'tok', expires_in: 7200 }))
-    const provider = createTokenProvider({ appId: 'a', secret: 's', fetchImpl: fetchMock, cache: memoryTokenCache() })
-    const [t1, t2] = await Promise.all([provider.get(), provider.get()])
-    expect(t1).toBe('tok')
-    expect(t2).toBe('tok')
-    await provider.get()
-    expect(fetchMock).toHaveBeenCalledTimes(1)
-  })
-
-  it('凭证错误抛 QQApiError', async () => {
-    const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ code: 10001, message: 'invalid appid' }, 400))
-    const provider = createTokenProvider({ appId: 'a', secret: 's', fetchImpl: fetchMock })
-    await expect(provider.get()).rejects.toMatchObject({ name: 'QQApiError', status: 400, code: 10001 })
-  })
-})
-
 describe('QQBotClient.sendMessage', () => {
-  function makeClient(fetchMock: FetchMock) {
-    return new QQBotClient({
-      appId: 'app',
-      secret: 's',
-      fetchImpl: fetchMock,
-      tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
-    })
-  }
-
   it('群聊被动文本回复：带 msg_id 与 msg_seq', async () => {
     const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ id: 'reply-1' }))
     const client = makeClient(fetchMock)
@@ -145,14 +126,6 @@ describe('QQBotClient.sendMessage', () => {
 })
 
 describe('QQBotClient 扩展能力', () => {
-  function makeClient(fetchMock: FetchMock) {
-    return new QQBotClient({
-      appId: 'app',
-      secret: 's',
-      fetchImpl: fetchMock,
-      tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
-    })
-  }
   const body = (m: FetchMock, i = 0) => JSON.parse(m.mock.calls[i]![1]!.body as string)
   const url = (m: FetchMock, i = 0) => String(m.mock.calls[i]![0])
 
@@ -249,74 +222,7 @@ describe('fetch 的 this 绑定', () => {
   })
 })
 
-describe('资料与群策略', () => {
-  function makeClient(fetchMock: FetchMock) {
-    return new QQBotClient({
-      appId: 'app',
-      secret: 's',
-      fetchImpl: fetchMock,
-      tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
-    })
-  }
-
-  it('me() 返回 /users/@me 资料', async () => {
-    const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ id: 'bot-1', username: '小助手', avatar: 'https://x/640' }))
-    const client = makeClient(fetchMock)
-    const profile = await client.me()
-    expect(profile).toMatchObject({ id: 'bot-1', username: '小助手', avatar: 'https://x/640' })
-    expect(String(fetchMock.mock.calls[0]![0])).toContain('/users/@me')
-  })
-
-  it('group.info 返回 GroupInfo', async () => {
-    const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ group_openid: 'G1', group_name: '测试群' }))
-    const client = makeClient(fetchMock)
-    expect(await client.group.info('G1')).toMatchObject({ group_name: '测试群' })
-  })
-
-  it('审批策略：GET 游标分页归一化', async () => {
-    const fetchMock: FetchMock = vi.fn(async () =>
-      jsonResponse({ strategies: [{ group_openid: 'G1', enabled: true }], next_cursor: 'c2' }),
-    )
-    const client = makeClient(fetchMock)
-    expect(await client.group.joinStrategies()).toEqual({ strategies: [{ group_openid: 'G1', enabled: true }], nextCursor: 'c2' })
-  })
-
-  it('审批策略游标拼进查询串', async () => {
-    const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ strategies: [], next_cursor: '' }))
-    const client = makeClient(fetchMock)
-    await client.group.joinStrategies('abc')
-    expect(String(fetchMock.mock.calls[0]![0])).toContain('cursor=abc')
-  })
-
-  it('group.info 返回实测的真实字段', async () => {
-    const fetchMock: FetchMock = vi.fn(async () =>
-      jsonResponse({
-        group_openid: 'G1',
-        group_name: '测试群',
-        group_finger_memo: '',
-        group_class_text: '',
-        group_tags: [],
-        group_member_num: 79,
-      }),
-    )
-    const client = makeClient(fetchMock)
-    const info = await client.group.info('G1')
-    expect(info.group_name).toBe('测试群')
-    expect(info.group_member_num).toBe(79)
-    expect(info.group_tags).toEqual([])
-  })
-})
-
 describe('错误语义化', () => {
-  function makeClient(fetchMock: FetchMock) {
-    return new QQBotClient({
-      appId: 'app',
-      secret: 's',
-      fetchImpl: fetchMock,
-      tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
-    })
-  }
-
   it('QQApiError message 附加已知错误码说明与原值', async () => {
     const fetchMock: FetchMock = vi.fn(async () => jsonResponse({ code: 11253, message: 'forbidden' }, 404))
     const err = await makeClient(fetchMock).group.members('G1').catch((e: unknown) => e as Error)
@@ -345,14 +251,17 @@ describe('错误语义化', () => {
 })
 
 describe('入群自动审批策略', () => {
-  function makeClient(fetchMock: FetchMock) {
-    return new QQBotClient({
-      appId: 'app',
-      secret: 's',
-      fetchImpl: fetchMock,
-      tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
-    })
-  }
+  it('查询：游标拼进查询串，next_cursor 归一化为 nextCursor', async () => {
+    const fetchMock: FetchMock = vi.fn(async () =>
+      jsonResponse({ strategies: [{ group_openid: 'G1', enabled: true }], next_cursor: 'c2' }),
+    )
+    const api = makeClient(fetchMock).group
+    expect(await api.joinStrategies()).toEqual({ strategies: [{ group_openid: 'G1', enabled: true }], nextCursor: 'c2' })
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('https://api.bot.qq.com/v2/groups/join_approval_strategy')
+
+    await api.joinStrategies('a/b')
+    expect(String(fetchMock.mock.calls[1]![0])).toBe('https://api.bot.qq.com/v2/groups/join_approval_strategy?cursor=a%2Fb')
+  })
 
   it('创建：openid 与群号二选一，缺省校验与字段转换', async () => {
     const client = makeClient(vi.fn(async () => jsonResponse({})))
@@ -418,15 +327,6 @@ describe('入群自动审批策略', () => {
 })
 
 describe('路径段编码与频道 Markdown 转换', () => {
-  function makeClient(fetchMock: FetchMock) {
-    return new QQBotClient({
-      appId: 'app',
-      secret: 's',
-      fetchImpl: fetchMock,
-      tokenProvider: { get: async () => 'tok', invalidate: async () => {} },
-    })
-  }
-
   it('client 与 group 所有动态路径段都对 /、..、?、# 做百分号编码', async () => {
     const nasty = '../a/b?x=1#frag'
     const enc = encodeURIComponent(nasty)

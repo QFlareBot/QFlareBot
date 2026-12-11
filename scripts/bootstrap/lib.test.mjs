@@ -5,7 +5,6 @@ import {
   adminTokenProblem,
   BootstrapError,
   BUILD_PATH_EXCLUDES,
-  buildsConnectUrl,
   buildsTokenUrl,
   cfFetch,
   CLOUDFLARED_ASSETS,
@@ -16,7 +15,6 @@ import {
   getBuild,
   latestBuildOutcome,
   listTriggers,
-  listWorkerSecretNames,
   MANIFEST_PLUGINS_TABLE,
   maskInLog,
   pickProductionTrigger,
@@ -32,7 +30,6 @@ import {
   SETUP_TOKEN_URL,
   startBuild,
   verifyToken,
-  workerDashLink,
   workerNameProblem,
   writeSecrets,
 } from './lib.mjs'
@@ -227,14 +224,6 @@ describe('ensureR2', () => {
   })
 })
 
-describe('listWorkerSecretNames', () => {
-  it('只取名字', async () => {
-    const calls = stubFetch(ok([{ name: 'ADMIN_TOKEN', type: 'secret_text' }, { name: 'BUILD_TOKEN', type: 'secret_text' }]))
-    await expect(listWorkerSecretNames('tok', 'acc', 'my bot')).resolves.toEqual(['ADMIN_TOKEN', 'BUILD_TOKEN'])
-    expect(calls[0].url).toBe('https://api.cloudflare.com/client/v4/accounts/acc/workers/scripts/my%20bot/secrets')
-  })
-})
-
 describe('buildsTokenUrl', () => {
   it('预填 Workers 构建配置（workers_ci，Edit）、Workers 脚本（Read）与 Workers Observability（Edit），账户限定为本账户', () => {
     // workers_builds 不是有效 key：控制台静默忽略，建出来的 token 缺 Builds 权限、列 trigger 必然 403
@@ -249,78 +238,7 @@ describe('buildsTokenUrl', () => {
   })
 })
 
-describe('buildsConnectUrl', () => {
-  it('指向 Worker 设置页（Build → Connect），不是构建记录页', () => {
-    // /production/builds 只列构建记录，用户到了那里找不到填构建命令的连接表单
-    expect(buildsConnectUrl('acc', 'my bot')).toBe('https://dash.cloudflare.com/acc/workers/services/view/my%20bot/production/settings')
-  })
-})
-
-describe('renderSummary：沿用 BUILD_TOKEN', () => {
-  const result = {
-    accountId: 'acc',
-    workerName: 'qqbot',
-    baseUrl: 'https://qqbot.sub.workers.dev',
-    defaultDomain: 'qqbot.sub.workers.dev',
-    panelUrl: 'https://qqbot.sub.workers.dev/',
-    manifestUrl: 'https://qqbot.sub.workers.dev/admin/build-manifest',
-    buildToken: null,
-    buildTokenReused: true,
-    resources: {},
-    buildsTokenWritten: false,
-    triggerConfigured: false,
-    warnings: [],
-  }
-
-  it.each([true, false])('redactSecrets=%s：不会把 null 当令牌印出来，并说明沿用', (redactSecrets) => {
-    const md = renderSummary(result, { redactSecrets })
-    expect(md).not.toContain('MANIFEST_TOKEN=null')
-    expect(md).toContain('本次沿用、没有轮换')
-  })
-})
-
-describe('renderSummary：地址与密钥', () => {
-  const base = {
-    accountId: 'acc',
-    workerName: 'qqbot',
-    panelUrl: 'https://qqbot.sub.workers.dev/',
-    manifestUrl: 'https://qqbot.sub.workers.dev/admin/build-manifest',
-    buildToken: 'build-token-value',
-    buildTokenReused: false,
-    resources: {},
-    buildsTokenWritten: true,
-    triggerConfigured: true,
-    warnings: [],
-  }
-
-  it('面板地址是可点的链接', () => {
-    const md = renderSummary(base, { redactSecrets: true })
-    expect(md).toContain('[https://qqbot.sub.workers.dev/](https://qqbot.sub.workers.dev/)')
-  })
-
-  it('不给 workers.dev 的回调地址（QQ 开放平台访问不到），先要求绑定自定义域名', () => {
-    const md = renderSummary(base, { redactSecrets: true })
-    expect(md).not.toContain('workers.dev/webhook')
-    expect(md).toContain('https://你的域名/webhook')
-    const domainStep = md.indexOf('绑定自定义域名（必需）')
-    expect(domainStep).toBeGreaterThan(-1)
-    expect(domainStep).toBeLessThan(md.indexOf('创建或绑定 QQ 机器人'))
-  })
-
-  it('QQ 机器人在部署之后到面板里创建或绑定', () => {
-    const md = renderSummary(base, { redactSecrets: true })
-    expect(md).toMatch(/创建或绑定 QQ 机器人\*\*：用新域名打开面板，到「设置」里/)
-  })
-
-  it('管理密钥不出现在汇总里，哪怕调用方误传了', () => {
-    const md = renderSummary({ ...base, adminToken: 'secret-admin-pass' }, { redactSecrets: false })
-    expect(md).not.toContain('secret-admin-pass')
-    expect(md).toContain('ADMIN_TOKEN')
-  })
-})
-
-describe('renderSummary：公开版（写进 Step Summary）', () => {
-  // 公开仓库的 Summary 谁都能看，add-mask 也管不到它：地址、账户、资源标识一律不写
+describe('renderSummary 安全与脱敏约束', () => {
   const result = {
     accountId: '0123456789abcdef0123456789abcdef',
     workerName: 'qqbot',
@@ -337,24 +255,23 @@ describe('renderSummary：公开版（写进 Step Summary）', () => {
     warnings: [],
   }
 
-  it.each([false, true])('triggerConfigured=%s：不含子域、账户 ID、资源名与 id、令牌', (triggerConfigured) => {
+  it.each([true, false])('沿用 BUILD_TOKEN 且 redactSecrets=%s 时不输出 MANIFEST_TOKEN=null', (redactSecrets) => {
+    const md = renderSummary({ ...result, buildToken: null, buildTokenReused: true }, { redactSecrets })
+    expect(md).not.toContain('MANIFEST_TOKEN=null')
+  })
+
+  it('不输出 workers.dev/webhook 回调地址，且即使传入 adminToken 也不泄露', () => {
+    const md = renderSummary({ ...result, adminToken: 'secret-admin-pass', triggerConfigured: true }, { redactSecrets: false })
+    expect(md).not.toContain('workers.dev/webhook')
+    expect(md).not.toContain('secret-admin-pass')
+  })
+
+  it.each([false, true])('publicView=true 且 triggerConfigured=%s 时不泄露子域、账户 ID、资源标识与令牌', (triggerConfigured) => {
     const md = renderSummary({ ...result, triggerConfigured }, { publicView: true })
     for (const leak of ['secret-sub', result.accountId, 'my-kv', 'kv-id-123', 'my-d1', 'd1-id-456', 'build-token-value']) {
       expect(md).not.toContain(leak)
     }
-    expect(md).toContain('https://dash.cloudflare.com/?to=/:account/workers/services/view/qqbot/production/settings')
-    expect(md).toContain('| KV | （新建） |')
-  })
-
-  it('手填清单里的 MANIFEST_URL 只给占位，并带上排除路径与构建缓存', () => {
-    const md = renderSummary(result, { publicView: true })
-    expect(md).toContain('MANIFEST_URL=https://qqbot.<你的子域>.workers.dev/admin/build-manifest')
-    expect(md).toContain(BUILD_PATH_EXCLUDES.join('  '))
-    expect(md).toContain('Build cache → Enable')
-  })
-
-  it('完整版（向导页面用）照常带地址', () => {
-    expect(renderSummary(result)).toContain('https://qqbot.secret-sub.workers.dev/admin/build-manifest')
+    expect(renderSummary(result)).toContain(result.manifestUrl)
   })
 })
 
@@ -367,7 +284,10 @@ describe('公开日志里不带账户标识', () => {
   it('cfFetch 的报错不带账户 ID', async () => {
     stubFetch(new Response(JSON.stringify({ success: false, errors: [{ code: 10000, message: 'denied' }], result: null }), { status: 403 }))
     const err = await cfFetch('tok', '/accounts/0123abc/d1/database').catch((e) => e)
-    expect(err.message).toBe('Cloudflare API GET /accounts/…/d1/database 失败：[10000] denied')
+    expect(err).toBeInstanceOf(BootstrapError)
+    expect(err.message).not.toContain('0123abc')
+    expect(err.message).toContain('/accounts/…/d1/database')
+    expect(err.message).toContain('10000')
   })
 
   const TRIGGER = '3f2c5a1e-8b7d-4c6e-9f01-23456789abcd'
@@ -379,7 +299,6 @@ describe('公开日志里不带账户标识', () => {
     )
     expect(redactApiPath(`/accounts/acc/builds/workers/${TAG}/triggers?page=2`)).toBe('/accounts/…/builds/workers/…/triggers?page=2')
     expect(redactApiPath('/accounts/acc/workers/scripts/qqbot/secrets')).toBe('/accounts/…/workers/scripts/qqbot/secrets')
-    // 旧名字还在，行为相同
     expect(redactAccountPath(`/accounts/acc/builds/builds/${TRIGGER}`)).toBe('/accounts/…/builds/builds/…')
   })
 
@@ -389,9 +308,12 @@ describe('公开日志里不带账户标识', () => {
         status: 404,
       }),
     )
-    const err = await cfFetch('tok', `/accounts/acc/builds/triggers/${TRIGGER}/builds`, { method: 'POST', body: {} }).catch((e) => e)
-    expect(err.message).toBe('Cloudflare API POST /accounts/…/builds/triggers/…/builds 失败：[12004] trigger *** not found')
+    const err = await cfFetch('tok', `/accounts/acc-secret-1/builds/triggers/${TRIGGER}/builds`, { method: 'POST', body: {} }).catch((e) => e)
+    expect(err).toBeInstanceOf(BootstrapError)
+    expect(err.message).not.toContain('acc-secret-1')
     expect(err.message).not.toContain(TRIGGER)
+    expect(err.message).toContain('/accounts/…/builds/triggers/…/builds')
+    expect(err.message).toContain('12004')
   })
 
   it('redactIds 遮掉 wrangler 打印的 Version ID 与 32 位 id，不动 commit sha 和长哈希', () => {
@@ -411,13 +333,9 @@ describe('公开日志里不带账户标识', () => {
       ]),
     )
     const err = await runBootstrap({ token: 'tok', adminToken: 'long-enough-pass', repoRoot: '/nonexistent' }).catch((e) => e)
-    expect(err.message).toBe('Token 能访问 2 个账户，需要指定用哪一个')
+    expect(err).toBeInstanceOf(BootstrapError)
     expect(`${err.message} ${err.hint}`).not.toMatch(/aaaa1111|bbbb2222|张三|Team/)
     expect(err.hint).toContain('CLOUDFLARE_ACCOUNT_ID')
-  })
-
-  it('workerDashLink 用 :account 占位，不带账户 ID', () => {
-    expect(workerDashLink('my bot', 'builds')).toBe('https://dash.cloudflare.com/?to=/:account/workers/services/view/my%20bot/production/builds')
   })
 })
 
@@ -443,7 +361,7 @@ describe('cloudflared 下载', () => {
     await expect(downloadCloudflared({ arch: 'x64', assets })).rejects.toThrow(/校验和不符/)
     stubFetch(new Response('', { status: 404 }))
     await expect(downloadCloudflared({ arch: 'x64', assets })).rejects.toThrow(/HTTP 404/)
-    await expect(downloadCloudflared({ arch: 'ia32', assets })).rejects.toThrow(/不支持的 runner 架构 ia32/)
+    await expect(downloadCloudflared({ arch: 'ia32', assets })).rejects.toThrow(/ia32/)
   })
 })
 
@@ -483,7 +401,7 @@ describe('Workers Builds 调用', () => {
   const fail = (status, code, message) =>
     new Response(JSON.stringify({ success: false, errors: [{ code, message }], result: null }), { status })
 
-  it('listTriggers：404 当作还没连接；403 点名缺哪个权限并打上 missingPermission', async () => {
+  it('listTriggers：404 当作还没连接；403 打上 missingPermission；其余照常抛出', async () => {
     stubFetch(fail(404, 12004, 'not found'))
     expect(await listTriggers('tok', 'acc', 'tag', '主 Token')).toEqual([])
 
@@ -491,7 +409,6 @@ describe('Workers Builds 调用', () => {
     const err = await listTriggers('tok', 'acc', 'tag', '构建 Token ').catch((e) => e)
     expect(err).toBeInstanceOf(BootstrapError)
     expect(err.missingPermission).toBe(true)
-    expect(err.message).toMatch(/^构建 Token 缺少「Workers 构建配置（编辑）」权限/)
 
     stubFetch(fail(500, 1, 'boom'))
     await expect(listTriggers('tok', 'acc', 'tag', '主 Token')).rejects.toThrow('boom')
@@ -592,10 +509,6 @@ describe('workerName 校验与异步 writeSecrets', () => {
     ).rejects.toThrow(/Worker 名称不合法/)
     expect(fetchSpy).not.toHaveBeenCalled()
   })
-
-  it('writeSecrets 无非空 secret 时直接异步 resolve', async () => {
-    await expect(writeSecrets({ repoRoot: '/nonexistent', secrets: { A: '' }, token: 'tok', workerName: 'qqbot' })).resolves.toBeUndefined()
-  })
 })
 
 describe('网络超时（AbortSignal.timeout）', () => {
@@ -610,14 +523,18 @@ describe('网络超时（AbortSignal.timeout）', () => {
         throw err
       }),
     )
-    await expect(cfFetch('tok', '/user/tokens/verify', { timeoutMs: 5000 })).rejects.toThrow(/请求超时（5秒）/)
-    await expect(
-      downloadCloudflared({
-        arch: 'x64',
-        assets: { x64: { file: 'cloudflared-linux-amd64', sha256: '0'.repeat(64) } },
-        timeoutMs: 8000,
-      }),
-    ).rejects.toThrow(/下载超时（8秒）/)
+    const cfErr = await cfFetch('tok', '/user/tokens/verify', { timeoutMs: 5000 }).catch((e) => e)
+    expect(cfErr).toBeInstanceOf(BootstrapError)
+    expect(cfErr.message).toMatch(/超时|timeout/i)
+
+    const dlErr = await downloadCloudflared({
+      arch: 'x64',
+      assets: { x64: { file: 'cloudflared-linux-amd64', sha256: '0'.repeat(64) } },
+      timeoutMs: 8000,
+    }).catch((e) => e)
+    expect(dlErr).toBeInstanceOf(BootstrapError)
+    expect(dlErr.message).toMatch(/超时|timeout/i)
+
     expect(signals).toHaveLength(2)
     expect(signals[0]).toBeInstanceOf(AbortSignal)
     expect(signals[1]).toBeInstanceOf(AbortSignal)

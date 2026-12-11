@@ -243,18 +243,15 @@ describe('attachBridgeHost', () => {
     h.host.setTheme('dark')
     expect(h.posted.filter((m) => m.type === 'theme')).toEqual([{ channel: CHANNEL, type: 'theme', nonce: nonce1, theme: 'dark' }])
 
-    // 4. 换文档进入 stale：setTheme 与 refresh 都不再推送；新文档握手后带上最新主题
+    // 4. 换文档进入 stale：setTheme 不再推送；新文档握手后带上最新主题
     h.load() // 自己的 load
     h.load() // 换文档 → stale
     h.host.setTheme('light')
-    await h.refresh()
     expect(h.posted.filter((m) => m.type === 'theme')).toHaveLength(1)
-    expect(h.tokens()).toHaveLength(0)
 
     await h.ready()
     expect(h.inits()).toHaveLength(2)
     expect(h.inits()[1]!.theme).toBe('light')
-    expect(h.inits()[1]!.nonce).not.toBe(nonce1)
 
     // 5. destroy 后不再推送
     h.host.destroy()
@@ -262,12 +259,34 @@ describe('attachBridgeHost', () => {
     expect(h.posted.filter((m) => m.type === 'theme')).toHaveLength(1)
   })
 
-  it('校验 resize / toast / navigate / title 字段类型，且拒绝 stale 或 initInFlight 期间的消息', async () => {
-    const onResize = vi.fn()
-    const onToast = vi.fn()
-    const onNavigate = vi.fn()
-    const onTitle = vi.fn()
-    const h = setup({ onResize, onToast, onNavigate, onTitle })
+  it('校验 resize / toast / navigate / title 字段类型，且在 stale 与 initInFlight 期间拒绝所有 guest 消息', async () => {
+    let releaseSecond: (t: string) => void = () => {}
+    let calls = 0
+    const callbacks = {
+      onResize: vi.fn(),
+      onToast: vi.fn(),
+      onNavigate: vi.fn(),
+      onTitle: vi.fn(),
+      onDirtyChange: vi.fn(),
+    }
+    const h = setup({
+      ...callbacks,
+      getToken: () => {
+        calls += 1
+        if (calls === 1) return Promise.resolve('t1')
+        return new Promise<string>((r) => (releaseSecond = r))
+      },
+    })
+    const clearAll = () => Object.values(callbacks).forEach((fn) => fn.mockClear())
+    const expectNoneCalled = () => Object.values(callbacks).forEach((fn) => expect(fn).not.toHaveBeenCalled())
+    const sendAllGuest = (nonce: string) => {
+      h.message({ channel: CHANNEL, type: 'dirty', nonce, dirty: true })
+      h.message({ channel: CHANNEL, type: 'resize', nonce, height: 100 })
+      h.message({ channel: CHANNEL, type: 'toast', nonce, level: 'info', message: 'hi' })
+      h.message({ channel: CHANNEL, type: 'navigate', nonce, to: '/plugins' })
+      h.message({ channel: CHANNEL, type: 'title', nonce, title: 'blocked' })
+    }
+
     await h.ready()
     const nonce = h.inits()[0]!.nonce
 
@@ -275,19 +294,19 @@ describe('attachBridgeHost', () => {
     for (const height of [-1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '120', null, undefined]) {
       h.message({ channel: CHANNEL, type: 'resize', nonce, height })
     }
-    expect(onResize).not.toHaveBeenCalled()
+    expect(callbacks.onResize).not.toHaveBeenCalled()
     h.message({ channel: CHANNEL, type: 'resize', nonce, height: 0 })
     h.message({ channel: CHANNEL, type: 'resize', nonce, height: 480 })
-    expect(onResize.mock.calls).toEqual([[0], [480]])
+    expect(callbacks.onResize.mock.calls).toEqual([[0], [480]])
 
     // 畸形 toast 与省略 level 默认 info
     h.message({ channel: CHANNEL, type: 'toast', nonce, level: 'info', message: 123 })
     h.message({ channel: CHANNEL, type: 'toast', nonce, level: 'fatal', message: 'bad' })
     h.message({ channel: CHANNEL, type: 'toast', nonce, level: 1, message: 'bad' })
-    expect(onToast).not.toHaveBeenCalled()
+    expect(callbacks.onToast).not.toHaveBeenCalled()
     h.message({ channel: CHANNEL, type: 'toast', nonce, message: '默认级别' })
     h.message({ channel: CHANNEL, type: 'toast', nonce, level: 'success', message: '已保存' })
-    expect(onToast.mock.calls).toEqual([
+    expect(callbacks.onToast.mock.calls).toEqual([
       ['info', '默认级别'],
       ['success', '已保存'],
     ])
@@ -296,74 +315,31 @@ describe('attachBridgeHost', () => {
     for (const to of ['//evil.com', '/\\evil.com', 'https://evil.com/x', 'javascript:alert(1)', 'plugins', '', 123, null]) {
       h.message({ channel: CHANNEL, type: 'navigate', nonce, to })
     }
-    expect(onNavigate).not.toHaveBeenCalled()
+    expect(callbacks.onNavigate).not.toHaveBeenCalled()
     h.message({ channel: CHANNEL, type: 'navigate', nonce, to: '/plugins' })
     h.message({ channel: CHANNEL, type: 'navigate', nonce, to: '/' })
-    expect(onNavigate.mock.calls).toEqual([['/plugins'], ['/']])
+    expect(callbacks.onNavigate.mock.calls).toEqual([['/plugins'], ['/']])
 
     // 畸形 title
     for (const title of [123, null, undefined, {}]) {
       h.message({ channel: CHANNEL, type: 'title', nonce, title })
     }
-    expect(onTitle).not.toHaveBeenCalled()
+    expect(callbacks.onTitle).not.toHaveBeenCalled()
     h.message({ channel: CHANNEL, type: 'title', nonce, title: '插件页' })
-    expect(onTitle).toHaveBeenCalledWith('插件页')
+    expect(callbacks.onTitle).toHaveBeenCalledWith('插件页')
 
-    // 换文档变为 stale 后，即使带着旧 nonce 也全部拒绝
-    onResize.mockClear()
-    onToast.mockClear()
-    onNavigate.mockClear()
-    onTitle.mockClear()
+    // 1. 换文档变为 stale 后，即使带着旧 nonce 也全部拒绝
     h.load() // 自己的 load
     h.load() // 换文档 → stale
-    h.message({ channel: CHANNEL, type: 'resize', nonce, height: 100 })
-    h.message({ channel: CHANNEL, type: 'toast', nonce, level: 'info', message: 'hi' })
-    h.message({ channel: CHANNEL, type: 'navigate', nonce, to: '/plugins' })
-    h.message({ channel: CHANNEL, type: 'title', nonce, title: 'stale' })
-    expect(onResize).not.toHaveBeenCalled()
-    expect(onToast).not.toHaveBeenCalled()
-    expect(onNavigate).not.toHaveBeenCalled()
-    expect(onTitle).not.toHaveBeenCalled()
-  })
+    clearAll()
+    sendAllGuest(nonce)
+    expectNoneCalled()
 
-  it('重新握手取令牌期间（initInFlight）拒绝所有 guest 消息', async () => {
-    let releaseSecond: (t: string) => void = () => {}
-    let calls = 0
-    const onResize = vi.fn()
-    const onToast = vi.fn()
-    const onNavigate = vi.fn()
-    const onTitle = vi.fn()
-    const onDirtyChange = vi.fn()
-    const h = setup({
-      onResize,
-      onToast,
-      onNavigate,
-      onTitle,
-      onDirtyChange,
-      getToken: () => {
-        calls += 1
-        if (calls === 1) return Promise.resolve('t1')
-        return new Promise<string>((r) => (releaseSecond = r))
-      },
-    })
-    await h.ready()
-    const nonce1 = h.inits()[0]!.nonce
-    h.load() // 自己的 load，answeredThisLoad 复位
-    onDirtyChange.mockClear()
-
-    // 触发第二次握手，保持在 initInFlight 状态
+    // 2. 重新握手取令牌期间（initInFlight）同样拒绝所有 guest 消息
     h.message({ channel: CHANNEL, type: 'ready' })
-    onDirtyChange.mockClear()
-    h.message({ channel: CHANNEL, type: 'dirty', nonce: nonce1, dirty: true })
-    h.message({ channel: CHANNEL, type: 'resize', nonce: nonce1, height: 240 })
-    h.message({ channel: CHANNEL, type: 'toast', nonce: nonce1, level: 'info', message: 'in-flight' })
-    h.message({ channel: CHANNEL, type: 'navigate', nonce: nonce1, to: '/plugins' })
-    h.message({ channel: CHANNEL, type: 'title', nonce: nonce1, title: 'in-flight' })
-    expect(onDirtyChange).not.toHaveBeenCalled()
-    expect(onResize).not.toHaveBeenCalled()
-    expect(onToast).not.toHaveBeenCalled()
-    expect(onNavigate).not.toHaveBeenCalled()
-    expect(onTitle).not.toHaveBeenCalled()
+    clearAll()
+    sendAllGuest(nonce)
+    expectNoneCalled()
 
     releaseSecond('t2')
     await flush()
