@@ -33,8 +33,15 @@ export interface MatchRecord {
   name: string
 }
 
+export interface DeniedRecord {
+  plugin: string
+  kind: 'command' | 'regex'
+  name: string
+}
+
 export interface DispatchReport {
   matched: MatchRecord[]
+  denied: DeniedRecord[]
   errors: Array<{ plugin: string; stage: string; message: string }>
 }
 
@@ -430,7 +437,7 @@ function collectForPlugin(
 /** 事件分发：中间件链 → 匹配器；任何插件的异常只记录、不影响其他插件 */
 export async function dispatch(session: Session, deps: DispatchDeps): Promise<DispatchReport> {
   deps.contexts.bindSession(session)
-  const report: DispatchReport = { matched: [], errors: [] }
+  const report: DispatchReport = { matched: [], denied: [], errors: [] }
   if (deps.snapshot.safeMode) {
     await session.interaction?.ack(0).catch(() => false)
     return report
@@ -481,7 +488,10 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
       onError: fail,
       onSendFailure: failSend,
     })
-    if (denied.length) deps.logger.debug('权限不足，跳过候选', { denied })
+    if (denied.length) {
+      for (const d of denied) report.denied.push({ plugin: d.plugin, kind: d.kind, name: d.name })
+      deps.logger.debug('权限不足，跳过候选', { denied })
+    }
     // 命令词命中、只是权限不够：这条消息已经归那条命令了，不再交给被动监听的事件。
     //
     // 权限不足的候选照样会参与「最长命令名胜出」，所以能走到这里就说明用户打的确实是一条命令。

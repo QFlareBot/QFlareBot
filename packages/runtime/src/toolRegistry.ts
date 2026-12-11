@@ -6,6 +6,7 @@ import {
   validateManifest,
 } from '@qqbot/sdk'
 import type {
+  Logger,
   PluginContext,
   PluginDefinition,
   PluginToolCallOptions,
@@ -36,6 +37,9 @@ interface Options {
   botId: string
   registry: PluginRegistry
   snapshot: Snapshot
+  /** 仅用于干跑调试：覆盖管理员列表（避免跨插件调用 bot_admin 工具时把临时管理员抹回 false） */
+  botAdminsOverride?: readonly string[]
+  logger?: Logger
   refreshSnapshot?: () => Promise<Snapshot>
   waitUntil?: (promise: Promise<unknown>) => void
   actor: () => ToolActor | undefined
@@ -214,13 +218,27 @@ export class ToolRegistryHost {
     )
       throw new Error('工具调用上下文已过期或不属于当前机器人/插件')
     // 已撤销的 Bot 管理员不能凭旧票据继续获得管理员权限，也不自动扩大旧票据的权限。
+    const effectiveAdmins = this.options.botAdminsOverride ?? botAdminsOf(this.options.snapshot)
     ticket.actor = {
       ...ticket.actor,
       isBotAdmin:
         ticket.actor.isBotAdmin === true &&
-        botAdminsOf(this.options.snapshot).includes(ticket.actor.userId),
+        effectiveAdmins.includes(ticket.actor.userId),
     }
     return ticket
+  }
+
+  /** 工具自身启用状态、群范围、场景与发起人权限（供跨插件 invoke 与调试 invokeDirect 共用） */
+  private isToolAllowedForActor(tool: PluginToolDescriptor, actor: ToolActor): boolean {
+    const { snapshot } = this.options
+    return (
+      !snapshot.safeMode &&
+      snapshot.plugins[tool.owner]?.enabled !== false &&
+      !snapshot.toolPolicy?.disabled?.includes(tool.id) &&
+      groupAllowed(snapshot, tool.owner, actor) &&
+      (!tool.scenes || tool.scenes.includes(actor.scene)) &&
+      meetsPermission(actor, tool.permission)
+    )
   }
 
   private allowed(consumer: string, tool: PluginToolDescriptor, actor?: ToolActor): boolean {
@@ -238,12 +256,7 @@ export class ToolRegistryHost {
       return false
     if (access?.allow !== undefined && !access.allow.includes(tool.id)) return false
     if (!actor) return true
-    return (
-      groupAllowed(snapshot, consumer, actor) &&
-      groupAllowed(snapshot, tool.owner, actor) &&
-      (!tool.scenes || tool.scenes.includes(actor.scene)) &&
-      meetsPermission(actor, tool.permission)
-    )
+    return groupAllowed(snapshot, consumer, actor) && this.isToolAllowedForActor(tool, actor)
   }
 
   private async describe(
@@ -271,6 +284,42 @@ export class ToolRegistryHost {
     )
   }
 
+  /** 校验 callId/入参 schema、做本请求幂等缓存并执行（invoke 与 invokeDirect 共享同一安全校验链） */
+  private async validateAndExecute(
+    consumer: string,
+    actor: ToolActor,
+    tool: PluginToolDescriptor,
+    rawInput: unknown,
+    options: PluginToolCallOptions,
+    idempotencyScope: { botId: string; nonce: string },
+  ): Promise<PluginToolResult> {
+    if (typeof options.callId !== 'string' || !options.callId || options.callId.length > 256)
+      return failure('invalid_call_id', 'callId 必须为 1–256 字符')
+    let json: string | undefined
+    try {
+      json = JSON.stringify(rawInput)
+    } catch {
+      return failure('invalid_input', '工具输入必须是可序列化的 JSON')
+    }
+    if (!json || encoder.encode(json).length > 65_536)
+      return failure('invalid_input', '工具输入必须是 JSON，且不超过 64 KiB')
+    const input: unknown = JSON.parse(json)
+    const invalid = validateToolValue(tool.inputSchema, input)
+    if (invalid) return failure('invalid_input', invalid)
+    const key = await digest(
+      stableJson([idempotencyScope.botId, consumer, idempotencyScope.nonce, options.callId, tool.id, tool.revision]),
+    )
+    const fingerprint = stableJson(input)
+    const existing = this.calls.get(key)
+    if (existing)
+      return existing.fingerprint === fingerprint
+        ? (JSON.parse((await existing.result).json) as PluginToolResult)
+        : failure('call_id_conflict', '同一 callId 不能用于不同参数')
+    const result = this.execute(consumer, actor, tool, input, options, key)
+    this.calls.set(key, { fingerprint, result })
+    return (await result).value
+  }
+
   private async invoke(
     consumer: string,
     id: string,
@@ -296,31 +345,10 @@ export class ToolRegistryHost {
         )
       if (options.expectedRevision !== tool.revision)
         return failure('tool_changed', '工具版本或定义已变化，请重新规划这次调用')
-      if (typeof options.callId !== 'string' || !options.callId || options.callId.length > 256)
-        return failure('invalid_call_id', 'callId 必须为 1–256 字符')
-      let json: string | undefined
-      try {
-        json = JSON.stringify(rawInput)
-      } catch {
-        return failure('invalid_input', '工具输入必须是可序列化的 JSON')
-      }
-      if (!json || encoder.encode(json).length > 65_536)
-        return failure('invalid_input', '工具输入必须是 JSON，且不超过 64 KiB')
-      const input: unknown = JSON.parse(json)
-      const invalid = validateToolValue(tool.inputSchema, input)
-      if (invalid) return failure('invalid_input', invalid)
-      const key = await digest(
-        stableJson([ticket.botId, consumer, ticket.nonce, options.callId, id, tool.revision]),
-      )
-      const fingerprint = stableJson(input)
-      const existing = this.calls.get(key)
-      if (existing)
-        return existing.fingerprint === fingerprint
-          ? (JSON.parse((await existing.result).json) as PluginToolResult)
-          : failure('call_id_conflict', '同一 callId 不能用于不同参数')
-      const result = this.execute(consumer, ticket.actor, tool, input, options, key)
-      this.calls.set(key, { fingerprint, result })
-      return (await result).value
+      return await this.validateAndExecute(consumer, ticket.actor, tool, rawInput, options, {
+        botId: ticket.botId,
+        nonce: ticket.nonce,
+      })
     } catch (error) {
       return failure(
         'invalid_invocation',
@@ -328,6 +356,47 @@ export class ToolRegistryHost {
         'permission_denied',
       )
     }
+  }
+
+  /**
+   * 管理/调试端点的直接工具调用：跳过跨插件 HMAC 票据签发（未配机器人密钥也能本地调试），
+   * 但仍走与 invoke 完全一致的启用状态、群范围、场景、权限、入参 schema、幂等与返回值校验链。
+   */
+  async invokeDirect(
+    id: string,
+    rawInput: unknown,
+    opts: { actor: ToolActor; caller?: string; callId?: string; timeoutMs?: number },
+  ): Promise<PluginToolResult> {
+    if (this.options.refreshSnapshot) this.options.snapshot = await this.options.refreshSnapshot()
+    const consumer = opts.caller?.trim() || '_admin_debug'
+    if (this.executingProviders.has(consumer)) {
+      return failure('nested_tool_call', 'v1 工具 handler 不允许递归调用其他公开工具')
+    }
+    const tool = (await this.all()).find(t => t.id === id)
+    if (!tool) return failure('unknown_tool', `工具不存在：${id}`)
+    const allowed = opts.caller?.trim()
+      ? this.allowed(consumer, tool, opts.actor)
+      : this.isToolAllowedForActor(tool, opts.actor)
+    if (!allowed) {
+      return failure(
+        'permission_denied',
+        '工具已停用或发起人在当前会话没有权限',
+        'permission_denied',
+      )
+    }
+    const callId = opts.callId?.trim() || crypto.randomUUID()
+    const timeoutMs =
+      typeof opts.timeoutMs === 'number' && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
+        ? Math.min(opts.timeoutMs, tool.timeoutMs)
+        : tool.timeoutMs
+    return this.validateAndExecute(
+      consumer,
+      opts.actor,
+      tool,
+      rawInput,
+      { callId, expectedRevision: tool.revision, invocation: { token: '' }, deadline: Date.now() + timeoutMs },
+      { botId: this.options.botId, nonce: 'direct' },
+    )
   }
 
   private async execute(
@@ -481,7 +550,7 @@ export class ToolRegistryHost {
         // 超时或取消后底层 handler 仍在收尾时交由 waitUntil 托底，避免 workerd 出现悬空 Promise。
         this.options.waitUntil?.(execution)
       }
-      logger.info('工具调用完成', {
+      (this.options.logger ?? logger).info('工具调用完成', {
         caller: consumer,
         provider: tool.owner,
         tool: tool.id,

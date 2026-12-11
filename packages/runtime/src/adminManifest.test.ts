@@ -2271,3 +2271,98 @@ describe('构建账本状态竞态防护', () => {
     expect((await listInstalls(db)).find((r) => r.manifestHash === 'h-fail')).toMatchObject({ status: 'failed', error: 'old fail' })
   })
 })
+
+describe('插件安装宽松来源解析（owner/repo、GitHub URL、@latest、@branch）', () => {
+  const SHA_MAIN = '1111111111111111111111111111111111111111'
+  const SHA_DEV = '2222222222222222222222222222222222222222'
+
+  function looseSourceSetup() {
+    const fetchImpl: typeof fetch = async (input) => {
+      const url = String(input)
+      if (url === 'https://github.com/me/qflarebot-plugin-hello/commits.atom') {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Repository/1/commit/${SHA_MAIN}</id></entry></feed>`, { status: 200 })
+      }
+      if (
+        url === 'https://github.com/me/qflarebot-plugin-hello/commits/dev.atom' ||
+        url === 'https://github.com/me/qflarebot-plugin-hello/commits/feat/v2.atom'
+      ) {
+        return new Response(`<feed><entry><id>tag:github.com,2008:Repository/1/commit/${SHA_DEV}</id></entry></feed>`, { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/qflarebot-plugin-hello/${SHA_MAIN}/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'hello', version: '1.2.3' })), { status: 200 })
+      }
+      if (url === `https://raw.githubusercontent.com/me/qflarebot-plugin-hello/${SHA_DEV}/packages/sub/manifest.json`) {
+        return new Response(JSON.stringify(declaredManifest({ name: 'subhello', version: '1.2.3' })), { status: 200 })
+      }
+      return new Response('Not Found', { status: 404 })
+    }
+    const db = createManifestD1()
+    const env = createEnv({ ADMIN_TOKEN: ADMIN, DB: db })
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const postInstall = (body: Record<string, unknown>) =>
+      runtime.fetch!(
+        new Request(`${BASE}/admin/manifest/plugins`, {
+          method: 'POST',
+          headers: jsonHeaders,
+          body: JSON.stringify(body),
+        }),
+        env,
+        createExecutionContext(),
+      )
+    return { postInstall }
+  }
+
+  it('owner/repo 与 git:owner/repo@latest 经 commits.atom 解析默认分支最新 SHA', async () => {
+    const { postInstall } = looseSourceSetup()
+    const res1 = await postInstall({ source: 'me/qflarebot-plugin-hello', dryRun: true })
+    expect(res1.status).toBe(200)
+    expect(await res1.json()).toMatchObject({
+      ok: true,
+      dryRun: true,
+      plugin: { name: 'hello', source: `git:me/qflarebot-plugin-hello@${SHA_MAIN}` },
+    })
+
+    const res2 = await postInstall({ source: 'git:me/qflarebot-plugin-hello@latest', dryRun: true })
+    expect(res2.status).toBe(200)
+    expect(await res2.json()).toMatchObject({
+      ok: true,
+      plugin: { name: 'hello', source: `git:me/qflarebot-plugin-hello@${SHA_MAIN}` },
+    })
+  })
+
+  it('支持 GitHub /tree/<branch>/<subdir> URL 与含斜杠分支 owner/repo@feat/v2#subdir', async () => {
+    const { postInstall } = looseSourceSetup()
+    const urlRes = await postInstall({
+      source: 'https://github.com/me/qflarebot-plugin-hello/tree/dev/packages/sub',
+      build: false,
+    })
+    expect(urlRes.status).toBe(200)
+    expect(await urlRes.json()).toMatchObject({
+      ok: true,
+      plugin: { name: 'subhello', source: `git:me/qflarebot-plugin-hello@${SHA_DEV}#packages/sub` },
+    })
+
+    const slashRes = await postInstall({
+      source: 'me/qflarebot-plugin-hello@feat/v2#packages/sub',
+      dryRun: true,
+    })
+    expect(slashRes.status).toBe(200)
+    expect(await slashRes.json()).toMatchObject({
+      ok: true,
+      plugin: { name: 'subhello', source: `git:me/qflarebot-plugin-hello@${SHA_DEV}#packages/sub` },
+    })
+  })
+
+  it('拒绝非法仓库名、查询串截断与百分号编码路径穿越', async () => {
+    const { postInstall } = looseSourceSetup()
+    for (const bad of [
+      'me/..',
+      'git:me/..@1111111',
+      'me/qflarebot-plugin-hello#evil.json?x=',
+      'git:me/qflarebot-plugin-hello@1111111#%2e%2e/other',
+    ]) {
+      const res = await postInstall({ source: bad, dryRun: true })
+      expect(res.status).toBe(400)
+    }
+  })
+})

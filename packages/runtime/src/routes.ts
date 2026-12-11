@@ -1,6 +1,18 @@
 import type { HttpMethod, Logger } from '@qqbot/sdk'
-import { authenticateWithRateLimit } from './adminLogin.js'
-import { constantTimeEqual, tokenOf, verifyToken } from './auth.js'
+import {
+  authenticateWithRateLimit,
+  isInAuthCooldown,
+  markAuthCooldown,
+  scopedRateLimitKey,
+} from './adminLogin.js'
+import {
+  hasAnyScope,
+  insufficientScopeResponse,
+  isApiTokenFormat,
+  touchApiTokenIfNeeded,
+  verifyApiToken,
+} from './apiTokens.js'
+import { bearerOf, constantTimeEqual, tokenOf, verifyToken } from './auth.js'
 import { isEnabled } from './dispatcher.js'
 import { error, matchPath } from './http.js'
 import { errorInfo } from './logger.js'
@@ -92,8 +104,20 @@ export async function handlePluginRoute(
     if (route.auth === 'admin') {
       const { auth, rateLimited } = await authenticateWithRateLimit(request, scope.env)
       if (rateLimited) return withCors(rateLimited, hasQueryToken)
-      authenticated = auth.admin || auth.bridgePlugin === name
-      if (!authenticated) return withCors(error('需要登录', 401), hasQueryToken)
+      authenticated =
+        auth.admin || auth.bridgePlugin === name || hasAnyScope(auth.apiToken, ['debug', 'plugins:write'])
+      if (!authenticated) {
+        return withCors(
+          auth.apiToken
+            ? insufficientScopeResponse(
+                ['debug', 'plugins:write'],
+                '权限不足：访问插件管理路由需要 debug 或 plugins:write 权限',
+              )
+            : error('需要登录', 401),
+          hasQueryToken,
+        )
+      }
+      touchApiTokenIfNeeded(scope.execCtx, scope.env.DB, auth.apiToken)
     } else if (scope.env.ADMIN_TOKEN) {
       const candidate = tokenOf(request)
       if (candidate) {
@@ -102,18 +126,36 @@ export async function handlePluginRoute(
           authenticated = claims.kind === 'session' || claims.plugin === name
         } else {
           // 公开路由可能收到第三方 Webhook 的 Authorization / ?token=，不能消耗管理登录限流额度，也不能回 429；
-          // 仅对原始 ADMIN_TOKEN 比对施加独立限流键，超限时视为未登录继续放行，兼顾防暴力猜测与向后兼容。
-          let allowed = true
-          if (scope.env.ADMIN_LOGIN_RATE_LIMIT) {
-            const worker = scope.env.CF_WORKER_NAME || scope.env.WORKER_NAME || ''
-            const ip = request.headers.get('cf-connecting-ip') || 'unknown'
-            const { success } = await scope.env.ADMIN_LOGIN_RATE_LIMIT.limit({
-              key: `qflarebot:public-auth:${worker}:${ip}`,
-            })
-            allowed = success
-          }
-          if (allowed) {
-            authenticated = await constantTimeEqual(candidate, scope.env.ADMIN_TOKEN)
+          // 与 adminLogin.ts 一致：冷却期仅短路 qfb_* 探测（防伪造令牌反复查 D1 与刷限流），
+          // 非冷却期内有效 qfb_* 令牌绕过限流，无效 qfb_* 或回退比对原始 ADMIN_TOKEN 时走独立 public-auth 限流。
+          const publicKey = scopedRateLimitKey('public-auth', request, scope.env)
+          const headerBearer = bearerOf(request)
+          const db = scope.env.DB
+          const apiBearer = headerBearer && isApiTokenFormat(headerBearer) && db ? headerBearer : null
+          const apiCooled = Boolean(apiBearer && scope.env.ADMIN_LOGIN_RATE_LIMIT && isInAuthCooldown(publicKey))
+          if (!apiCooled) {
+            let matchedApiToken = false
+            if (apiBearer && db) {
+              const apiToken = await verifyApiToken(db, apiBearer).catch(() => null)
+              if (apiToken) {
+                matchedApiToken = true
+                authenticated = hasAnyScope(apiToken, ['debug', 'plugins:write'])
+                if (authenticated) {
+                  touchApiTokenIfNeeded(scope.execCtx, db, apiToken)
+                }
+              }
+            }
+            if (!matchedApiToken) {
+              let allowed = true
+              if (scope.env.ADMIN_LOGIN_RATE_LIMIT) {
+                const { success } = await scope.env.ADMIN_LOGIN_RATE_LIMIT.limit({ key: publicKey })
+                allowed = success
+                if (!allowed) markAuthCooldown(publicKey)
+              }
+              if (allowed) {
+                authenticated = await constantTimeEqual(candidate, scope.env.ADMIN_TOKEN)
+              }
+            }
           }
         }
       }

@@ -63,6 +63,12 @@ export async function readTextWithLimit(source: Pick<Request, 'headers' | 'body'
   return new TextDecoder().decode(merged)
 }
 
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const proto = Object.getPrototypeOf(value)
+  return proto === Object.prototype || proto === null
+}
+
 export async function readJson<T = Record<string, unknown>>(
   request: Request,
   maxBytes = DEFAULT_JSON_MAX_BYTES,
@@ -74,6 +80,25 @@ export async function readJson<T = Record<string, unknown>>(
   } catch {
     return null
   }
+}
+
+/** 读取可选 JSON 对象请求体：空正文视为 `{}`；非合法 JSON 或非对象（如数组/字符串）返回 400。 */
+export async function readOptionalJsonObject(
+  request: Request,
+  maxBytes = DEFAULT_JSON_MAX_BYTES,
+): Promise<{ ok: true; body: Record<string, unknown> } | { ok: false; response: Response }> {
+  const text = (await readTextWithLimit(request, maxBytes)).trim()
+  if (!text) return { ok: true, body: {} }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return { ok: false, response: error('请求体不是合法的 JSON', 400) }
+  }
+  if (!isPlainObject(parsed)) {
+    return { ok: false, response: error('请求体必须是 JSON 对象', 400) }
+  }
+  return { ok: true, body: parsed }
 }
 
 /**

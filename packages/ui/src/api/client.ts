@@ -1,6 +1,8 @@
 import type {
+  ApiTokensListResult,
   BuildOutcome,
   CheckUpdateResult,
+  CreateApiTokenResult,
   EventRecord,
   GroupScope,
   InstallPluginResult,
@@ -179,6 +181,11 @@ export const api = {
   /** purge 为真时连插件数据一起清；默认保留，之后会在存储页列为孤儿 */
   uninstallPlugin: (name: string, purge = false) =>
     request<UninstallResult>('DELETE', `/manifest/plugins/${encodeURIComponent(name)}${purge ? '?purge=true' : ''}`),
+  /** 细粒度 API 令牌（供开发 Agent / CLI / 脚本按权限调用管理 API） */
+  tokens: () => request<ApiTokensListResult>('GET', '/tokens'),
+  createToken: (body: { name: string; scopes: string[]; expiresInDays: number | null }) =>
+    request<CreateApiTokenResult>('POST', '/tokens', body),
+  deleteToken: (id: string) => request<{ ok: true; id: string }>('DELETE', `/tokens/${encodeURIComponent(id)}`),
   storage: () => request<StorageReport>('GET', '/storage'),
   /** 一次只删一批；*Remaining 大于 0 就是没删完，再调一次 */
   purgeOrphan: (name: string) =>

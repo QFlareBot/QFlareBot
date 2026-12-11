@@ -34,6 +34,10 @@ export interface ContextFactoryOptions {
   /** 默认命令前缀（快照未覆盖时生效），默认 ['/'] */
   commandPrefixes?: string[]
   refreshSnapshot?: () => Promise<Snapshot>
+  /** 自定义日志构造器（干跑调试时用于捕获插件日志）；默认使用 createLogger */
+  loggerFactory?: (scope: string) => Logger
+  /** 覆盖 Bot 管理员名单（干跑调试时模拟 bot_admin 而不改动真实快照） */
+  botAdminsOverride?: readonly string[]
 }
 
 export interface PrepareOptions {
@@ -131,8 +135,10 @@ export class ContextFactory {
     const refreshSnapshot = options.refreshSnapshot
       ? async () => (options.snapshot = await options.refreshSnapshot!())
       : undefined
+    const makeLogger = options.loggerFactory ?? createLogger
     this.tools = new ToolRegistryHost({
       ...options,
+      logger: makeLogger('tools'),
       waitUntil: (p) => options.execCtx.waitUntil(p),
       ...(refreshSnapshot ? { refreshSnapshot } : {}),
       actor: () => this.actor,
@@ -140,6 +146,14 @@ export class ContextFactory {
       service: (plugin, name, actor, ctx) => this.resolveToolService(plugin, name, actor, ctx),
     })
     this.commands = this.createCommands()
+  }
+
+  private makeLogger(scope: string): Logger {
+    return (this.options.loggerFactory ?? createLogger)(scope)
+  }
+
+  private effectiveBotAdmins(snapshot: Snapshot): readonly string[] {
+    return this.options.botAdminsOverride ?? botAdminsOf(snapshot)
   }
 
   /** 仅由事件分发器调用；插件拿到的 ctx 不暴露身份设置入口。 */
@@ -268,9 +282,9 @@ export class ContextFactory {
       plugin: { name, version },
       botId: this.options.botId,
       ...(this.options.publicUrl ? { publicUrl: this.options.publicUrl } : {}),
-      botAdmins: botAdminsOf(snapshot),
+      botAdmins: this.effectiveBotAdmins(snapshot),
       config: this.pluginConfig(plugin, snapshot),
-      logger: createLogger(`plugin:${name}`),
+      logger: this.makeLogger(`plugin:${name}`),
       kv: createScopedKV(env.KV, name),
       db: createScopedDB(env.DB, name),
       r2: createScopedR2(env.R2, name),
@@ -310,7 +324,7 @@ export class ContextFactory {
     const name = plugin.manifest.name
     return {
       ...base,
-      botAdmins: botAdminsOf(snapshot),
+      botAdmins: this.effectiveBotAdmins(snapshot),
       config: this.pluginConfig(plugin, snapshot),
       service: this.serviceGetter(plugin, this.createCommands(snapshot, opts.actor), coreTools, (svc) => {
         if (opts.services?.has(svc)) return opts.services.get(svc)
@@ -408,7 +422,7 @@ export class ContextFactory {
     const factory = def?.services?.[serviceName]
     if (!def || typeof factory !== 'function') throw new Error(`插件 ${providerName} 未提供服务 ${serviceName}`)
     // 冷启动时 HTTP 路由与 Cron 直接调 ctx.service()，先跑提供者的 onInstall / onBoot 避免撞 no such table
-    await this.ensureReady(provider, def, createLogger('runtime'), readyOptions)
+    await this.ensureReady(provider, def, this.makeLogger('runtime'), readyOptions)
 
     const cache = scoped ? scoped.scope.providerServices : this.providerServices
     const key = JSON.stringify(scoped ? [providerName, serviceName] : [providerName, serviceName, snapshot.revision])
@@ -564,7 +578,7 @@ export class ContextFactory {
     const seen = new Set<string>()
     const failedProviders = new Map<string, string>()
     const prepareOptions = toolPrepareOptions(snapshot, failedProviders)
-    const toolLogger = createLogger('tools')
+    const toolLogger = this.makeLogger('tools')
     let rootDef: PluginDefinition<unknown> | undefined
 
     const visit = async (current: RegisteredPlugin): Promise<void> => {

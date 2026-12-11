@@ -1,11 +1,11 @@
 import { QQBotClient } from '@qqbot/api'
-import type { Logger, Session } from '@qqbot/sdk'
+import type { BotApi, Logger, Session } from '@qqbot/sdk'
 import { botAdminsOf } from './botAdmins.js'
 import { ContextFactory } from './context.js'
 import { dispatch, type DispatchReport } from './dispatcher.js'
 import type { PluginRegistry } from './registry.js'
 import { publicUrlFor } from './publicUrl.js'
-import { refIndexes } from './refIndex.js'
+import { RefIndexTable, refIndexes } from './refIndex.js'
 import { buildSession, type Sender } from './session.js'
 import { kvTokenCache, profileOf, readBotConfig, readSnapshot } from './store.js'
 import { unavailableApi } from './unavailableApi.js'
@@ -24,6 +24,7 @@ export class RequestScope {
     private readonly registry: PluginRegistry,
     private readonly options: ResolvedOptions,
     private readonly logger: Logger,
+    private readonly publicUrl: string | undefined,
   ) {}
 
   static async create(
@@ -46,6 +47,7 @@ export class RequestScope {
           onSent: (target, result) => refIndexes.rememberSent(target, result),
         })
       : null
+    const publicUrl = publicUrlFor(snapshot, requestOrigin)
     const contexts = new ContextFactory({
       env,
       execCtx,
@@ -54,20 +56,47 @@ export class RequestScope {
       refreshSnapshot: () => readSnapshot(env, true),
       botId: bot?.appId ?? 'unconfigured',
       api: api ?? unavailableApi(),
-      publicUrl: publicUrlFor(snapshot, requestOrigin),
+      publicUrl,
       commandPrefixes: options.commandPrefixes,
     })
-    return new RequestScope(env, execCtx, snapshot, bot, api, contexts, registry, options, logger)
+    return new RequestScope(env, execCtx, snapshot, bot, api, contexts, registry, options, logger, publicUrl)
   }
 
   get botId(): string {
     return this.bot?.appId ?? 'unconfigured'
   }
 
+  /** 为干跑调试构造隔离的 ContextFactory：替换 ctx.api 与 logger，不向真实 QQ 发请求 */
+  createDryRunContexts(opts: {
+    api: BotApi
+    loggerFactory: (scope: string) => Logger
+    execCtx?: ExecutionContext
+    botAdminsOverride?: readonly string[]
+  }): ContextFactory {
+    return new ContextFactory({
+      env: this.env,
+      execCtx: opts.execCtx ?? this.execCtx,
+      registry: this.registry,
+      snapshot: this.snapshot,
+      refreshSnapshot: () => readSnapshot(this.env, true),
+      botId: this.botId,
+      api: opts.api,
+      publicUrl: this.publicUrl,
+      commandPrefixes: this.options.commandPrefixes,
+      loggerFactory: opts.loggerFactory,
+      ...(opts.botAdminsOverride ? { botAdminsOverride: opts.botAdminsOverride } : {}),
+    })
+  }
+
   /** 把 QQ 事件变成 Session 并分发；`sender` 可替换为记录器实现 dry-run */
   async dispatchPayload(
     payload: WebhookPayload,
     sender?: Sender,
+    dryRun?: {
+      contexts: ContextFactory
+      logger: Logger
+      botAdminsOverride?: readonly string[]
+    },
   ): Promise<{ session: Session; report: DispatchReport; outbox: number; failed: number }> {
     let outbox = 0
     let failed = 0
@@ -94,23 +123,26 @@ export class RequestScope {
       ...(inner.ackInteraction && { ackInteraction: inner.ackInteraction.bind(inner) }),
     }
     const profile = profileOf(this.snapshot, this.bot?.appId)
+    const contexts = dryRun?.contexts ?? this.contexts
+    const logger = dryRun?.logger ?? this.logger
     const session = buildSession(payload, {
       botId: this.botId,
       botUserId: profile?.userId ?? '',
       botName: profile?.name ?? '',
       botAvatar: profile?.avatar ?? '',
-      botAdmins: botAdminsOf(this.snapshot),
-      refIndexes,
+      botAdmins: dryRun?.botAdminsOverride ?? botAdminsOf(this.snapshot),
+      // 干跑使用独立的内存引用索引，既不污染线上真实会话，也不读取真实会话的撤回索引
+      refIndexes: dryRun ? new RefIndexTable() : refIndexes,
       sender: counting,
       maxPassiveReplies: this.options.maxPassiveReplies,
     })
     const report = await dispatch(session, {
       registry: this.registry,
       snapshot: this.snapshot,
-      contexts: this.contexts,
+      contexts,
       commandPrefixes: this.options.commandPrefixes,
-      logger: this.logger,
-      prepare: (plugin, def) => this.contexts.ensureReady(plugin, def, this.logger),
+      logger,
+      prepare: (plugin, def) => contexts.ensureReady(plugin, def, logger),
     })
     return { session, report, outbox, failed }
   }

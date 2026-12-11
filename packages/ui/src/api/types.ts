@@ -147,20 +147,63 @@ export interface MatchRecord {
 
 export interface TestEventResult {
   ok: true
+  durationMs?: number
   session: {
     event: string
+    rawType?: string
     scene: string
+    targetId?: string
     content: string
+    displayContent?: string
     userId: string
+    memberRole?: 'owner' | 'admin' | 'member' | null
+    isBotAdmin?: boolean
+    atMe?: boolean
+    addressedToOthers?: boolean
     canReply: boolean
-    interaction: { type: string; buttonId: string } | null
+    interaction: { type: string; buttonId: string; buttonData?: string } | null
   }
   matched: MatchRecord[]
+  denied?: Array<{ plugin: string; kind: 'command' | 'regex'; name: string }>
   errors: Array<{ plugin: string; stage: string; message: string }>
   outbox: Array<{ target: { scene: string; id: string }; message: unknown; options?: Record<string, unknown> }>
   acks: Array<{ interactionId: string; code: number }>
   recalls: string[]
   streams: Array<{ index: number; content: string; final: boolean }>
+  typing?: Array<{ userOpenid: string; seconds?: number }>
+  apiCalls?: Array<{ method: string; args?: unknown }>
+  logs?: Array<{ ts: number; level: 'debug' | 'info' | 'warn' | 'error'; scope: string; message: string; data?: unknown }>
+}
+
+export interface ApiTokenScopeMeta {
+  scope: string
+  label: string
+  description: string
+  defaultChecked: boolean
+  highRisk?: boolean
+}
+
+export interface ApiTokenSummary {
+  id: string
+  name: string
+  prefix: string
+  scopes: string[]
+  createdAt: number
+  expiresAt: number | null
+  lastUsedAt: number | null
+}
+
+export interface ApiTokensListResult {
+  ok: true
+  available: boolean
+  scopes: ApiTokenScopeMeta[]
+  tokens: ApiTokenSummary[]
+}
+
+export interface CreateApiTokenResult {
+  ok: true
+  token: string
+  record: ApiTokenSummary
 }
 
 export interface Snapshot {

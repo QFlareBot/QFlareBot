@@ -4,6 +4,8 @@
  * - 桥接令牌：限定单个插件，面板交给 iframe 里的插件页面使用
  */
 
+import type { ApiTokenSummary } from './apiTokens.js'
+
 export type TokenClaims =
   | { kind: 'session'; exp: number }
   | { kind: 'bridge'; plugin: string; exp: number }
@@ -57,10 +59,12 @@ export async function verifyToken(token: string, secret: string): Promise<TokenC
 }
 
 export interface AuthResult {
-  /** 管理密钥本身或有效会话令牌 */
+  /** 管理密钥本身或有效会话令牌（完整管理员） */
   admin: boolean
   /** 桥接令牌所属插件 */
   bridgePlugin: string | undefined
+  /** 细粒度 API 令牌（按 scopes 限权） */
+  apiToken?: ApiTokenSummary | undefined
 }
 
 const NONE: AuthResult = { admin: false, bridgePlugin: undefined }

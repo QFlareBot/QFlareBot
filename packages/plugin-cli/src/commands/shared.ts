@@ -1,0 +1,211 @@
+import { readFileSync } from 'node:fs'
+import path from 'node:path'
+import type { parseArgs } from 'node:util'
+import type { QFlareBotClient } from '../client.js'
+import type {
+  BuildOutcome,
+  CapturedLog,
+  DryRunOutboxItem,
+  StatusPluginInfo,
+  WaitForBuildResult,
+} from '../types.js'
+
+export type ParseOptionsConfig = NonNullable<NonNullable<Parameters<typeof parseArgs>[0]>['options']>
+
+export const COMMON_OPTIONS = {
+  url: { type: 'string' },
+  token: { type: 'string' },
+  'cf-access-id': { type: 'string' },
+  'cf-access-secret': { type: 'string' },
+  cwd: { type: 'string' },
+  json: { type: 'boolean' },
+  help: { type: 'boolean', short: 'h' },
+} as const satisfies ParseOptionsConfig
+
+export const COMMON_VALUE_FLAGS: readonly string[] = Object.entries(COMMON_OPTIONS)
+  .filter(([, cfg]) => cfg.type === 'string')
+  .map(([name]) => `--${name}`)
+
+export interface RemoteCommandContext {
+  client: QFlareBotClient
+  values: Record<string, string | boolean | Array<string | boolean> | undefined>
+  positionals: string[]
+  cwd: string
+  env: NodeJS.ProcessEnv
+  jsonMode: boolean
+  log: (line: string) => void
+  logErr: (line: string) => void
+  emitJson: (data: unknown) => void
+}
+
+export interface RemoteCommandDef {
+  name: string
+  options: ParseOptionsConfig
+  help: string
+  /** 默认 true；仅 /healthz 等免认证端点设为 false */
+  requireToken?: boolean
+  run: (ctx: RemoteCommandContext) => Promise<number>
+}
+
+export function isJsonObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+export function parseJsonArg(raw: string, cwd: string): unknown {
+  const text = raw.startsWith('@') ? readFileSync(path.resolve(cwd, raw.slice(1)), 'utf8') : raw
+  try {
+    return JSON.parse(text) as unknown
+  } catch (err) {
+    throw new Error(`JSON 解析失败（${raw}）：${err instanceof Error ? err.message : String(err)}`)
+  }
+}
+
+export function parseOnOff(raw: string, flag: string): boolean {
+  const v = raw.trim().toLowerCase()
+  if (v === 'on' || v === 'true' || v === '1') return true
+  if (v === 'off' || v === 'false' || v === '0') return false
+  throw new Error(`${flag} 应为 on/off 或 true/false，收到：${raw}`)
+}
+
+export function parsePositiveNumber(raw: string, flag: string): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n) || n <= 0) throw new Error(`${flag} 必须是正数，收到：${raw}`)
+  return n
+}
+
+export function parseNonNegativeInt(raw: string, flag: string): number {
+  const n = Number(raw)
+  if (!Number.isInteger(n) || n < 0) throw new Error(`${flag} 必须是非负整数，收到：${raw}`)
+  return n
+}
+
+export function parseTimeoutSeconds(values: RemoteCommandContext['values'], fallbackSec = 300): number {
+  return typeof values['timeout'] === 'string' ? parsePositiveNumber(values['timeout'], '--timeout') : fallbackSec
+}
+
+/** 从 CLI 选项与默认环境变量拼装会话/操作人公共字段，供 debug 与 tool call 共用 */
+export function extractActorFields(
+  values: RemoteCommandContext['values'],
+  env: NodeJS.ProcessEnv,
+): {
+  scene?: string
+  targetId?: string
+  userId?: string
+  memberRole?: string
+  adminOverride?: boolean
+} {
+  const target = (typeof values['target'] === 'string' && values['target']) || env['QFLAREBOT_DEBUG_TARGET']
+  const user = (typeof values['user'] === 'string' && values['user']) || env['QFLAREBOT_DEBUG_USER']
+  const adminOverride = values['no-admin'] === true ? false : values['admin'] === true ? true : undefined
+  return {
+    ...(typeof values['scene'] === 'string' ? { scene: values['scene'] } : {}),
+    ...(target ? { targetId: target } : {}),
+    ...(user ? { userId: user } : {}),
+    ...(typeof values['role'] === 'string' ? { memberRole: values['role'] } : {}),
+    ...(adminOverride !== undefined ? { adminOverride } : {}),
+  }
+}
+
+export function formatMessagePreview(msg: unknown): string {
+  return typeof msg === 'string' ? msg : JSON.stringify(msg)
+}
+
+export function printOutbox(outbox: readonly DryRunOutboxItem[], log: (line: string) => void): void {
+  for (const o of outbox) log(`  → [${o.target.scene}:${o.target.id}] ${formatMessagePreview(o.message)}`)
+}
+
+export function printLogs(logs: readonly CapturedLog[] | undefined, log: (line: string) => void): void {
+  if (!logs?.length) return
+  for (const l of logs) {
+    log(`  [${l.level}] ${l.scope}: ${l.message}${l.data !== undefined ? ` ${JSON.stringify(l.data)}` : ''}`)
+  }
+}
+
+export function printWarnings(warnings: readonly string[] | undefined, log: (line: string) => void): void {
+  for (const w of warnings ?? []) log(`  ⚠ ${w}`)
+}
+
+export function printBuildOutcome(build: BuildOutcome | undefined, log: (line: string) => void): void {
+  if (!build) return
+  if ('buildUuid' in build) log(`  构建已触发：${build.buildUuid}`)
+  else if ('skipped' in build) log(`  构建已跳过：${build.reason}`)
+  else log(`  ⚠ 触发构建失败：${build.error}`)
+}
+
+export function isBuildTriggerError(build: BuildOutcome | undefined): build is { error: string } {
+  return Boolean(build && 'error' in build)
+}
+
+export async function maybeWaitForBuild(
+  ctx: Pick<RemoteCommandContext, 'client' | 'jsonMode' | 'log'>,
+  build: BuildOutcome | undefined,
+  wait: boolean,
+  timeoutSec: number,
+): Promise<WaitForBuildResult | null> {
+  if (!wait || !build || !('buildUuid' in build)) return null
+  if (!ctx.jsonMode) ctx.log(`等待构建 ${build.buildUuid} 完成（超时 ${timeoutSec}s）…`)
+  let lastPrinted = ''
+  return ctx.client.waitForBuild(build.buildUuid, {
+    timeoutMs: timeoutSec * 1000,
+    onTick: ({ status, cfStatus, elapsedMs }) => {
+      if (ctx.jsonMode) return
+      const label = `${status}${cfStatus ? `/${cfStatus}` : ''}`
+      if (label !== lastPrinted) {
+        lastPrinted = label
+        ctx.log(`  [${Math.round(elapsedMs / 1000)}s] 状态：${label}`)
+      }
+    },
+  })
+}
+
+export function printWaitedResult(
+  waited: WaitForBuildResult,
+  successText: string,
+  log: (line: string) => void,
+  logErr: (line: string) => void,
+): number {
+  if (waited.ok) {
+    log(`${successText}${waited.commitHash ? `（commit ${waited.commitHash.slice(0, 8)}）` : ''}`)
+    if (waited.healthWarning) logErr(`⚠ ${waited.healthWarning}`)
+    return 0
+  }
+  logErr(`构建未成功：${waited.error ?? waited.status}`)
+  for (const pe of waited.pluginErrors) logErr(`  - ${pe.name}：${pe.error}`)
+  return 1
+}
+
+/** install / update / uninstall 共享的等待构建、输出与退出码收尾逻辑 */
+export async function finalizeBuildMutation<T extends { build?: BuildOutcome; warnings?: string[] }>(
+  ctx: RemoteCommandContext,
+  res: T,
+  opts: {
+    wait: boolean
+    timeoutSec: number
+    summaryLine: string
+    waitSuccessText: string
+    extraJson?: Record<string, unknown>
+  },
+): Promise<number> {
+  const waited = await maybeWaitForBuild(ctx, res.build, opts.wait, opts.timeoutSec)
+  const failed = (waited !== null && !waited.ok) || (opts.wait && isBuildTriggerError(res.build))
+  if (ctx.jsonMode) {
+    ctx.emitJson({
+      ...res,
+      ...(opts.extraJson ?? {}),
+      ...(waited ? { waited } : {}),
+    })
+    return failed ? 1 : 0
+  }
+  ctx.log(opts.summaryLine)
+  printBuildOutcome(res.build, ctx.log)
+  printWarnings(res.warnings, ctx.log)
+  if (waited) return printWaitedResult(waited, opts.waitSuccessText, ctx.log, ctx.logErr)
+  return failed ? 1 : 0
+}
+
+export async function findStatusPlugin(client: QFlareBotClient, name: string): Promise<StatusPluginInfo> {
+  const status = await client.status()
+  const found = status.plugins.find((p) => p.name === name)
+  if (!found) throw new Error(`插件不存在：${name}`)
+  return found
+}

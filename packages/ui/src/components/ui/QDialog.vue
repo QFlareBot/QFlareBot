@@ -5,10 +5,18 @@ import { useScrollLock } from '../../composables/useScrollLock.js'
 import { focusFirst, trapTab } from '../../lib/focusTrap.js'
 
 const props = withDefaults(
-  defineProps<{ open: boolean; labelledby?: string; describedby?: string; role?: 'dialog' | 'alertdialog'; size?: 'md' | 'lg' }>(),
-  { role: 'dialog', size: 'md' },
+  defineProps<{
+    open: boolean
+    labelledby?: string
+    describedby?: string
+    role?: 'dialog' | 'alertdialog'
+    size?: 'md' | 'lg'
+    /** false 时禁止点遮罩与按 Esc 关闭（用于一次性明文密钥等不可恢复弹窗） */
+    dismissible?: boolean
+  }>(),
+  { role: 'dialog', size: 'md', dismissible: true },
 )
-const emit = defineEmits<{ close: [] }>()
+const emit = defineEmits<{ close: []; afterLeave: [] }>()
 
 const panel = ref<HTMLElement | null>(null)
 let opener: HTMLElement | null = null
@@ -44,18 +52,18 @@ onBeforeUnmount(() => {
 function onKeydown(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     e.stopPropagation()
-    emit('close')
+    if (props.dismissible) emit('close')
   } else if (panel.value) trapTab(e, panel.value)
 }
 </script>
 
 <template>
   <Teleport to="body">
-    <Transition name="dialog" :duration="{ enter: 480, leave: 200 }">
+    <Transition name="dialog" :duration="{ enter: 480, leave: 200 }" @after-leave="emit('afterLeave')">
       <div
         v-if="open"
         class="fixed inset-0 z-50 grid place-items-center bg-overlay p-4 backdrop-blur-[6px]"
-        @mousedown.self="emit('close')"
+        @mousedown.self="dismissible && emit('close')"
         @keydown="onKeydown"
       >
         <div

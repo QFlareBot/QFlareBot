@@ -1,3 +1,5 @@
+import { hasAnyScope, insufficientScopeResponse } from './apiTokens.js'
+import type { AuthResult } from './auth.js'
 import { BUILD_DEFERRED, buildAfterChange } from './buildTrigger.js'
 import { error, json, readJson, readTextWithLimit } from './http.js'
 import {
@@ -21,6 +23,7 @@ import {
   listManifestPlugins,
   manifestHash,
   parseGitSource,
+  parseInstallSourceInput,
   removePendingCleanup,
   upsertManifestPlugin,
   type GitSource,
@@ -49,7 +52,7 @@ export { listManagedPlugins } from './managedPlugins.js'
 // ---------- 安装 / 升级 ----------
 
 /**
- * POST /admin/manifest/plugins  { source: "git:owner/repo@sha[#subdir]" }
+ * POST /admin/manifest/plugins  { source: "git:owner/repo@sha[#subdir]" | "owner/repo" | "https://github.com/..." }
  *
  * 可选参数，不传就是原来的行为：
  * - `dryRun: true`：只预检，不写 D1、不记账本、不构建；返回清单摘要、警告与 DO 提示，面板据此让人确认
@@ -58,13 +61,29 @@ export { listManagedPlugins } from './managedPlugins.js'
  * - `acknowledgeDurableObjects: true`：**已废弃**。安装不再拦截 DO 插件（投影器自动声明 exports），
  *   这个参数照旧接受但已不起作用，留着是为了让老面板与老脚本不改也能继续工作
  */
-export async function installManifestPlugin(request: Request, scope: RequestScope, deps: AdminDeps): Promise<Response> {
+export async function installManifestPlugin(
+  request: Request,
+  scope: RequestScope,
+  deps: AdminDeps,
+  auth?: AuthResult,
+): Promise<Response> {
   const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无法安装插件', 503)
 
   const body = await readJson<{ source?: string; acknowledgeDurableObjects?: boolean; build?: boolean; dryRun?: boolean; batchPreview?: boolean }>(request)
-  const source = body?.source?.trim()
-  if (!source) return error('需要 source，例如 git:owner/repo@a1b2c3d4e5', 400)
+  if (auth && !auth.admin && !hasAnyScope(auth.apiToken, ['plugins:write']) && body?.dryRun !== true) {
+    return insufficientScopeResponse(
+      ['plugins:write'],
+      '权限不足：安装插件需要 plugins:write 权限（plugins:read 仅支持 dryRun: true 预检）',
+    )
+  }
+
+  const rawSource = body?.source?.trim()
+  if (!rawSource) return error('需要 source，例如 git:owner/repo@a1b2c3d4e5 或 owner/repo', 400)
+
+  const resolved = await resolveInstallSource(rawSource, deps.options.fetchImpl)
+  if (!resolved.ok) return error(resolved.error, resolved.status)
+  const source = resolved.source
 
   if (body?.dryRun === true) {
     const preview = await previewInstall(source, scope, deps, body.batchPreview === true)
@@ -172,25 +191,87 @@ async function installFromSource(
   }
 }
 
+class ResolveCommitError extends Error {
+  constructor(
+    message: string,
+    readonly status: 400 | 502,
+  ) {
+    super(message)
+  }
+}
+
 /**
- * 从仓库的 commits.atom 解析默认分支最新 commit。
+ * 从仓库的 commits.atom（或指定分支/tag 的 commits/<ref>.atom）解析最新 commit。
  * 不走匿名 GitHub API：Workers 共享出口 IP，60 次/小时的限额会被打爆；atom feed 宽松且无需鉴权。
- * 私有仓库的 atom 401——只支持公开仓库。
+ * 私有仓库的 atom 401/404——只支持公开仓库。
  */
-export async function resolveLatestCommit(owner: string, repo: string, fetchImpl: typeof fetch): Promise<string> {
-  const res = await fetchImpl(`https://github.com/${owner}/${repo}/commits.atom`, {
-    redirect: 'follow',
-    signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
-  })
+export async function resolveLatestCommit(
+  owner: string,
+  repo: string,
+  fetchImpl: typeof fetch,
+  ref?: string | null,
+): Promise<string> {
+  const encodedRef = ref ? ref.split('/').map(encodeURIComponent).join('/') : null
+  const url = encodedRef
+    ? `https://github.com/${owner}/${repo}/commits/${encodedRef}.atom`
+    : `https://github.com/${owner}/${repo}/commits.atom`
+  let res: Response
+  try {
+    res = await fetchImpl(url, {
+      redirect: 'follow',
+      signal: AbortSignal.timeout(GITHUB_FETCH_TIMEOUT_MS),
+    })
+  } catch (err) {
+    throw new ResolveCommitError(
+      `拉取 ${owner}/${repo}${ref ? `@${ref}` : ''} 的 commits.atom 失败：${err instanceof Error ? err.message : String(err)}`,
+      502,
+    )
+  }
   if (!res.ok) {
     await res.body?.cancel().catch(() => {})
-    throw new Error(`拉取 ${owner}/${repo} 的 commits.atom 失败（HTTP ${res.status}）：仓库不存在，或是私有仓库（只支持公开的 GitHub 仓库）`)
+    const target = ref ? `${owner}/${repo}（分支/标签 ${ref}）` : `${owner}/${repo}`
+    throw new ResolveCommitError(
+      `拉取 ${target} 的 commits.atom 失败（HTTP ${res.status}）：仓库或分支不存在，或是私有仓库（只支持公开的 GitHub 仓库）`,
+      res.status === 404 ? 400 : 502,
+    )
   }
   const xml = await readTextWithLimit(res, GITHUB_BODY_MAX_BYTES)
   const firstEntry = /<entry>[\s\S]*?<\/entry>/.exec(xml)?.[0] ?? ''
   const sha = /commit\/([0-9a-f]{40})<\/id>/i.exec(firstEntry)?.[1]
-  if (!sha) throw new Error('commits.atom 里没有解析到 commit——仓库是空的？')
-  return sha
+  if (!sha) throw new ResolveCommitError('commits.atom 里没有解析到 commit——仓库或分支是空的？', 400)
+  return sha.toLowerCase()
+}
+
+/**
+ * 把宽松来源（GitHub URL、`owner/repo`、`git:owner/repo@latest`、`git:owner/repo@branch`）解析为钉住 SHA 的
+ * `git:<owner>/<repo>@<sha>[#<subdir>]`；已经是精确 commit SHA 时零额外网络请求。
+ */
+async function resolveInstallSource(
+  rawSource: string,
+  fetchImpl: typeof fetch,
+): Promise<{ ok: true; source: string } | { ok: false; error: string; status: number }> {
+  const parsed = parseInstallSourceInput(rawSource)
+  if (!parsed) {
+    return {
+      ok: false,
+      status: 400,
+      error: `source 格式无效：支持 git:<owner>/<repo>@<commit|latest|branch>[#<子目录>]、owner/repo 或公开 GitHub 链接（收到：${rawSource}）`,
+    }
+  }
+  if (parsed.kind === 'pinned') return { ok: true, source: parsed.source }
+  try {
+    const sha = await resolveLatestCommit(parsed.owner, parsed.repo, fetchImpl, parsed.ref)
+    return {
+      ok: true,
+      source: gitSourceAt(
+        { owner: parsed.owner, repo: parsed.repo, sha, ...(parsed.subdir ? { subdir: parsed.subdir } : {}) },
+        sha,
+      ),
+    }
+  } catch (err) {
+    if (err instanceof ResolveCommitError) return { ok: false, status: err.status, error: err.message }
+    return { ok: false, status: 502, error: err instanceof Error ? err.message : String(err) }
+  }
 }
 
 /** 同一个仓库（连同子目录）钉到另一个 commit 的 source：`git:<owner>/<repo>@<sha>[#<子目录>]` */

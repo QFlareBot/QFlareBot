@@ -2,6 +2,7 @@ import { authorizeAdminRequest, handleAdmin } from './admin.js'
 import { handleAdminLogin } from './adminLogin.js'
 import { processPendingCleanups, syncBuildLedgerOnSchedule } from './adminManifest.js'
 import { serveAsset, type AssetBundle } from './assets.js'
+import type { AuthResult } from './auth.js'
 import { cronMatches } from './cron.js'
 import { pruneSeenEvents } from './dedupe.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
@@ -98,14 +99,16 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
         }
 
         // 不依赖快照与机器人凭证的廉价拒绝全部提前，避免预检、非法方法、未鉴权或超限请求白读 KV
+        let adminAuth: AuthResult | undefined
         if (isWebhook) {
           if (request.method !== 'POST') return error('Method Not Allowed', 405)
         } else if (isAdmin) {
           if (request.method === 'POST' && pathname === resolved.adminPath + '/login') {
             return await handleAdminLogin(request, env)
           }
-          const rejected = await authorizeAdminRequest(request, env, resolved.adminPath)
-          if (rejected) return rejected
+          const authz = await authorizeAdminRequest(request, env, resolved.adminPath)
+          if (!authz.ok) return authz.response
+          adminAuth = authz.auth
         } else if (isPluginRoute) {
           const hasQueryToken = url.searchParams.has('token')
           if (request.method === 'OPTIONS') return pluginCorsPreflight(hasQueryToken)
@@ -123,7 +126,12 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
         const scope = await RequestScope.create(env, execCtx, registry, resolved, logger, url.origin)
         if (isWebhook) return await handleWebhook(request, scope, resolved, logger)
         if (isAdmin) {
-          return await handleAdmin(request, scope, { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION }, true)
+          return await handleAdmin(
+            request,
+            scope,
+            { registry, options: resolved, logger, runtimeVersion: RUNTIME_VERSION },
+            adminAuth,
+          )
         }
         return await handlePluginRoute(request, scope, registry, logger)
       } catch (err) {

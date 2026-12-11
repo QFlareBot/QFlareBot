@@ -129,6 +129,9 @@ export interface InstallRecord {
 // ---------- 源码格式 ----------
 
 const GIT_SOURCE = /^git:([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9._-]+)@([0-9a-f]{7,40})(?:#([^#\s]+))?$/
+const LOOSE_REPO_SOURCE = /^(?:git:)?([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9._-]+)(?:@([^#\s]+))?(?:#([^#\s]+))?$/
+const GITHUB_URL_SOURCE =
+  /^(?:https?:\/\/)?(?:www\.)?github\.com\/([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9._-]+)(?:\/tree(?:\/([^/]+)(\/.*)?)?)?$/i
 
 export interface GitSource {
   owner: string
@@ -137,13 +140,98 @@ export interface GitSource {
   subdir?: string
 }
 
+function isValidRepoName(name: string): boolean {
+  return name.length > 0 && name !== '.' && name !== '..' && !name.includes('/')
+}
+
+/**
+ * 校验并规范化子目录路径：拒绝查询串 `?`、片段 `#`、百分号编码 `%`、反斜杠 `\`、空白/控制字符、
+ * 以及 `.` / `..` / 空段，防止拼出畸形或越界的 raw.githubusercontent.com 路径。
+ */
+function normalizeSubdir(raw: string | undefined): string | undefined | null {
+  if (raw === undefined || raw === '') return undefined
+  if (/[?#%\\\s\x00-\x1f\x7f]/.test(raw)) return null
+  if (raw.startsWith('/')) return null
+  const trimmed = raw.replace(/\/+$/, '')
+  if (!trimmed) return undefined
+  const segments = trimmed.split('/')
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..')) return null
+  return segments.join('/')
+}
+
+function normalizeUrlSubdir(raw: string | undefined): string | undefined | null {
+  if (!raw) return undefined
+  const stripped = raw.replace(/^\/+|\/+$/g, '')
+  if (!stripped) return undefined
+  return normalizeSubdir(stripped)
+}
+
+function isValidGitRef(ref: string): boolean {
+  if (!ref || /[?#%\\\s\x00-\x1f\x7f]/.test(ref)) return false
+  if (ref.startsWith('/') || ref.endsWith('/') || ref.includes('//')) return false
+  return !ref.split('/').some((seg) => !seg || seg === '.' || seg === '..')
+}
+
 /** 解析源码来源 `git:<owner>/<repo>@<commit>[#<子目录>]`；commit 至少 7 位 hex */
 export function parseGitSource(source: string): GitSource | null {
   const m = GIT_SOURCE.exec(source.trim())
   if (!m) return null
-  const [, owner, repo, sha, subdir] = m
-  if (subdir && (subdir.startsWith('/') || subdir.includes('..'))) return null
+  const [, owner, repo, sha, rawSub] = m
+  if (!isValidRepoName(repo!)) return null
+  const subdir = normalizeSubdir(rawSub)
+  if (subdir === null) return null
   return { owner: owner!, repo: repo!, sha: sha!, ...(subdir ? { subdir } : {}) }
+}
+
+export type InstallSourceInput =
+  | { kind: 'pinned'; source: string; git: GitSource }
+  | { kind: 'resolve'; owner: string; repo: string; ref: string | null; subdir?: string }
+
+/**
+ * 解析安装端点的宽松来源：
+ * - 完整或短 SHA 的 `git:owner/repo@<7..40 hex>[#subdir]` 直接作为已钉住的来源
+ * - `git:owner/repo[@latest|<branch>][#subdir]`、`owner/repo[@latest|<branch>][#subdir]`、
+ *   GitHub 仓库 / `/tree/<branch>[/<subdir>]` 链接返回 `kind: 'resolve'`，由后端通过 commits.atom 解析为 40 位 SHA
+ */
+export function parseInstallSourceInput(raw: string): InstallSourceInput | null {
+  const s = raw.trim()
+  if (!s) return null
+
+  const loose = LOOSE_REPO_SOURCE.exec(s.replace(/\/+$/, ''))
+  if (loose) {
+    const [, owner, rawRepo, rawRef, rawSub] = loose
+    const repo = s.startsWith('git:') ? rawRepo! : rawRepo!.replace(/\.git$/i, '')
+    if (!isValidRepoName(repo)) return null
+    const subdir = normalizeSubdir(rawSub)
+    if (subdir === null) return null
+    if (rawRef && /^[0-9a-fA-F]{7,40}$/.test(rawRef)) {
+      const sha = rawRef.toLowerCase()
+      const normalized = `git:${owner!}/${repo}@${sha}${subdir ? `#${subdir}` : ''}`
+      return { kind: 'pinned', source: normalized, git: { owner: owner!, repo, sha, ...(subdir ? { subdir } : {}) } }
+    }
+    const ref = !rawRef || rawRef === 'latest' || rawRef === 'HEAD' ? null : rawRef
+    if (ref !== null && !isValidGitRef(ref)) return null
+    return { kind: 'resolve', owner: owner!, repo, ref, ...(subdir ? { subdir } : {}) }
+  }
+
+  const cleanedUrl = s.replace(/[?#].*$/, '').replace(/\/+$/, '').replace(/\.git$/i, '').replace(/\/+$/, '')
+  const gh = GITHUB_URL_SOURCE.exec(cleanedUrl)
+  if (!gh) return null
+  const [, owner, repo, rawRef, rawSub] = gh
+  if (!isValidRepoName(repo!)) return null
+  let ref: string | null = null
+  if (rawRef) {
+    try {
+      ref = decodeURIComponent(rawRef)
+    } catch {
+      return null
+    }
+    if (ref === 'HEAD') ref = null
+    else if (!isValidGitRef(ref)) return null
+  }
+  const subdir = normalizeUrlSubdir(rawSub)
+  if (subdir === null) return null
+  return { kind: 'resolve', owner: owner!, repo: repo!, ref, ...(subdir ? { subdir } : {}) }
 }
 
 /** 同一个插件仓库（owner/repo 加子目录），不看 commit：用来判断一次安装是「升级」还是「换了别家的代码」 */

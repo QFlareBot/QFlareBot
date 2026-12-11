@@ -9,10 +9,10 @@
 import { validateToolValue, type PluginToolPolicy } from '@qqbot/sdk'
 import type { AdminDeps } from './admin.js'
 import { dependentsOf, knownManifests } from './adminManifest.js'
-import { issueBridge } from './auth.js'
+import { issueBridge, type AuthResult } from './auth.js'
 import { validateConfig, withConfigDefaults } from './configSchema.js'
 import { maskSecrets, restoreSecrets } from './configSecrets.js'
-import { error, json, readJson } from './http.js'
+import { error, isPlainObject, json, readJson } from './http.js'
 import { dispatchStats } from './logs.js'
 import { listManifestPluginRecords, type ManifestPluginRecord } from './manifestStore.js'
 import { isHttpsOrigin } from './publicUrl.js'
@@ -21,12 +21,6 @@ import type { RequestScope } from './scope.js'
 import { serviceOverview } from './services.js'
 import { botFromSecrets, profileOf, readSnapshot, writeSnapshot } from './store.js'
 import type { GroupScope, PluginState, Snapshot } from './types.js'
-
-function isPlainObject(value: unknown): value is Record<string, unknown> {
-  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
-}
 
 /**
  * 校验并整理 PATCH 里的 groups：null 表示恢复所有群，返回 undefined 表示格式不对。
@@ -208,10 +202,18 @@ export async function handlePutSnapshot(request: Request, scope: RequestScope, d
   return json({ ok: true, snapshot: maskSnapshot(deps.registry, next) })
 }
 
-export async function handlePatchSnapshot(request: Request, scope: RequestScope, deps: AdminDeps): Promise<Response> {
+export async function handlePatchSnapshot(
+  request: Request,
+  scope: RequestScope,
+  deps: AdminDeps,
+  auth?: AuthResult,
+): Promise<Response> {
   const body = await readJson<Record<string, unknown>>(request)
   if (!isPlainObject(body)) return error('请求体格式错误', 400)
   const { expectedRevision, ...patch } = body
+  if (auth && !auth.admin && 'admins' in patch) {
+    return error('API 令牌无权修改 Bot 管理员名单', 403, 'admin_only')
+  }
   const current = await readSnapshot(scope.env, true)
   // 可选的乐观锁：带了 expectedRevision 且快照已被别处改过就不写，让调用方重新读了再改
   if (typeof expectedRevision === 'number' && expectedRevision !== current.revision) {

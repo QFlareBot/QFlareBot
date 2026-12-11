@@ -48,6 +48,11 @@ export class RefIndexTable {
   get size(): number {
     return this.entries.size
   }
+
+  /** 测试用：清空对照表，避免全局单例在测试用例间泄漏 */
+  clear(): void {
+    this.entries.clear()
+  }
 }
 
 function keyOf(target: SendTarget, refIndex: string): string {

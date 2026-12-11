@@ -1,0 +1,607 @@
+import { execFileSync } from 'node:child_process'
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { describe, expect, it } from 'vitest'
+import {
+  CliCommandError,
+  detectLocalGitSourceWithWarnings,
+  parseGitHubRemote,
+  QFlareBotClient,
+  RemoteApiError,
+  type InstallRecord,
+} from './client.js'
+import { extractSubcommand, hasJsonFlag, runRemoteCommand } from './remote.js'
+
+interface RecordedReq {
+  method: string
+  url: string
+  headers: Record<string, string>
+  rawBody: string | undefined
+  body: unknown
+}
+
+function mockFetch(
+  handler: (req: RecordedReq) => { status?: number; body: unknown } | Promise<{ status?: number; body: unknown }>,
+) {
+  const calls: RecordedReq[] = []
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = String(input)
+    const method = init?.method ?? 'GET'
+    const headers: Record<string, string> = {}
+    if (init?.headers && typeof init.headers === 'object') {
+      for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+        headers[k.toLowerCase()] = v
+      }
+    }
+    const rawBody = typeof init?.body === 'string' ? init.body : undefined
+    const body = rawBody ? (JSON.parse(rawBody) as unknown) : undefined
+    const rec: RecordedReq = { method, url, headers, rawBody, body }
+    calls.push(rec)
+    const out = await handler(rec)
+    return new Response(JSON.stringify(out.body), {
+      status: out.status ?? 200,
+      headers: { 'content-type': 'application/json' },
+    })
+  }
+  return { calls, fetchImpl }
+}
+
+function makeBuildRecord(overrides: Partial<InstallRecord> = {}): InstallRecord {
+  return {
+    id: 'i-1',
+    action: 'build',
+    name: null,
+    source: null,
+    manifestHash: 'h',
+    buildUuid: 'b-1',
+    cfStatus: 'success',
+    status: 'ok',
+    commitHash: 'abcdef123456',
+    error: null,
+    ts: Date.now(),
+    ...overrides,
+  }
+}
+
+function makeIO(client: QFlareBotClient, extra: { cwd?: string; env?: NodeJS.ProcessEnv } = {}) {
+  const out: string[] = []
+  const err: string[] = []
+  return {
+    out,
+    err,
+    io: {
+      client,
+      ...extra,
+      log: (line: string) => out.push(line),
+      error: (line: string) => err.push(line),
+    },
+  }
+}
+
+describe('Git 远端解析与命令行标志扫描', () => {
+  it('parseGitHubRemote 支持 SSH、HTTPS、www.github.com 并拒绝非 GitHub 远端', () => {
+    expect(parseGitHubRemote('git@github.com:QFlareBot/qflarebot-plugin-foo.git')).toEqual({
+      owner: 'QFlareBot',
+      repo: 'qflarebot-plugin-foo',
+    })
+    expect(parseGitHubRemote('https://github.com/me/my-plugin.git')).toEqual({ owner: 'me', repo: 'my-plugin' })
+    expect(parseGitHubRemote('https://www.github.com/me/my-plugin')).toEqual({ owner: 'me', repo: 'my-plugin' })
+    expect(parseGitHubRemote('https://gitlab.com/me/my-plugin.git')).toBeNull()
+  })
+
+  it('extractSubcommand 支持全局选项前置，hasJsonFlag 忽略 -- 之后及字符串选项值中的 --json', () => {
+    expect(extractSubcommand(['--url', 'https://bot.test', '--json', 'status'])).toEqual({
+      command: 'status',
+      rest: ['--url', 'https://bot.test', '--json'],
+    })
+    expect(hasJsonFlag(['status', '--json'])).toBe(true)
+    expect(hasJsonFlag(['--json', 'status'])).toBe(true)
+    expect(hasJsonFlag(['debug', '--', '--json'])).toBe(false)
+    expect(hasJsonFlag(['settings', '--deny-reply', '--json'])).toBe(false)
+  })
+})
+
+describe('QFlareBotClient 请求、错误与构建轮询', () => {
+  it('携带 Bearer 与 Cloudflare Access 头并结构化抛出 RemoteApiError', async () => {
+    const { calls, fetchImpl } = mockFetch(() => ({
+      status: 403,
+      body: { ok: false, error: '权限不足', code: 'insufficient_scope', requiredScopes: ['plugins:write'] },
+    }))
+    const client = new QFlareBotClient({
+      baseUrl: 'https://bot.example.com/',
+      token: 'qfb_test_token_123456',
+      cfAccessClientId: 'id-1',
+      cfAccessClientSecret: 'sec-1',
+      fetchImpl,
+    })
+
+    await expect(client.installPlugin('me/foo')).rejects.toMatchObject({
+      name: 'RemoteApiError',
+      status: 403,
+      code: 'insufficient_scope',
+      requiredScopes: ['plugins:write'],
+    })
+    expect(calls[0]!.url).toBe('https://bot.example.com/admin/manifest/plugins')
+    expect(calls[0]!.headers['authorization']).toBe('Bearer qfb_test_token_123456')
+    expect(calls[0]!.headers['cf-access-client-id']).toBe('id-1')
+    expect(calls[0]!.headers['cf-access-client-secret']).toBe('sec-1')
+  })
+
+  it('waitForBuild 识别 /healthz?plugins=1 的 HTTP 503 插件加载失败，并在探测网络故障时附带 healthWarning', async () => {
+    const client503 = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: mockFetch((req) => {
+        if (req.url.endsWith('/admin/builds')) {
+          return { body: { ok: true, builds: [makeBuildRecord({ buildUuid: 'b-503' })] } }
+        }
+        return {
+          status: 503,
+          body: {
+            ok: false,
+            runtime: '0.9.1',
+            projection: 'p1',
+            plugins: 2,
+            pluginErrors: [{ name: 'bad', message: 'ReferenceError: window is not defined' }],
+          },
+        }
+      }).fetchImpl,
+    })
+    const res503 = await client503.waitForBuild('b-503', { pollIntervalMs: 1, timeoutMs: 2000 })
+    expect(res503.ok).toBe(false)
+    expect(res503.pluginErrors).toEqual([{ name: 'bad', error: 'ReferenceError: window is not defined' }])
+
+    const clientNetErr = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: mockFetch((req) => {
+        if (req.url.endsWith('/admin/builds')) {
+          return { body: { ok: true, builds: [makeBuildRecord({ buildUuid: 'b-net' })] } }
+        }
+        return { status: 502, body: { ok: false, error: 'Bad Gateway' } }
+      }).fetchImpl,
+    })
+    const resNet = await clientNetErr.waitForBuild('b-net', { pollIntervalMs: 1, timeoutMs: 2000 })
+    expect(resNet.ok).toBe(true)
+    expect(resNet.healthWarning).toContain('/healthz?plugins=1')
+  })
+
+  it('waitForBuild 容忍 2 次偶发 5xx、401 立即中止、连续 3 次 syncError 快速失败并回查 buildError', async () => {
+    let poll = 0
+    const clientRetry = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: mockFetch((req) => {
+        if (req.url.endsWith('/admin/builds')) {
+          poll++
+          if (poll <= 2) return { status: 502, body: { ok: false, error: 'Bad Gateway' } }
+          return { body: { ok: true, builds: [makeBuildRecord({ buildUuid: 'b-retry', commitHash: 'deadbeef' })] } }
+        }
+        return { body: { ok: true, runtime: '0.9.1', projection: 'p1', plugins: 1, pluginErrors: [] } }
+      }).fetchImpl,
+    })
+    const okRes = await clientRetry.waitForBuild('b-retry', { pollIntervalMs: 1, timeoutMs: 2000 })
+    expect(okRes.ok).toBe(true)
+    expect(poll).toBe(3)
+
+    let authCalls = 0
+    const client401 = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_bad',
+      fetchImpl: mockFetch(() => {
+        authCalls++
+        return { status: 401, body: { ok: false, error: '未授权' } }
+      }).fetchImpl,
+    })
+    await expect(client401.waitForBuild('b-401', { pollIntervalMs: 1, timeoutMs: 2000 })).rejects.toMatchObject({ status: 401 })
+    expect(authCalls).toBe(1)
+
+    const clientSync = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: mockFetch(() => ({ body: { ok: true, builds: [], syncError: '未配置 CF_BUILDS_TOKEN' } })).fetchImpl,
+    })
+    const syncRes = await clientSync.waitForBuild('b-stuck', { pollIntervalMs: 1, timeoutMs: 5000 })
+    expect(syncRes).toMatchObject({ ok: false, status: 'failed', error: expect.stringContaining('未配置 CF_BUILDS_TOKEN') })
+
+    const clientFail = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: mockFetch((req) => {
+        if (req.url.endsWith('/admin/builds')) {
+          return {
+            body: {
+              ok: true,
+              builds: [makeBuildRecord({ buildUuid: 'b-fail', status: 'failed', cfStatus: 'failure', commitHash: null })],
+            },
+          }
+        }
+        return {
+          body: {
+            ok: true,
+            hash: 'h',
+            liveHash: null,
+            inSync: false,
+            building: false,
+            plugins: [{ name: 'broken', version: '1.0.0', source: 'git:a/b@1', state: 'not_deployed', buildError: 'esbuild syntax error', live: null }],
+            removing: [],
+          },
+        }
+      }).fetchImpl,
+    })
+    const failRes = await clientFail.waitForBuild('b-fail', { pollIntervalMs: 1, timeoutMs: 2000 })
+    expect(failRes.ok).toBe(false)
+    expect(failRes.pluginErrors).toEqual([{ name: 'broken', error: 'esbuild syntax error' }])
+  })
+})
+
+describe('插件生命周期 CLI 命令（install / update / uninstall / builds）', () => {
+  it('install --wait 端到端安装、轮询构建并通过 /healthz?plugins=1；触发构建失败返回退出码 1', async () => {
+    let buildPoll = 0
+    const { calls, fetchImpl } = mockFetch((req) => {
+      if (req.method === 'POST' && req.url.endsWith('/admin/manifest/plugins')) {
+        return {
+          body: {
+            ok: true,
+            plugin: { name: 'hello', version: '1.0.0', source: 'git:me/hello@1111111111111111111111111111111111111111' },
+            build: { buildUuid: 'b-install' },
+          },
+        }
+      }
+      if (req.method === 'GET' && req.url.endsWith('/admin/builds')) {
+        buildPoll++
+        return {
+          body: {
+            ok: true,
+            builds: [
+              makeBuildRecord({
+                buildUuid: 'b-install',
+                status: buildPoll < 2 ? 'building' : 'ok',
+                cfStatus: buildPoll < 2 ? 'running' : 'success',
+              }),
+            ],
+          },
+        }
+      }
+      if (req.method === 'GET' && req.url.endsWith('/healthz?plugins=1')) {
+        return { body: { ok: true, runtime: '0.9.1', projection: 'p1', plugins: 3, pluginErrors: [] } }
+      }
+      return { status: 404, body: { ok: false, error: 'Not Found' } }
+    })
+
+    const client = new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl })
+    // 加速轮询间隔以便单元测试瞬时完成
+    const origWait = client.waitForBuild.bind(client)
+    client.waitForBuild = (uuid, opts) => origWait(uuid, { ...opts, pollIntervalMs: 1 })
+    const { out, io } = makeIO(client)
+
+    const code = await runRemoteCommand('install', ['me/hello', '--wait'], io)
+    expect(code).toBe(0)
+    expect(calls[0]!.body).toEqual({ source: 'me/hello' })
+    expect(calls.some((c) => c.url.endsWith('/healthz?plugins=1'))).toBe(true)
+    expect(out.join('\n')).toContain('已安装 hello@1.0.0')
+    expect(out.join('\n')).toContain('构建成功并已通过健康检查')
+
+    // 触发构建即失败时，--wait --json 返回退出码 1
+    const failClient = new QFlareBotClient({
+      baseUrl: 'https://bot.test',
+      token: 'qfb_tok',
+      fetchImpl: mockFetch(() => ({
+        body: {
+          ok: true,
+          plugin: { name: 'hello', version: '1.0.0', source: 'git:me/hello@1111111' },
+          build: { error: 'Builds API 403' },
+        },
+      })).fetchImpl,
+    })
+    const { io: failIo } = makeIO(failClient)
+    expect(await runRemoteCommand('install', ['me/hello', '--wait', '--json'], failIo)).toBe(1)
+  })
+
+  it('按子命令隔离选项：拒绝 update/uninstall --dry-run 且不发送任何请求', async () => {
+    const { calls, fetchImpl } = mockFetch(() => ({ body: { ok: true } }))
+    const { io } = makeIO(new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl }))
+
+    await expect(runRemoteCommand('update', ['hello', '--dry-run'], io)).rejects.toThrow(/--dry-run/)
+    await expect(runRemoteCommand('uninstall', ['hello', '--dry-run'], io)).rejects.toThrow(/--dry-run/)
+    expect(calls).toHaveLength(0)
+  })
+
+  it('update 打印服务端 warnings；uninstall --purge --no-build 发送正确查询串；builds wait 输出 JSON', async () => {
+    const { calls, fetchImpl } = mockFetch((req) => {
+      if (req.url.endsWith('/admin/manifest/plugins/hello/update')) {
+        return {
+          body: {
+            ok: true,
+            latestSource: 'git:me/hello@2222222',
+            warnings: ['新版本申请了额外权限'],
+            build: { skipped: true, reason: '暂不构建' },
+          },
+        }
+      }
+      if (req.url.endsWith('/admin/manifest/plugins/hello?purge=true&build=false') && req.method === 'DELETE') {
+        return {
+          body: {
+            ok: true,
+            removed: { name: 'hello', version: '1.0.0', source: 'git:me/hello@1111111' },
+            build: { skipped: true, reason: '暂不构建' },
+          },
+        }
+      }
+      if (req.url.endsWith('/admin/builds')) {
+        return { body: { ok: true, builds: [makeBuildRecord({ buildUuid: 'b-wait', commitHash: 'deadbeef' })] } }
+      }
+      if (req.url.endsWith('/healthz?plugins=1')) {
+        return { body: { ok: true, runtime: '0.9.1', projection: 'p1', plugins: 1, pluginErrors: [] } }
+      }
+      return { status: 404, body: { ok: false, error: `unexpected ${req.url}` } }
+    })
+
+    const client = new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl })
+    const { out, io } = makeIO(client)
+
+    expect(await runRemoteCommand('update', ['hello'], io)).toBe(0)
+    expect(out.join('\n')).toContain('新版本申请了额外权限')
+
+    expect(await runRemoteCommand('uninstall', ['hello', '--purge', '--no-build'], io)).toBe(0)
+    expect(calls.some((c) => c.method === 'DELETE' && c.url.endsWith('/admin/manifest/plugins/hello?purge=true&build=false'))).toBe(true)
+    expect(out.join('\n')).toContain('已卸载 hello（同时清理数据）')
+
+    const { out: waitOut, io: waitIo } = makeIO(client)
+    expect(await runRemoteCommand('builds', ['wait', 'b-wait', '--timeout', '5', '--json'], waitIo)).toBe(0)
+    expect(JSON.parse(waitOut.join('\n'))).toMatchObject({ ok: true, status: 'ok', commitHash: 'deadbeef' })
+  })
+
+  it('detectLocalGitSourceWithWarnings 兼容 symlink 子目录与脏工作区/未推送提醒，且 install . 失败时保留告警', async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'qfb-cli-git-'))
+    try {
+      const repoDir = path.join(tmp, 'real-repo')
+      const subDir = path.join(repoDir, 'plugins', 'demo')
+      const linkRepo = path.join(tmp, 'link-repo')
+      mkdirSync(subDir, { recursive: true })
+      const git = (...args: string[]) =>
+        execFileSync('git', args, {
+          cwd: repoDir,
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'Tester',
+            GIT_AUTHOR_EMAIL: 't@example.com',
+            GIT_COMMITTER_NAME: 'Tester',
+            GIT_COMMITTER_EMAIL: 't@example.com',
+          },
+        })
+      git('init', '-b', 'main')
+      git('remote', 'add', 'origin', 'https://github.com/me/my-monorepo.git')
+      writeFileSync(path.join(subDir, 'manifest.json'), '{}')
+      git('add', '.')
+      git('commit', '-m', 'init')
+      const sha = git('rev-parse', 'HEAD').toString('utf8').trim()
+      writeFileSync(path.join(subDir, 'dirty.txt'), 'uncommitted')
+      symlinkSync(repoDir, linkRepo)
+
+      const linkedSub = path.join(linkRepo, 'plugins', 'demo')
+      const detected = detectLocalGitSourceWithWarnings(linkedSub)
+      expect(detected.source).toBe(`git:me/my-monorepo@${sha}#plugins/demo`)
+      expect(detected.warnings.some((w) => w.includes('未提交改动'))).toBe(true)
+      expect(detected.warnings.some((w) => w.includes('尚未出现在任何远端跟踪分支'))).toBe(true)
+
+      const client = new QFlareBotClient({
+        baseUrl: 'https://bot.test',
+        token: 'qfb_tok',
+        fetchImpl: mockFetch(() => ({ status: 400, body: { ok: false, error: 'GitHub 找不到该 commit' } })).fetchImpl,
+      })
+
+      const { err, io } = makeIO(client, { cwd: linkedSub })
+      await expect(runRemoteCommand('install', ['.'], io)).rejects.toBeInstanceOf(CliCommandError)
+      expect(err.some((l) => l.includes('尚未出现在任何远端跟踪分支'))).toBe(true)
+
+      const { io: jsonIo } = makeIO(client, { cwd: linkedSub })
+      await expect(runRemoteCommand('install', ['.', '--json'], jsonIo)).rejects.toMatchObject({
+        name: 'CliCommandError',
+        localWarnings: expect.arrayContaining([expect.stringContaining('未提交改动')]),
+        cause: expect.objectContaining({ name: 'RemoteApiError', status: 400 }),
+      })
+    } finally {
+      rmSync(tmp, { recursive: true, force: true })
+    }
+  })
+})
+
+describe('调试与运维 CLI 命令（debug / cron / tool / route / plugin / storage / settings / logs / healthz）', () => {
+  it('debug 正确构造载荷、支持环境变量默认 ID、数字 --interaction 并在 errors 非空时返回退出码 1', async () => {
+    let returnErr = false
+    const { calls, fetchImpl } = mockFetch(() => ({
+      body: {
+        ok: true,
+        durationMs: 7,
+        session: { event: 'qq.group.message', scene: 'group', targetId: 'g1', userId: 'u1' },
+        matched: [{ plugin: 'hello', kind: 'command', name: 'hi' }],
+        denied: [],
+        errors: returnErr ? [{ plugin: 'hello', stage: 'command:boom', message: 'boom' }] : [],
+        outbox: [{ target: { scene: 'group', id: 'g1' }, message: '你好！' }],
+        acks: [],
+        recalls: [],
+        streams: [],
+        apiCalls: [{ method: 'group.info' }],
+        logs: [{ ts: 1, level: 'info', scope: 'plugin:hello', message: 'handled' }],
+      },
+    }))
+
+    const client = new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl })
+    const { out, io } = makeIO(client, { env: { QFLAREBOT_DEBUG_TARGET: 'env-grp', QFLAREBOT_DEBUG_USER: 'env-usr' } })
+
+    const code1 = await runRemoteCommand(
+      'debug',
+      ['/hi', '--scene', 'group', '--target', 'g1', '--user', 'u1', '--role', 'admin', '--admin', '--no-at', '--quote', '前文', '--mention', 'u2'],
+      io,
+    )
+    expect(code1).toBe(0)
+    expect(calls[0]!.body).toEqual({
+      scene: 'group',
+      targetId: 'g1',
+      userId: 'u1',
+      memberRole: 'admin',
+      asBotAdmin: true,
+      atMe: false,
+      content: '/hi',
+      quote: { content: '前文' },
+      mentions: [{ id: 'u2' }],
+    })
+    expect(out.join('\n')).toContain('你好！')
+    expect(out.join('\n')).toContain('ctx.api 干跑拦截')
+
+    returnErr = true
+    const code2 = await runRemoteCommand('debug', ['--interaction', '13', '--button', 'b1', '--json'], io)
+    expect(code2).toBe(1)
+    expect(calls[1]!.body).toMatchObject({ targetId: 'env-grp', userId: 'env-usr', interactionType: 13, buttonId: 'b1' })
+  })
+
+  it('cron 支持 --at 与 --force，并在 prepare 失败时向 stderr 打印错误且返回退出码 1', async () => {
+    let failPrepare = false
+    const { calls, fetchImpl } = mockFetch(() => ({
+      body: failPrepare
+        ? {
+            ok: false,
+            plugin: 'hello',
+            scheduledAt: 1,
+            durationMs: 2,
+            jobs: [],
+            errors: [{ job: '', stage: 'prepare', message: 'onBoot failed' }],
+            outbox: [],
+            apiCalls: [],
+            logs: [],
+          }
+        : {
+            ok: true,
+            plugin: 'hello',
+            scheduledAt: 1700000000000,
+            durationMs: 4,
+            jobs: [{ name: 'daily', ok: true, durationMs: 4 }],
+            errors: [],
+            outbox: [],
+            apiCalls: [],
+            logs: [],
+          },
+    }))
+    const { err, io } = makeIO(new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl }))
+
+    expect(await runRemoteCommand('cron', ['hello', 'daily', '--at', '2026-12-12T08:00:00Z', '--force'], io)).toBe(0)
+    expect(calls[0]!.body).toEqual({ plugin: 'hello', job: 'daily', scheduledAt: '2026-12-12T08:00:00Z', force: true })
+
+    failPrepare = true
+    expect(await runRemoteCommand('cron', ['hello'], io)).toBe(1)
+    expect(err.join('\n')).toContain('onBoot failed')
+  })
+
+  it('tool call 与 plugin config --merge（保留 writeOnly 密钥占位符）构造正确请求体', async () => {
+    const { calls, fetchImpl } = mockFetch((req) => {
+      if (req.url.endsWith('/admin/tools/hello.sum/call')) {
+        return {
+          body: {
+            ok: true,
+            tool: { id: 'hello.sum', owner: 'hello', revision: 'r1' },
+            durationMs: 3,
+            result: { status: 'success', output: { total: 3 } },
+            outbox: [],
+            apiCalls: [],
+            logs: [],
+          },
+        }
+      }
+      if (req.url.endsWith('/admin/status')) {
+        return {
+          body: {
+            ok: true,
+            runtime: '0.9.1',
+            snapshot: { revision: 1, safeMode: false },
+            bot: null,
+            plugins: [
+              {
+                name: 'hello',
+                version: '1.0.0',
+                enabled: true,
+                priority: 0,
+                groups: null,
+                config: { apiKey: '__qflare_secret__:set', greeting: 'old' },
+                error: null,
+              },
+            ],
+          },
+        }
+      }
+      if (req.url.endsWith('/admin/plugins/hello') && req.method === 'PATCH') {
+        return { body: { ok: true, plugin: 'hello', revision: 3 } }
+      }
+      return { status: 404, body: { ok: false, error: 'Not Found' } }
+    })
+    const { io } = makeIO(new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl }))
+
+    expect(await runRemoteCommand('tool', ['call', 'hello.sum', '--input', '{"a":1,"b":2}', '--admin', '--json'], io)).toBe(0)
+    expect(calls[0]!.body).toEqual({ input: { a: 1, b: 2 }, actor: { isBotAdmin: true } })
+
+    expect(await runRemoteCommand('plugin', ['config', 'hello', '{"greeting":"new"}', '--merge', '--priority', '5'], io)).toBe(0)
+    expect(calls.find((c) => c.method === 'PATCH')?.body).toEqual({
+      config: { apiKey: '__qflare_secret__:set', greeting: 'new' },
+      priority: 5,
+    })
+  })
+
+  it('route 合并已有 query 与重复键（无双 ?）并把 JSON 字符串 --body 序列化为合法 JSON', async () => {
+    const { calls, fetchImpl } = mockFetch(() => ({ body: { ok: true } }))
+    const { out, io } = makeIO(new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl }))
+
+    expect(
+      await runRemoteCommand(
+        'route',
+        ['GET', 'hello', '/api/items?page=1', '--query', 'limit=10', '--query', 'tag=a', '--query', 'tag=b'],
+        io,
+      ),
+    ).toBe(0)
+    expect(calls[0]!.url).toBe('https://bot.test/p/hello/api/items?page=1&limit=10&tag=a&tag=b')
+    expect(out[0]).toContain('HTTP 200')
+
+    expect(await runRemoteCommand('route', ['POST', 'hello', '/api/echo', '--body', '"hello"', '--json'], io)).toBe(0)
+    expect(calls[1]!.rawBody).toBe('"hello"')
+  })
+
+  it('healthz、storage purge --all、settings 与 logs 遵循真实后端响应结构并正确格式化文本输出', async () => {
+    let orphanBatch = 0
+    const { calls, fetchImpl } = mockFetch((req) => {
+      if (req.url.endsWith('/healthz?plugins=1')) {
+        return {
+          status: 503,
+          body: { ok: false, runtime: '0.9.1', projection: 'p1', plugins: 1, pluginErrors: [{ name: 'x', message: 'boom' }] },
+        }
+      }
+      if (req.url.endsWith('/admin/storage/orphans/hello') && req.method === 'DELETE') {
+        orphanBatch++
+        return { body: { ok: true, plugin: 'hello', done: orphanBatch >= 2, kvRemaining: orphanBatch >= 2 ? 0 : 10 } }
+      }
+      if (req.url.endsWith('/admin/snapshot') && req.method === 'PATCH') {
+        return { body: { ok: true, snapshot: { revision: 9, safeMode: true } } }
+      }
+      if (req.url.includes('/admin/logs')) {
+        return { body: { ok: true, available: false, reason: 'no-token', message: '未配置 CF_LOGS_TOKEN', events: [] } }
+      }
+      return { status: 404, body: { ok: false, error: `unexpected ${req.url}` } }
+    })
+
+    const { out, err, io } = makeIO(new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'qfb_tok', fetchImpl }))
+
+    expect(await runRemoteCommand('healthz', ['--plugins'], io)).toBe(1)
+    expect(out.join('\n')).toContain('健康检查：异常')
+    expect(err.join('\n')).toContain('x：boom')
+
+    expect(await runRemoteCommand('storage', ['purge', 'hello', '--all'], io)).toBe(0)
+    expect(orphanBatch).toBe(2)
+    expect(out.join('\n')).toContain('完成：是')
+
+    expect(await runRemoteCommand('settings', ['--safe-mode', 'true'], io)).toBe(0)
+    expect(calls.find((c) => c.method === 'PATCH' && c.url.endsWith('/admin/snapshot'))?.body).toEqual({ safeMode: true })
+    expect(out.join('\n')).toContain('revision 9')
+
+    expect(await runRemoteCommand('logs', [], io)).toBe(1)
+    expect(err.join('\n')).toContain('Workers Logs 不可用：未配置 CF_LOGS_TOKEN')
+  })
+})

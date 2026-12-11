@@ -17,6 +17,7 @@ import QEmpty from '../ui/QEmpty.vue'
 import QField from '../ui/QField.vue'
 import QInput from '../ui/QInput.vue'
 import QSelect from '../ui/QSelect.vue'
+import QSwitch from '../ui/QSwitch.vue'
 import ChatMessage from './ChatMessage.vue'
 import RunDetails from './RunDetails.vue'
 
@@ -35,6 +36,8 @@ const kind = ref<'message' | 'button' | 'raw'>('message')
 const scene = ref('group')
 const targetId = ref('test-group')
 const userId = ref('test-user')
+const memberRole = ref('')
+const asBotAdmin = ref(false)
 const content = ref('/sid')
 const buttonId = ref('')
 const buttonData = ref('')
@@ -50,6 +53,13 @@ const SCENES = [
   { value: 'group', label: '群聊' },
   { value: 'c2c', label: '单聊' },
   { value: 'guild', label: '频道' },
+  { value: 'guild_dm', label: '频道私信' },
+]
+const ROLES = [
+  { value: '', label: '默认（未指定）' },
+  { value: 'member', label: '普通群成员' },
+  { value: 'admin', label: '群管理员' },
+  { value: 'owner', label: '群主' },
 ]
 const KINDS = [
   { value: 'message', label: '消息' },
@@ -66,19 +76,30 @@ const commands = computed(() =>
 )
 const sceneLabel = computed(() => SCENES.find((s) => s.value === scene.value)?.label ?? scene.value)
 
+function identityFields(): Record<string, unknown> {
+  return {
+    scene: scene.value,
+    targetId: targetId.value,
+    userId: userId.value,
+    ...(scene.value === 'group' && memberRole.value ? { memberRole: memberRole.value } : {}),
+    ...(asBotAdmin.value ? { asBotAdmin: true } : {}),
+  }
+}
+
 async function run(payload?: { kind: Turn['kind']; input: string; body: Record<string, unknown> }) {
   const active = payload ?? (() => {
+    const base = identityFields()
     if (kind.value === 'button') {
       return {
         kind: 'button' as const,
         input: `点击按键 ${buttonId.value}${buttonData.value ? `（${buttonData.value}）` : ''}`,
-        body: { scene: scene.value, targetId: targetId.value, userId: userId.value, buttonId: buttonId.value, buttonData: buttonData.value },
+        body: { ...base, buttonId: buttonId.value, buttonData: buttonData.value },
       }
     }
     if (kind.value === 'raw') {
-      return { kind: 'raw' as const, input: rawType.value, body: { scene: scene.value, targetId: targetId.value, userId: userId.value, rawType: rawType.value, content: '' } }
+      return { kind: 'raw' as const, input: rawType.value, body: { ...base, rawType: rawType.value, content: '' } }
     }
-    return { kind: 'message' as const, input: content.value, body: { scene: scene.value, targetId: targetId.value, userId: userId.value, content: content.value } }
+    return { kind: 'message' as const, input: content.value, body: { ...base, content: content.value } }
   })()
   running.value = true
   await nextTick()
@@ -119,7 +140,7 @@ function onButton(b: PreviewButton) {
   void run({
     kind: 'button',
     input: `点击按键 ${b.id}${b.data ? `（${b.data}）` : ''}`,
-    body: { scene: scene.value, targetId: targetId.value, userId: userId.value, buttonId: b.id, buttonData: b.data },
+    body: { ...identityFields(), buttonId: b.id, buttonData: b.data },
   })
 }
 function toggleDetails(at: number) {
@@ -151,6 +172,14 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
         <QField id="dbg-scene" label="场景"><QSelect id="dbg-scene" v-model="scene" :options="SCENES" /></QField>
         <QField id="dbg-target" label="目标 ID" hint="群 / 用户 openid"><QInput id="dbg-target" v-model="targetId" mono /></QField>
         <QField id="dbg-user" label="发送者 openid"><QInput id="dbg-user" v-model="userId" mono /></QField>
+        <QField v-if="scene === 'group'" id="dbg-role" label="群角色"><QSelect id="dbg-role" v-model="memberRole" :options="ROLES" /></QField>
+        <div class="flex items-center justify-between gap-3 rounded-lg border border-border px-3 py-1.5 sm:col-span-2">
+          <div class="min-w-0">
+            <p class="text-xs font-medium text-fg">模拟 Bot 管理员</p>
+            <p class="text-xs text-fg-muted">仅本次干跑生效，不改实际管理员名单</p>
+          </div>
+          <QSwitch v-model="asBotAdmin" label="模拟 Bot 管理员" />
+        </div>
       </div>
     </QCollapse>
 
@@ -159,7 +188,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
         v-if="!turns.length"
         :icon="MousePointerClick"
         title="模拟一条消息，看看机器人会怎么回"
-        description="这里是干跑：回复只记录不发给 QQ。插件自己的存储读写会真的发生。"
+        description="回复与 ctx.api 会被干跑拦截，不发给 QQ；插件自身的存储读写、Durable Object 与邮件绑定仍会真实执行。"
       >
         <QButton v-for="c in commands.slice(0, 4)" :key="c.name" size="sm" @click="quickCommand(c.name)">/{{ c.name }}</QButton>
       </QEmpty>
@@ -177,7 +206,10 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
             交互回应 code {{ a.code }}<span v-if="a.code === 5">（仅管理员）</span>
           </p>
           <p v-for="(e, i) in t.result.errors" :key="i" class="rounded-lg bg-danger-bg px-3 py-2 text-xs text-danger">{{ e.plugin }} · {{ e.stage }}：{{ e.message }}</p>
-          <p v-if="!t.result.outbox.length && !t.result.errors.length" class="text-xs text-fg-muted">没有回复（插件可能只是静默处理了这条事件）</p>
+          <p v-if="!t.result.outbox.length && !t.result.errors.length && t.result.denied?.length" class="rounded-lg bg-warning-bg px-3 py-2 text-xs text-warning">
+            命中命令但权限不足（{{ t.result.denied.map((d) => `${d.plugin}/${d.name}`).join('、') }}），已被跳过。可在右上角设置中切换群角色或开启「模拟 Bot 管理员」。
+          </p>
+          <p v-else-if="!t.result.outbox.length && !t.result.errors.length" class="text-xs text-fg-muted">没有回复（插件可能只是静默处理了这条事件）</p>
           <RunDetails :result="t.result" :open="openDetails.has(t.at)" @toggle="toggleDetails(t.at)" />
         </div>
       </template>

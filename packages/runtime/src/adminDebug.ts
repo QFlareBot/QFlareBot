@@ -2,100 +2,25 @@
  * 调试、事件记录、日志与主动发送端点：
  * - GET / DELETE /admin/events, POST /admin/live
  * - GET /admin/logs
- * - POST /admin/send, POST /admin/test-event
+ * - POST /admin/send
+ * - POST /admin/test-event       模拟事件（干跑，拦截 session 与 ctx.api，捕获插件日志与权限拒绝）
+ * - POST /admin/debug/cron       手动触发插件定时任务（干跑）
+ * - POST /admin/tools/:id/call   直接调用插件声明的工具（干跑）
  */
-import type { WebhookPayload } from '@qqbot/api'
-import type { OutgoingMessage, SendOptions, SendResult, SendTarget } from '@qqbot/sdk'
+import type { OutgoingMessage, Scene, SendTarget, ToolActor } from '@qqbot/sdk'
 import type { AdminDeps } from './admin.js'
+import { botAdminsOf } from './botAdmins.js'
+import { isEnabled, normalizedOf } from './dispatcher.js'
+import { createDryRunHarness, resolveBotAdminsOverride } from './dryRunHarness.js'
 import { clearEvents, listEvents, setLiveDebug } from './events.js'
-import { error, json, readJson } from './http.js'
+import { defaultTargetForScene, fakePayload } from './fakePayload.js'
+import { error, isPlainObject, json, readJson, readOptionalJsonObject } from './http.js'
+import { errorInfo } from './logger.js'
 import { listDispatchLogs, LogsUnavailable } from './logs.js'
 import type { RequestScope } from './scope.js'
-import type { Sender } from './session.js'
+import { profileOf } from './store.js'
 
-/** 模拟事件：捕获插件的全部出站动作而不真正调用 QQ */
-interface Outbox {
-  messages: Array<{ target: SendTarget; message: OutgoingMessage; options?: SendOptions }>
-  acks: Array<{ interactionId: string; code: number }>
-  recalls: string[]
-  streams: Array<{ index: number; content: string; final: boolean }>
-}
-
-function recordingSender(): Sender & { outbox: Outbox } {
-  const outbox: Outbox = { messages: [], acks: [], recalls: [], streams: [] }
-  const ok = (id: string): SendResult => ({ ok: true, status: 200, messageId: id, raw: null })
-  return {
-    outbox,
-    async sendMessage(target, message, options) {
-      outbox.messages.push({ target, message, ...(options ? { options } : {}) })
-      return ok(`dry-run-${outbox.messages.length}`)
-    },
-    async typing() {
-      return ok('dry-run-typing')
-    },
-    async streamChunk(_user, content, options) {
-      outbox.streams.push({ index: options.index, content, final: options.final })
-      return ok('dry-run-stream')
-    },
-    async recallMessage(_target, id) {
-      outbox.recalls.push(id)
-      return true
-    },
-    async ackInteraction(interactionId, code = 0) {
-      outbox.acks.push({ interactionId, code })
-      return true
-    },
-  }
-}
-
-/**
- * 把面板/curl 传来的简化事件包装成 QQ 原始 payload。
- * 传 `buttonId` 即构造 INTERACTION_CREATE；否则按 scene 构造消息事件。
- */
-function fakePayload(body: Record<string, unknown>): WebhookPayload {
-  const scene = (body.scene as string) ?? 'group'
-  const targetId = (body.targetId as string) ?? 'test-group'
-  const userId = (body.userId as string) ?? 'test-user'
-  const id = `test-${Date.now()}`
-  const timestamp = new Date().toISOString()
-  const extra = typeof body.raw === 'object' && body.raw ? (body.raw as object) : {}
-
-  if (typeof body.buttonId === 'string') {
-    return {
-      op: 0,
-      id: `INTERACTION_CREATE:${id}`,
-      t: 'INTERACTION_CREATE',
-      d: {
-        id,
-        type: 11,
-        scene,
-        chat_type: scene === 'group' ? 1 : scene === 'c2c' ? 2 : 0,
-        timestamp,
-        data: { type: 11, resolved: { button_id: body.buttonId, button_data: (body.buttonData as string) ?? '' } },
-        ...(scene === 'group' ? { group_openid: targetId, group_member_openid: userId } : { user_openid: userId }),
-        ...extra,
-      },
-    }
-  }
-
-  const rawType =
-    (body.rawType as string) ??
-    ({ group: 'GROUP_AT_MESSAGE_CREATE', c2c: 'C2C_MESSAGE_CREATE', guild: 'AT_MESSAGE_CREATE' }[scene] ?? 'GROUP_AT_MESSAGE_CREATE')
-  return {
-    op: 0,
-    id: `${rawType}:${id}`,
-    t: rawType,
-    d: {
-      id: `ROBOT-TEST-${id}`,
-      content: (body.content as string) ?? '',
-      timestamp,
-      author: { id: userId, member_openid: userId, user_openid: userId, username: (body.userName as string) ?? '测试用户' },
-      ...(scene === 'group' ? { group_openid: targetId } : {}),
-      ...(scene === 'guild' ? { channel_id: targetId, guild_id: (body.guildId as string) ?? 'test-guild' } : {}),
-      ...extra,
-    },
-  }
-}
+export type { CapturedLog, RecordedApiCall, TypingRecord } from './dryRunHarness.js'
 
 export async function handleListEvents(url: URL, scope: RequestScope): Promise<Response> {
   const limit = Number(url.searchParams.get('limit')) || 50
@@ -147,25 +72,269 @@ export async function handleAdminSend(request: Request, scope: RequestScope, dep
 }
 
 export async function handleTestEvent(request: Request, scope: RequestScope): Promise<Response> {
-  const body = (await readJson<Record<string, unknown>>(request)) ?? {}
-  const sender = recordingSender()
-  const { session, report } = await scope.dispatchPayload(fakePayload(body), sender)
+  const parsed = await readOptionalJsonObject(request)
+  if (!parsed.ok) return parsed.response
+  const body = parsed.body
+  const startedAt = Date.now()
+  const harness = createDryRunHarness(scope)
+  const profile = profileOf(scope.snapshot, scope.bot?.appId)
+  const payload = fakePayload(body, { botId: scope.botId, botUserId: profile?.userId ?? '' })
+
+  const userId = (typeof body.userId === 'string' && body.userId) || 'test-user'
+  const botAdminsOverride = resolveBotAdminsOverride(scope.snapshot, userId, body.asBotAdmin)
+
+  const dryRunContexts = scope.createDryRunContexts({
+    api: harness.api,
+    loggerFactory: harness.loggerFactory,
+    execCtx: harness.execCtx,
+    ...(botAdminsOverride ? { botAdminsOverride } : {}),
+  })
+  const runtimeLogger = harness.loggerFactory('runtime')
+
+  const { session, report } = await scope.dispatchPayload(payload, harness.sender, {
+    contexts: dryRunContexts,
+    logger: runtimeLogger,
+    ...(botAdminsOverride ? { botAdminsOverride } : {}),
+  })
+  await harness.flush()
+
   return json({
     ok: true,
+    durationMs: Date.now() - startedAt,
     session: {
       event: session.event,
+      rawType: session.rawType,
       scene: session.scene,
+      targetId: session.targetId,
       content: session.content,
       displayContent: session.displayContent,
       userId: session.userId,
+      memberRole: session.memberRole ?? null,
+      isBotAdmin: session.isBotAdmin,
+      atMe: session.atMe,
+      addressedToOthers: session.addressedToOthers,
       canReply: session.canReply,
-      interaction: session.interaction ? { type: session.interaction.type, buttonId: session.interaction.buttonId } : null,
+      interaction: session.interaction
+        ? {
+            type: session.interaction.type,
+            buttonId: session.interaction.buttonId,
+            buttonData: session.interaction.buttonData,
+          }
+        : null,
     },
     matched: report.matched,
+    denied: report.denied,
     errors: report.errors,
-    outbox: sender.outbox.messages,
-    acks: sender.outbox.acks,
-    recalls: sender.outbox.recalls,
-    streams: sender.outbox.streams,
+    outbox: harness.outbox.messages,
+    acks: harness.outbox.acks,
+    recalls: harness.outbox.recalls,
+    streams: harness.outbox.streams,
+    typing: harness.outbox.typing,
+    apiCalls: harness.apiCalls,
+    logs: harness.logs,
+  })
+}
+
+/** POST /admin/debug/cron —— 手动触发指定插件的定时任务（干跑，拦截 ctx.api 并捕获日志） */
+export async function handleDebugCron(request: Request, scope: RequestScope, deps: AdminDeps): Promise<Response> {
+  const parsed = await readOptionalJsonObject(request)
+  if (!parsed.ok) return parsed.response
+  const body = parsed.body
+  const pluginName = typeof body.plugin === 'string' ? body.plugin.trim() : ''
+  if (!pluginName) return error('需要指定插件名（plugin）', 400)
+
+  const plugin = deps.registry.get(pluginName)
+  if (!plugin) return error(`插件不存在：${pluginName}`, 404)
+
+  const force = body.force === true
+  if (scope.snapshot.safeMode && !force) {
+    return error('安全模式已开启，定时任务已暂停（传 force: true 可强制调试）', 503)
+  }
+  if (!isEnabled(scope.snapshot, pluginName) && !force) {
+    return error(`插件 ${pluginName} 未启用（传 force: true 可强制调试）`, 409)
+  }
+
+  let scheduledAt = Date.now()
+  if (body.scheduledAt !== undefined && body.scheduledAt !== null) {
+    if (typeof body.scheduledAt === 'number' && Number.isFinite(body.scheduledAt)) {
+      scheduledAt = body.scheduledAt
+    } else if (typeof body.scheduledAt === 'string' && body.scheduledAt.trim()) {
+      const ts = Date.parse(body.scheduledAt)
+      if (!Number.isFinite(ts)) return error('scheduledAt 不是有效的时间戳或日期字符串', 400)
+      scheduledAt = ts
+    } else {
+      return error('scheduledAt 应为毫秒时间戳或 ISO 日期字符串', 400)
+    }
+  }
+
+  const declaredJobs = plugin.manifest.cron ?? []
+  if (declaredJobs.length === 0) return error(`插件 ${pluginName} 没有声明定时任务`, 400)
+
+  const jobName = typeof body.job === 'string' ? body.job.trim() : ''
+  let selectedJobs = declaredJobs
+  if (jobName) {
+    const found = declaredJobs.find((j) => j.name === jobName)
+    if (!found) {
+      return json(
+        {
+          ok: false,
+          error: `插件 ${pluginName} 中不存在定时任务：${jobName}`,
+          availableJobs: declaredJobs.map((j) => j.name),
+        },
+        404,
+      )
+    }
+    selectedJobs = [found]
+  } else if (body.all !== true && declaredJobs.length > 1) {
+    return json(
+      {
+        ok: false,
+        error: `插件 ${pluginName} 有多个定时任务，请指定 job 或传 all: true`,
+        availableJobs: declaredJobs.map((j) => j.name),
+      },
+      400,
+    )
+  }
+
+  const startedAt = Date.now()
+  const harness = createDryRunHarness(scope)
+  const dryRunContexts = scope.createDryRunContexts({
+    api: harness.api,
+    loggerFactory: harness.loggerFactory,
+    execCtx: harness.execCtx,
+  })
+  const runtimeLogger = harness.loggerFactory('runtime')
+
+  const def = await plugin.load()
+  if (!def) return error(`插件加载失败：${plugin.error?.message ?? pluginName}`, 500)
+
+  const errors: Array<{ job: string; stage: string; message: string }> = []
+  const jobs: Array<{ name: string; ok: boolean; durationMs: number; error?: string }> = []
+
+  try {
+    await dryRunContexts.ensureReady(plugin, def, runtimeLogger, true)
+  } catch (err) {
+    await harness.flush()
+    return json({
+      ok: false,
+      plugin: pluginName,
+      scheduledAt,
+      durationMs: Date.now() - startedAt,
+      jobs,
+      errors: [{ job: '', stage: 'prepare', message: errorInfo(err).message }],
+      outbox: harness.outbox.messages,
+      apiCalls: harness.apiCalls,
+      logs: harness.logs,
+    })
+  }
+
+  const impls = normalizedOf(def).cron
+  for (const job of selectedJobs) {
+    const impl = impls.find((c) => c.name === job.name)
+    if (!impl) {
+      const msg = `清单声明了定时任务 ${job.name}，但插件实现中未找到`
+      errors.push({ job: job.name, stage: 'cron', message: msg })
+      jobs.push({ name: job.name, ok: false, durationMs: 0, error: msg })
+      continue
+    }
+    const jobStart = Date.now()
+    try {
+      const ctx = await dryRunContexts.prepare(plugin)
+      await impl.handler({ ctx, job: job.name, scheduledAt })
+      jobs.push({ name: job.name, ok: true, durationMs: Date.now() - jobStart })
+    } catch (err) {
+      const msg = errorInfo(err).message
+      errors.push({ job: job.name, stage: `cron:${job.name}`, message: msg })
+      jobs.push({ name: job.name, ok: false, durationMs: Date.now() - jobStart, error: msg })
+    }
+  }
+  await harness.flush()
+
+  return json({
+    ok: errors.length === 0,
+    plugin: pluginName,
+    scheduledAt,
+    durationMs: Date.now() - startedAt,
+    jobs,
+    errors,
+    outbox: harness.outbox.messages,
+    apiCalls: harness.apiCalls,
+    logs: harness.logs,
+  })
+}
+
+const VALID_SCENES = new Set<Scene>(['group', 'c2c', 'guild', 'guild_dm'])
+const VALID_ROLES = new Set(['owner', 'admin', 'member'])
+
+/** POST /admin/tools/:id/call —— 直接调用插件声明的工具（干跑，拦截 ctx.api 并捕获日志） */
+export async function handleCallTool(toolId: string, request: Request, scope: RequestScope): Promise<Response> {
+  const parsed = await readOptionalJsonObject(request)
+  if (!parsed.ok) return parsed.response
+  const body = parsed.body
+  const input = 'input' in body ? body.input : 'args' in body ? body.args : {}
+  const rawActor = isPlainObject(body.actor) ? body.actor : {}
+
+  const sceneRaw = typeof rawActor.scene === 'string' ? rawActor.scene : 'group'
+  if (!VALID_SCENES.has(sceneRaw as Scene)) {
+    return error('actor.scene 应为 group、c2c、guild 或 guild_dm', 400)
+  }
+  const scene = sceneRaw as Scene
+  const userId = typeof rawActor.userId === 'string' && rawActor.userId.trim() ? rawActor.userId.trim() : 'test-user'
+  const targetId =
+    typeof rawActor.targetId === 'string' && rawActor.targetId.trim()
+      ? rawActor.targetId.trim()
+      : defaultTargetForScene(scene, userId)
+  let memberRole: ToolActor['memberRole']
+  if (rawActor.memberRole !== undefined && rawActor.memberRole !== null) {
+    if (typeof rawActor.memberRole !== 'string' || !VALID_ROLES.has(rawActor.memberRole)) {
+      return error('actor.memberRole 应为 owner、admin 或 member', 400)
+    }
+    memberRole = rawActor.memberRole as ToolActor['memberRole']
+  }
+
+  const caller = typeof body.caller === 'string' && body.caller.trim() ? body.caller.trim() : undefined
+  const callId = typeof body.callId === 'string' && body.callId.trim() ? body.callId.trim() : undefined
+  let timeoutMs: number | undefined
+  if (body.timeoutMs !== undefined && body.timeoutMs !== null) {
+    if (typeof body.timeoutMs !== 'number' || !Number.isFinite(body.timeoutMs) || body.timeoutMs <= 0) {
+      return error('timeoutMs 必须是大于 0 的数字', 400)
+    }
+    timeoutMs = body.timeoutMs
+  }
+
+  const isBotAdmin =
+    typeof rawActor.isBotAdmin === 'boolean' ? rawActor.isBotAdmin : botAdminsOf(scope.snapshot).includes(userId)
+  const actor: ToolActor = { userId, scene, targetId, memberRole, isBotAdmin }
+  const botAdminsOverride = resolveBotAdminsOverride(scope.snapshot, userId, rawActor.isBotAdmin)
+
+  const startedAt = Date.now()
+  const harness = createDryRunHarness(scope)
+  const dryRunContexts = scope.createDryRunContexts({
+    api: harness.api,
+    loggerFactory: harness.loggerFactory,
+    execCtx: harness.execCtx,
+    ...(botAdminsOverride ? { botAdminsOverride } : {}),
+  })
+
+  const descriptor = (await dryRunContexts.tools.all()).find((t) => t.id === toolId)
+  if (!descriptor) return error(`工具不存在：${toolId}`, 404)
+
+  const result = await dryRunContexts.tools.invokeDirect(toolId, input, {
+    actor,
+    ...(caller ? { caller } : {}),
+    ...(callId ? { callId } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+  })
+  await harness.flush()
+
+  return json({
+    ok: true,
+    tool: { id: descriptor.id, owner: descriptor.owner, revision: descriptor.revision },
+    actor,
+    durationMs: Date.now() - startedAt,
+    result,
+    outbox: harness.outbox.messages,
+    apiCalls: harness.apiCalls,
+    logs: harness.logs,
   })
 }

@@ -17,7 +17,7 @@ export const DEPLOY_COMMAND = 'pnpm --filter @qqbot/seed run manifest:deploy'
  * 推送时不必重建机器人的路径（trigger 的 Build watch paths → Exclude）：只改文档、模板、工作流
  * 不再白占一次构建。权威定义同样在 `packages/projector/src/builds.ts`，由那边的测试断言一致。
  */
-export const BUILD_PATH_EXCLUDES = ['docs/*', 'templates/*', '.github/*', 'scripts/*', 'design-system/*', '*.md', 'LICENSE']
+export const BUILD_PATH_EXCLUDES = ['docs/*', 'templates/*', '.github/*', '.agents/*', 'scripts/*', 'design-system/*', '*.md', 'LICENSE']
 
 /** 在 trigger 已有的排除路径上补齐：API 没说 PATCH 数组是替换还是合并，按替换处理，用户自己加的不丢 */
 export function mergePathExcludes(existing) {

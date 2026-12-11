@@ -42,7 +42,7 @@ export const DEPLOY_COMMAND = 'pnpm --filter @qqbot/seed run manifest:deploy'
  * 不排除的话，只改文档也会占一次构建时长，还让人白等。一次推送里只要有一个文件不在这里，照样构建。
  * 与 BUILD_COMMAND 一样，`scripts/bootstrap/lib/builds.mjs` 里有一份副本。
  */
-export const BUILD_PATH_EXCLUDES = ['docs/*', 'templates/*', '.github/*', 'scripts/*', 'design-system/*', '*.md', 'LICENSE']
+export const BUILD_PATH_EXCLUDES = ['docs/*', 'templates/*', '.github/*', '.agents/*', 'scripts/*', 'design-system/*', '*.md', 'LICENSE']
 
 /**
  * 在 trigger 已有的排除路径上补齐 BUILD_PATH_EXCLUDES。

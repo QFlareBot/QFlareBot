@@ -71,13 +71,13 @@ npm run sync             # 把 dist/manifest.json 复制到仓库根目录（声
 npm test                 # @qqbot/sdk/testing 提供 runCommand / createMockSession / createMockContext
 ```
 
-装到机器人：面板 → 插件 → 安装插件，粘贴仓库链接，先预检（权限、命令重名、依赖与警告一次列出来），确认后安装并就地触发构建——等价于 `POST /admin/manifest/plugins` 提交 `{"source": "git:<owner>/<repo>@<完整commit>"}`（加 `"dryRun": true` 只预检不写）。构建机拉源码编译，声明清单与源码不一致会直接失败。**只支持公开的 GitHub 仓库**：安装时匿名读仓库里的 `manifest.json`，构建机也是匿名下载源码，私有仓库两步都会 404。
+装到机器人：面板 → 插件 → 安装插件，粘贴仓库链接，先预检（权限、命令重名、依赖与警告一次列出来），确认后安装并就地触发构建——等价于 `POST /admin/manifest/plugins` 提交 `{"source": "git:<owner>/<repo>@<完整commit>"}`（也支持直接传 `owner/repo`、GitHub URL 或 `@latest`，加 `"dryRun": true` 只预检不写），或者用 `qqbot-plugin install . --wait` 一键安装并等构建上线（见[调试 API 与远程 CLI](./api.md)）。构建机拉源码编译，声明清单与源码不一致会直接失败。**只支持公开的 GitHub 仓库**：安装时匿名读仓库里的 `manifest.json`，构建机也是匿名下载源码，私有仓库两步都会 404。
 
 安装记录钉在具体 commit 上——推了新代码不会自动生效。更新就是换到上游默认分支的最新提交：面板「已装插件」里点「检查全部更新」，勾选要更新的，点「更新选中」——逐个写进清单、**只触发一次构建**（API 上是每个 `POST /admin/manifest/plugins` 带 `"build": false`，最后 `POST /admin/builds`）。单个插件的 `check-update` / `update` 端点照旧可用。
 
 构建失败时线上保持上一次成功的版本，失败原因回报到面板：插件页「未上线的改动」列出所有写进了清单、却还没在线上生效的安装 / 升级 / 卸载，从没装上的可以直接卸载，升级失败的可以改回线上那一版。
 
-调试分两步：逻辑先用 `npm test` 在本地测（不需要机器人）——测试替身守线上的规矩，`ctx.db` 的 SQL 过同一套表名检查（见第 6 节），`session.reply` 超过被动回复上限同样返回失败、不记进 `replies`（默认 5 条，`createMockSession({ maxPassiveReplies })` 可调），线上会报的错本地就能看到；装上之后用面板「调试」页的事件模拟器，伪造一条消息或一次按键点击，看命中了哪个插件、回了什么。模拟器的回复只记录不发给 QQ，但插件里的存储读写和直接调 `ctx.api` 的请求是真的。
+调试分两步：逻辑先用 `npm test` 在本地测（不需要机器人）——测试替身守线上的规矩，`ctx.db` 的 SQL 过同一套表名检查（见第 6 节），`session.reply` 超过被动回复上限同样返回失败、不记进 `replies`（默认 5 条，`createMockSession({ maxPassiveReplies })` 可调），线上会报的错本地就能看到；装上之后用面板「调试」页的事件模拟器，或通过 `qqbot-plugin debug` / `cron` / `tool call` 远程干跑（见[调试 API 与远程 CLI](./api.md)），看命中了哪个插件、回了什么与执行日志。干跑会同时拦截回复和 `ctx.api` 调用，不发给 QQ，但插件里的存储读写是真的。
 
 面板插件页的「添加插件 → 插件市场」列出[插件目录](./market.md)里的插件，勾选几个一起装：逐个预检，按依赖顺序写进清单，最后只构建一次。写好了想让别人用：见[发布插件](./publish.md)，向插件目录提一个 PR。
 

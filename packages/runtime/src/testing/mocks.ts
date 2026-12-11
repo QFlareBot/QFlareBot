@@ -179,6 +179,8 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
   cleanups: Map<string, Record<string, unknown>>
   /** 退役的插件 DO 类（卸载时记录，构建时生成删除墓碑） */
   retiredDo: Map<string, Record<string, unknown>>
+  /** 细粒度 API 令牌表 rt_api_tokens */
+  apiTokens: Map<string, Record<string, unknown>>
   /** 插件表名 → 行数，喂给 purge.ts 的 sqlite_master 查询 */
   tables: Map<string, number>
   /** rt_manifest_plugins 当前有哪些列 */
@@ -192,6 +194,7 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
   const installs = new Map<string, Record<string, unknown>>()
   const cleanups = new Map<string, Record<string, unknown>>()
   const retiredDo = new Map<string, Record<string, unknown>>()
+  const apiTokens = new Map<string, Record<string, unknown>>()
   const tables = new Map<string, number>()
   const pluginColumns = new Set([...LEGACY_PLUGIN_COLUMNS, ...(options.legacy ? [] : ADDED_PLUGIN_COLUMNS)])
   const alters: string[] = []
@@ -247,6 +250,29 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
         if (sql.startsWith('DELETE FROM rt_pending_cleanups')) {
           const existed = cleanups.delete(params[0] as string)
           return { meta: { changes: existed ? 1 : 0 } }
+        }
+        if (sql.startsWith('INSERT INTO rt_api_tokens')) {
+          const [id, name, prefix, token_hash, scopes, created_at, expires_at] = params as [
+            string,
+            string,
+            string,
+            string,
+            string,
+            number,
+            number | null,
+          ]
+          apiTokens.set(id, { id, name, prefix, token_hash, scopes, created_at, expires_at, last_used_at: null })
+          return { meta: { changes: 1 } }
+        }
+        if (sql.startsWith('DELETE FROM rt_api_tokens WHERE id = ?')) {
+          const existed = apiTokens.delete(params[0] as string)
+          return { meta: { changes: existed ? 1 : 0 } }
+        }
+        if (sql.startsWith('UPDATE rt_api_tokens SET last_used_at = ? WHERE id = ?')) {
+          const [ts, id] = params as [number, string]
+          const row = apiTokens.get(id)
+          if (row) row.last_used_at = ts
+          return { meta: { changes: row ? 1 : 0 } }
         }
         if (sql.startsWith('INSERT OR REPLACE INTO rt_retired_do_classes')) {
           const [class_name, plugin, retired_at] = params as [string, string, number]
@@ -353,6 +379,10 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
         if (sql.startsWith('PRAGMA table_info(rt_manifest_plugins)')) {
           return { results: [...pluginColumns].map((name) => ({ name })) } as { results: T[] }
         }
+        if (sql.includes('FROM rt_api_tokens ORDER BY created_at DESC')) {
+          const results = [...apiTokens.values()].sort((a, b) => (b.created_at as number) - (a.created_at as number))
+          return { results } as { results: T[] }
+        }
         if (sql.includes('FROM rt_manifest_plugins ORDER')) {
           const results = [...plugins.values()].sort((a, b) => (a.name as string).localeCompare(b.name as string))
           return { results } as { results: T[] }
@@ -386,8 +416,14 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
         throw new Error(`fake D1 不支持：${sql}`)
       },
       async first<T>() {
+        if (sql === 'SELECT COUNT(*) AS n FROM rt_api_tokens') return { n: apiTokens.size } as T
         const count = COUNT_SQL_RE.exec(sql)
         if (count) return { n: tables.get(parseIdent(count[1], count[2])) ?? 0 } as T
+        if (sql.includes('FROM rt_api_tokens WHERE token_hash = ?')) {
+          const hash = params[0] as string
+          const found = [...apiTokens.values()].find((r) => r.token_hash === hash) ?? null
+          return found as T | null
+        }
         if (sql.includes("FROM rt_installs WHERE action = 'build' AND build_uuid = ?")) {
           const matches = [...installs.values()].filter((r) => r.action === 'build' && r.build_uuid === params[0])
           return (matches.sort((a, b) => (b.ts as number) - (a.ts as number))[0] ?? null) as T | null
@@ -406,6 +442,7 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
     installs,
     cleanups,
     retiredDo,
+    apiTokens,
     tables,
     pluginColumns,
     alters,
@@ -446,6 +483,7 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
     installs: Map<string, Record<string, unknown>>
     cleanups: Map<string, Record<string, unknown>>
     retiredDo: Map<string, Record<string, unknown>>
+    apiTokens: Map<string, Record<string, unknown>>
     tables: Map<string, number>
     pluginColumns: Set<string>
     alters: string[]
