@@ -403,6 +403,139 @@ describe('页面文件与认领', () => {
       fetchSpy.mockRestore()
     }
   })
+
+  it('POST /api/verify 并发乱序返回时，旧请求被 409 丢弃且不覆盖最新账户', async () => {
+    const realFetch = globalThis.fetch
+    const accounts = [
+      { id: 'acc-a', name: 'Account A' },
+      { id: 'acc-b', name: 'Account B' },
+    ]
+    let releaseAccA
+    const accAEntered = new Promise((r) => {
+      releaseAccA = r
+    })
+    let resolveAccA
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
+      if (url.endsWith('/user/tokens/verify')) return Response.json({ success: true, result: { id: 'tok-id', status: 'active' } })
+      if (url.includes('/accounts?')) return Response.json({ success: true, result: accounts })
+      if (url.includes('/accounts/acc-a/workers/scripts')) {
+        releaseAccA()
+        await new Promise((r) => {
+          resolveAccA = r
+        })
+      }
+      return Response.json({ success: true, result: [] })
+    })
+
+    try {
+      const state = createState({})
+      const routes = createRoutes({ env: {}, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
+      const { base } = await start({ state, routes })
+      const claim = await fetch(`${base}/?sid=sid123`)
+      const cookie = claim.headers.get('set-cookie').split(';')[0]
+      const postVerify = (body) =>
+        fetch(`${base}/api/verify`, {
+          method: 'POST',
+          headers: { cookie, 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+        })
+
+      const reqA = postVerify({ token: 'multi-tok', accountId: 'acc-a' })
+      await accAEntered
+      const resB = await postVerify({ token: 'multi-tok', accountId: 'acc-b' })
+      expect(resB.status).toBe(200)
+      expect(state.accountId).toBe('acc-b')
+
+      // 放行慢请求 A：应被 409 拒绝，state 仍保持 acc-b
+      resolveAccA()
+      const resA = await reqA
+      expect(resA.status).toBe(409)
+      expect(state.accountId).toBe('acc-b')
+      expect(state.token).toBe('multi-tok')
+    } finally {
+      resolveAccA?.()
+      fetchSpy.mockRestore()
+    }
+  })
+
+  it('POST /api/provision 并发进入 readBody 时仅启动一次部署，且清空 workerName 恢复不可变默认值', async () => {
+    const realFetch = globalThis.fetch
+    let cfCalls = 0
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = typeof input === 'string' ? input : input.url
+      if (!url.startsWith('https://api.cloudflare.com/')) return realFetch(input, init)
+      cfCalls++
+      return Response.json({ success: false, errors: [{ code: 1000, message: 'mock stop' }] }, { status: 400 })
+    })
+    const env = { BOOT_WORKER_NAME: 'custom-default' }
+    const state = createState(env)
+
+    try {
+      state.token = 'tok-1'
+      state.accountId = 'acc-a'
+      const routes = createRoutes({ env, state, repoRoot: '/nonexistent', builds: {}, scheduleExit: vi.fn() })
+      const { base } = await start({ state, routes })
+      const claim = await fetch(`${base}/?sid=sid123`)
+      const cookie = claim.headers.get('set-cookie').split(';')[0]
+
+      // 用自定义 workerName 并发连发两次 provision：只能有一次 200，另一次必 409；
+      // 同时验证在途 verify 的 readBody 结束后不会清空已开始部署的 state.token
+      const makeReq = (route, body) => {
+        const req = new EventEmitter()
+        req.destroy = vi.fn()
+        const res = {
+          status: 0,
+          body: '',
+          writeHead(s) {
+            this.status = s
+          },
+          end(b) {
+            this.body = b
+          },
+        }
+        const done = routes[route](req, res)
+        return { req, res, done, body: JSON.stringify(body) }
+      }
+      const p1 = makeReq('POST /api/provision', { workerName: 'mybot', adminToken: 'secret-123456' })
+      const p2 = makeReq('POST /api/provision', { workerName: 'mybot', adminToken: 'secret-123456' })
+      const vLate = makeReq('POST /api/verify', { token: 'other-tok' })
+      // 三个请求都停在 readBody 之后再依次结束
+      p1.req.emit('data', Buffer.from(p1.body))
+      p1.req.emit('end')
+      p2.req.emit('data', Buffer.from(p2.body))
+      p2.req.emit('end')
+      vLate.req.emit('data', Buffer.from(vLate.body))
+      vLate.req.emit('end')
+      await Promise.all([p1.done, p2.done, vLate.done])
+
+      expect([p1.res.status, p2.res.status].sort()).toEqual([200, 409])
+      expect(vLate.res.status).toBe(409)
+      expect(state.token).toBe('tok-1')
+      expect(state.workerName).toBe('mybot')
+      await vi.waitFor(() => expect(state.provision?.done).toBe(true))
+      expect(cfCalls).toBe(1)
+
+      // 失败后 /api/init 仍报不可变默认值 custom-default；清空 workerName 提交应恢复部署 custom-default 而非 mybot
+      const initRes = await (await fetch(`${base}/api/init`, { headers: { cookie } })).json()
+      expect(initRes.defaults.workerName).toBe('custom-default')
+
+      const retryRes = await fetch(`${base}/api/provision`, {
+        method: 'POST',
+        headers: { cookie, 'content-type': 'application/json' },
+        body: JSON.stringify({ workerName: '', adminToken: 'secret-123456' }),
+      })
+      expect(retryRes.status).toBe(200)
+      expect(state.workerName).toBe('custom-default')
+      await vi.waitFor(() => expect(state.provision?.done).toBe(true))
+    } finally {
+      if (state.provision && !state.provision.done) {
+        await vi.waitFor(() => expect(state.provision?.done).toBe(true)).catch(() => {})
+      }
+      fetchSpy.mockRestore()
+    }
+  })
 })
 
 describe('HTTP 工具（parseCookies / readBody）与本地打码', () => {

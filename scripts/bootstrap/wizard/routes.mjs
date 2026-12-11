@@ -44,13 +44,15 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
   const kvName = env.BOOT_KV_NAME?.trim() || ''
   const d1Name = env.BOOT_D1_NAME?.trim() || ''
   const defaultAccountId = state.defaultAccountId ?? (env.BOOT_ACCOUNT_ID?.trim() || null)
+  const defaultWorkerName = state.defaultWorkerName ?? (env.BOOT_WORKER_NAME?.trim() || 'qqbot')
+  let verifySeq = 0
   let completing = false
 
   return {
     'GET /api/init': (req, res) =>
       json(res, 200, {
         repo: env.REPO ?? '(本地试跑)',
-        defaults: { workerName: state.workerName, kvName, d1Name, r2Name: env.BOOT_R2_NAME?.trim() ?? '' },
+        defaults: { workerName: defaultWorkerName, kvName, d1Name, r2Name: env.BOOT_R2_NAME?.trim() ?? '' },
         setupTokenUrl: SETUP_TOKEN_URL,
         // 连接仓库的表单要照填这两条：默认的 npx wrangler deploy 在这个仓库里跑不通
         buildCommand: BUILD_COMMAND,
@@ -65,7 +67,10 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
       // 部署失败后可以换：最常见的失败就是 token 少了某项编辑权限
       const p = state.provision
       if (p && !(p.done && !p.ok)) return json(res, 409, { error: '部署已经开始，不能再换 Token' })
+      const seq = ++verifySeq
       const body = await readBody(req)
+      if (state.provision && !(state.provision.done && !state.provision.ok)) return json(res, 409, { error: '部署已经开始，不能再换 Token' })
+      if (seq !== verifySeq) return json(res, 409, { error: '已有新的 Token 验证请求' })
       const token = text(body.token)
       if (!token) return json(res, 400, { error: '请粘贴 API Token' })
       mask(token)
@@ -92,13 +97,19 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
           missing: missing.map((m) => m.key),
         })
       }
+      if (state.provision && !(state.provision.done && !state.provision.ok)) {
+        return json(res, 409, { error: '部署已经开始，不能再换 Token' })
+      }
+      if (seq !== verifySeq) {
+        return json(res, 409, { error: '已有新的 Token 验证请求' })
+      }
       Object.assign(state, { token, accountId, accounts })
       json(res, 200, { ok: true, accountId, accountName: accounts.find((a) => a.id === accountId)?.name ?? null })
     },
 
     'GET /api/existing': async (req, res) => {
       if (!state.token) return json(res, 400, { error: '先完成 Token 验证' })
-      const workerName = text(new URL(req.url, 'http://wizard').searchParams.get('workerName')) || state.workerName
+      const workerName = text(new URL(req.url, 'http://wizard').searchParams.get('workerName')) || defaultWorkerName
       json(res, 200, await describeExisting({ token: state.token, accountId: state.accountId, workerName, d1Name: d1Name || workerName }))
     },
 
@@ -107,12 +118,15 @@ export function createRoutes({ env, state, repoRoot, builds, scheduleExit }) {
       if (state.provision && !state.provision.done) return json(res, 409, { error: '部署已在进行中' })
       if (state.provision?.ok) return json(res, 409, { error: '已经部署完成' })
       const body = await readBody(req)
+      if (!state.token) return json(res, 400, { error: '先完成 Token 验证' })
+      if (state.provision && !state.provision.done) return json(res, 409, { error: '部署已在进行中' })
+      if (state.provision?.ok) return json(res, 409, { error: '已经部署完成' })
       // 先校验再开工：前端也拦，但不能只靠前端。沿用原密码时 runBootstrap 会先确认 Worker 上真的有
       const keepAdminToken = body.keepAdminToken === true
       const adminToken = keepAdminToken ? undefined : text(body.adminToken)
       const adminProblem = keepAdminToken ? null : adminTokenProblem(adminToken)
       if (adminProblem) return json(res, 400, { error: adminProblem })
-      const workerName = text(body.workerName) || state.workerName
+      const workerName = text(body.workerName) || defaultWorkerName
       const nameProblem = workerNameProblem(workerName)
       if (nameProblem) return json(res, 400, { error: nameProblem })
       mask(adminToken)

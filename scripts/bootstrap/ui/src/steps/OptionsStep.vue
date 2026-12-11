@@ -37,9 +37,9 @@ const existing = locked ? null : useExisting(checkName)
 const found = computed(() => (existing?.info.value?.exists ? existing.info.value : null))
 const allowKeep = computed(() => !!found.value?.hasAdminToken)
 
-// 查到 Worker 上已经有密码：默认沿用；用户自己选过就不再替他改
+// 查到 Worker 上已经有密码：默认沿用；用户自己选过或已开始输入新密码就不再替他改
 watch(allowKeep, (v) => {
-  if (!modeTouched.value) mode.value = v ? 'keep' : 'new'
+  if (!modeTouched.value && !password.value) mode.value = v ? 'keep' : 'new'
 })
 function chooseMode(m: PasswordMode) {
   mode.value = m
@@ -47,6 +47,7 @@ function chooseMode(m: PasswordMode) {
 }
 
 async function submit() {
+  if (busy.value) return
   error.value = ''
   const keep = allowKeep.value && mode.value === 'keep'
   if (!keep && password.value.trim().length < min) {

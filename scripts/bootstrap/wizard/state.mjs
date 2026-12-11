@@ -4,12 +4,14 @@
 
 export function createState(env) {
   const defaultAccountId = env.BOOT_ACCOUNT_ID?.trim() || null
+  const defaultWorkerName = env.BOOT_WORKER_NAME?.trim() || 'qqbot'
   return {
     token: null,
     defaultAccountId,
     accountId: defaultAccountId,
     accounts: [],
-    workerName: env.BOOT_WORKER_NAME?.trim() || 'qqbot',
+    defaultWorkerName,
+    workerName: defaultWorkerName,
     provision: null, // 见 provision.mjs 的 createProvision
     builds: null, // 检测到仓库连接后：{ tag, trigger: { uuid, branch, pathExcludes }, configured, error, buildUuid, buildStartedAt, build, buildError, apiToken }
     buildsBusy: null, // 进行中的连接检测（轮询会并发打进来）

@@ -33,6 +33,7 @@ const v = useAutoVerify((token) => w.verifyBuildsToken(token))
 const hasExisting = computed(() => !!result.value?.buildsTokenExisting)
 
 async function finish(withToken: boolean) {
+  if (busy.value) return
   if (withToken && v.status.value !== 'ok') return
   if (!withToken && !hasExisting.value) {
     const ok = await confirm({
@@ -40,7 +41,7 @@ async function finish(withToken: boolean) {
       message: '在补配之前，面板上装插件会直接失败（提示「自部署未配置」）。补法写在 run 页的 Summary 里。',
       confirmText: '跳过并完成',
     })
-    if (!ok) return
+    if (!ok || busy.value) return
   }
   error.value = ''
   busy.value = true

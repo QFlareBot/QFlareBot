@@ -27,6 +27,7 @@ const redeploy = ref(false)
 
 /** 上次提交的部署选项（含管理密码，只在内存里）：失败后「重试」原样再发；刷新后没了就回第 ② 步重填 */
 let lastOptions: ProvisionOptions | null = null
+let verifySeq = 0
 
 const emptyProgress = (): Progress => ({ started: true, steps: [], log: [], done: false, ok: false, now: Date.now() })
 
@@ -130,9 +131,10 @@ export function useWizard() {
       moveTo(step)
     },
     async verify(token: string, accountId?: string) {
+      const seq = ++verifySeq
       account.value = null
       const res = await api.verify(token, accountId)
-      account.value = { id: res.accountId, name: res.accountName }
+      if (seq === verifySeq) account.value = { id: res.accountId, name: res.accountName }
       return res
     },
     redeploy,
