@@ -221,21 +221,44 @@ describe('normalizePlugin', () => {
 
 describe('keyboard builder', async () => {
   const { button, keyboard } = await import('./keyboard.js')
-  it('生成符合平台结构的键盘', () => {
+  it('生成符合平台结构的键盘，缺省 visitedLabel 时默认回退为 label', () => {
     const kb = keyboard([[button.command('图片', '/image', { enter: true }), button.callback('确认', 'ok', { id: 'confirm', style: 4, modal: '确定？' })], [button.link('文档', 'https://bot.q.qq.com')]])
     expect(kb).toEqual({
       content: {
         rows: [
           {
             buttons: [
-              { render_data: { label: '图片' }, action: { type: 2, data: '/image', enter: true, permission: { type: 2 } } },
-              { id: 'confirm', render_data: { label: '确认', style: 4 }, action: { type: 1, data: 'ok', permission: { type: 2 }, modal: { content: '确定？' } } },
+              { render_data: { label: '图片', visited_label: '图片' }, action: { type: 2, data: '/image', enter: true, permission: { type: 2 } } },
+              { id: 'confirm', render_data: { label: '确认', visited_label: '确认', style: 4 }, action: { type: 1, data: 'ok', permission: { type: 2 }, modal: { content: '确定？' } } },
             ],
           },
-          { buttons: [{ render_data: { label: '文档' }, action: { type: 0, data: 'https://bot.q.qq.com', permission: { type: 2 } } }] },
+          { buttons: [{ render_data: { label: '文档', visited_label: '文档' }, action: { type: 0, data: 'https://bot.q.qq.com', permission: { type: 2 } } }] },
         ],
       },
     })
+  })
+
+  it('显式传入非空 visitedLabel 时原样保留', () => {
+    expect(button.callback('确认', 'ok', { visitedLabel: '已确认' }).render_data).toEqual({
+      label: '确认',
+      visited_label: '已确认',
+    })
+    expect(button.command('刷新', '/refresh', { visitedLabel: '已刷新' }).render_data).toEqual({
+      label: '刷新',
+      visited_label: '已刷新',
+    })
+    expect(button.link('文档', 'https://bot.q.qq.com', { visitedLabel: ' 已查看 ' }).render_data).toEqual({
+      label: '文档',
+      visited_label: ' 已查看 ',
+    })
+  })
+
+  it('visitedLabel 为空串、仅空白或非字符串时均回退为 label', () => {
+    expect(button.callback('确认', 'ok', { visitedLabel: '' }).render_data.visited_label).toBe('确认')
+    expect(button.command('刷新', '/refresh', { visitedLabel: '   ' }).render_data.visited_label).toBe('刷新')
+    expect(button.link('文档', 'https://bot.q.qq.com', { visitedLabel: '\t\n' }).render_data.visited_label).toBe('文档')
+    expect(button.callback('确认', 'ok', { visitedLabel: undefined as unknown as string }).render_data.visited_label).toBe('确认')
+    expect(button.callback('确认', 'ok', { visitedLabel: 123 as unknown as string }).render_data.visited_label).toBe('确认')
   })
 })
 

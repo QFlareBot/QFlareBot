@@ -44,6 +44,7 @@ export interface ButtonAction {
 export interface ButtonRenderData {
   /** ≤10 字 */
   label: string
+  /** 点击后显示的文字；QQ 客户端缺省时会显示空白，`button.*` builder 未提供非空白 `visitedLabel` 时默认回退为 `label` */
   visited_label?: string
   style?: ButtonStyle
 }
@@ -72,6 +73,7 @@ export type Keyboard = { id: string; content?: never } | { content: KeyboardCont
 
 interface ButtonOptions {
   id?: string
+  /** 点击后显示的文字；未传、空串或仅空白时默认回退为 `label`，避免 QQ 客户端点击后变空白 */
   visitedLabel?: string
   style?: ButtonStyle
   permission?: ButtonPermission
@@ -81,9 +83,9 @@ interface ButtonOptions {
 }
 
 function baseButton(label: string, action: ButtonAction, o: ButtonOptions): Button {
-  const btn: Button = { render_data: { label }, action }
+  const visitedLabel = typeof o.visitedLabel === 'string' && o.visitedLabel.trim() ? o.visitedLabel : label
+  const btn: Button = { render_data: { label, visited_label: visitedLabel }, action }
   if (o.id) btn.id = o.id
-  if (o.visitedLabel) btn.render_data.visited_label = o.visitedLabel
   if (o.style !== undefined) btn.render_data.style = o.style
   if (o.groupId) btn.group_id = o.groupId
   action.permission = o.permission ?? { type: 2 }
