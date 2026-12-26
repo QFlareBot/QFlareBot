@@ -693,6 +693,35 @@ describe('scheduled', () => {
     expect(contexts.size).toBe(1)
   })
 
+  it('并发冷启动时，另一请求的成功不会掩盖本轮钩子的失败，也不受本轮失败影响', async () => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const initialize = vi.fn().mockImplementationOnce(async () => {
+      started.resolve()
+      await release.promise
+      throw new Error('本轮启动失败')
+    })
+    const run = vi.fn()
+    const plugin = definePlugin({
+      name: 'timer',
+      hooks: { onBoot: initialize },
+      cron: { tick: { cron: '* * * * *', handler: run } },
+    })
+    const runtime = createRuntime({ plugins: [plugin] })
+    const env = createEnv()
+    const tick = () => runtime.scheduled!({ scheduledTime: Date.now() } as ScheduledController, env, createExecutionContext())
+    const first = tick()
+    await started.promise
+    await tick()
+    expect(run).toHaveBeenCalledOnce()
+    release.resolve()
+    await first
+    expect(run).toHaveBeenCalledOnce()
+    await tick()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(initialize).toHaveBeenCalledTimes(2)
+  })
+
   it('独立插件的定时任务并发执行，慢插件不会阻塞其他插件', async () => {
     const events: string[] = []
     const gate = Promise.withResolvers<void>()

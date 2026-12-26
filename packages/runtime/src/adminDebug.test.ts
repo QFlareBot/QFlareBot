@@ -1,4 +1,4 @@
-import { definePlugin, type PluginToolRegistry } from '@qqbot/sdk'
+import { definePlugin, extractManifest, type PluginToolRegistry } from '@qqbot/sdk'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { resetAuthCooldown } from './adminLogin.js'
 import { resetApiTokensSchema } from './apiTokens.js'
@@ -463,6 +463,49 @@ describe('增强模拟调试 POST /admin/test-event', () => {
 })
 
 describe('手动触发 Cron POST /admin/debug/cron', () => {
+  it('旧清单只有一个同名任务时，调试和自动调度都优先匹配相同表达式', async () => {
+    const ran: number[] = []
+    const plugin = definePlugin({
+      name: 'reports',
+      version: '1.0.0',
+      cron: [
+        { name: 'report', cron: '0 10 * * *', handler: () => void ran.push(10) },
+        { name: 'report', cron: '0 9 * * *', handler: () => void ran.push(9) },
+      ],
+    })
+    const manifest = extractManifest(plugin)
+    manifest.cron[0]!.name = 'old-name'
+    const runtime = createRuntime({ plugins: [{ manifest, load: async () => ({ default: plugin }) }] })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN })
+    const body = JSON.stringify({ plugin: 'reports', job: 'report' })
+    const res = await runtime.fetch!(adminReq('/admin/debug/cron', { method: 'POST', body }), env, createExecutionContext())
+    expect(await res.json()).toMatchObject({ ok: true })
+    await runtime.scheduled!({ scheduledTime: Date.UTC(2026, 8, 18, 9) } as ScheduledController, env, createExecutionContext())
+    expect(ran).toEqual([9, 9])
+  })
+
+  it.each(['*', 'optional'])('调试冷启动沿用定时任务的依赖解析，不让消费方进入退避（依赖 %s）', async (dep) => {
+    const source = definePlugin({
+      name: 'source',
+      hooks: { onBoot() { throw new Error('启动失败') } },
+      services: { value: () => 42 },
+    })
+    const seen: number[] = []
+    const runner = definePlugin({
+      name: 'runner',
+      depends: { value: dep },
+      hooks: { onBoot: (ctx) => void seen.push(ctx.service<number>('value')) },
+      cron: { tick: { cron: '* * * * *', handler: ({ ctx }) => void seen.push(ctx.service<number>('value')) } },
+    })
+    const runtime = createRuntime({ plugins: [source, runner] })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN })
+    const body = JSON.stringify({ plugin: 'runner' })
+    const res = await runtime.fetch!(adminReq('/admin/debug/cron', { method: 'POST', body }), env, createExecutionContext())
+    await runtime.scheduled!({ scheduledTime: Date.now() } as ScheduledController, env, createExecutionContext())
+    expect(await res.json()).toMatchObject({ ok: true })
+    expect(seen).toEqual([42, 42, 42])
+  })
+
   it('同名任务按名调试仍执行首条，all 则按声明顺序分别执行', async () => {
     const ran: string[] = []
     const plugin = definePlugin({

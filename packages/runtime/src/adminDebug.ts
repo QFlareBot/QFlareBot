@@ -213,7 +213,7 @@ export async function handleDebugCron(request: Request, scope: RequestScope, dep
   const jobs: Array<{ name: string; ok: boolean; durationMs: number; error?: string }> = []
 
   try {
-    await dryRunContexts.ensureReady(plugin, def, runtimeLogger, true)
+    await dryRunContexts.ensureReady(plugin, def, runtimeLogger, 'self')
   } catch (err) {
     await harness.flush()
     return json({

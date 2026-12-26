@@ -5,9 +5,11 @@ import type { CronSpec, NormalizedCron } from '@qqbot/sdk'
 // 语义照标准 Vixie cron，时区固定 UTC，细节见 SDK 那边的注释
 export { cronError, cronMatches } from '@qqbot/sdk/cron'
 
-/** 旧清单的顺序可能不同。唯一名称按名查，重名则按相同表达式在该名称下的出现次序匹配。 */
+/** 优先按名称和表达式匹配，重复项按出现次序取。旧清单里的唯一名称仍可按名兜底。 */
 export function cronImplementation(declared: CronSpec[], impls: NormalizedCron[], job: CronSpec): NormalizedCron | undefined {
-  if (!declared.some((c) => c !== job && c.name === job.name)) return impls.find((c) => c.name === job.name)
   const matches = (c: CronSpec) => c.name === job.name && c.cron === job.cron
+  if (!declared.some((c) => c !== job && c.name === job.name)) {
+    return impls.find(matches) ?? impls.find((c) => c.name === job.name)
+  }
   return impls.filter(matches)[declared.filter(matches).indexOf(job)]
 }

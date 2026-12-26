@@ -55,7 +55,7 @@ export async function ensureReady(
   contexts: ContextFactory,
   logger: Logger,
   strictOrOptions: boolean | PrepareOptions = false,
-): Promise<void> {
+): Promise<string | undefined> {
   const strict =
     typeof strictOrOptions === 'boolean' ? strictOrOptions : (strictOrOptions.strict ?? false)
   const prepareOptions: PrepareOptions | undefined =
@@ -65,8 +65,9 @@ export async function ensureReady(
         : undefined
       : strictOrOptions
   const { name } = plugin.manifest
-  if (!ready.has(name) && !activeFailure(name)) {
-    const error = await runHooks(plugin, def, env, contexts, logger, prepareOptions)
+  let error = activeFailure(name)
+  if (!ready.has(name) && !error) {
+    error = await runHooks(plugin, def, env, contexts, logger, prepareOptions)
     if (!error) {
       failed.delete(name)
       ready.add(name)
@@ -74,10 +75,9 @@ export async function ensureReady(
       recordFailure(name, error)
     }
   }
-  if (strict) {
-    const error = activeFailure(name)
-    if (error) throw new Error(error)
-  }
+  if (strict && error && !ready.has(name)) throw new Error(error)
+  // 另一请求可先标记 ready。本次钩子的失败只返回给本次请求，不覆盖已成功的全局状态。
+  return error
 }
 
 async function runHooks(

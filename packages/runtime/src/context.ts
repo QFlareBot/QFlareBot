@@ -124,7 +124,7 @@ export class ContextFactory {
   /** 正在解析的服务引用计数（配合环检测打破 A ↔ B 互等死锁，并避免并发 strict/non-strict 提前清除） */
   private readonly inResolve = new Map<string, number>()
   /** 本次请求内进行中的生命周期任务，避免同一提供者在单次请求内被并发重复跑 onInstall / onBoot */
-  private readonly readyTasks = new Map<string, Promise<void>>()
+  private readonly readyTasks = new Map<string, Promise<string | undefined>>()
   /** 每个 per-invocation 工具上下文关联的服务作用域（不可被插件直接访问） */
   private readonly invocationScopes = new WeakMap<PluginContext<unknown>, InvocationScope>()
   private actor?: ToolActor
@@ -362,16 +362,16 @@ export class ContextFactory {
 
   // --- 生命周期与统一服务解析引擎 ---
 
-  /** 本次请求内去重执行插件生命周期钩子，避免分发预热与按需服务解析并发重入同一提供者的 onInstall / onBoot。 */
+  /** 请求内去重执行生命周期钩子。定时任务用 self 检查自身，依赖保持旧版的宽松解析和上下文复用。 */
   async ensureReady(
     plugin: RegisteredPlugin,
     def: PluginDefinition<unknown>,
     logger: Logger,
-    strictOrOptions: boolean | PrepareOptions = false,
+    strictOrOptions: boolean | 'self' | PrepareOptions = false,
   ): Promise<void> {
     const baseOptions: PrepareOptions =
-      typeof strictOrOptions === 'boolean' ? { strict: strictOrOptions } : strictOrOptions
-    const strict = baseOptions.strict ?? false
+      typeof strictOrOptions === 'object' ? strictOrOptions : { strict: strictOrOptions === true }
+    const strict = strictOrOptions === 'self' || !!baseOptions.strict
     const snapshot = baseOptions.snapshot ?? this.options.snapshot
     const ancestors = baseOptions.ancestors
     const name = plugin.manifest.name
@@ -393,7 +393,8 @@ export class ContextFactory {
       this.readyTasks.set(name, task)
     }
     try {
-      await task
+      const failure = await task
+      if (strictOrOptions === 'self' && failure) throw new Error(failure)
     } catch (err) {
       // 并发 strict 分支抛出的已记录钩子失败对非 strict 调用方不抛；KV 读失败等未记录异常照常上抛
       if (strict || !lifecycleFailure(name)) throw err
