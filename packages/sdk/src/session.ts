@@ -152,7 +152,7 @@ export interface Interaction {
   /** 被操作的消息 id（频道按钮 / 反馈） */
   readonly messageId: string
   readonly feedback: 'LIKE' | 'UNLIKE' | undefined
-  /** 是否已向平台回应过 */
+  /** 调用 ack 后立即为 true，平台拒绝或发送失败后变为 false。请用 await ack() 的返回值判断成功。 */
   readonly acked: boolean
   /**
    * 回应平台（PUT /interactions/{id}）。按钮与菜单必须回应，否则客户端一直转圈；

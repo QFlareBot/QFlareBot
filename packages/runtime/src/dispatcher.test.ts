@@ -179,6 +179,31 @@ describe('dispatch 的容错', () => {
     expect(report.errors).toMatchObject([{ stage: 'ack' }])
   })
 
+  it('旧插件不等待 ack 时标记立即生效，分发收尾仍会等待首次回应的结果', async () => {
+    const codes: number[] = []
+    const session = buildSession({
+      op: 0, t: 'INTERACTION_CREATE', d: { id: 'i', type: 12 },
+    }, {
+      botId: 'bot', maxPassiveReplies: 5,
+      sender: {
+        sendMessage: async () => accepted(),
+        ackInteraction: async (_, code = 0) => {
+          codes.push(code)
+          await new Promise((resolve) => setTimeout(resolve, 0))
+          return false
+        },
+      },
+    })
+    const interaction = session.interaction!
+    void interaction.ack(4)
+    expect(interaction.acked).toBe(true)
+    expect(await interaction.ack(0)).toBe(false)
+    const report = await dispatch(session, makeDeps([]).deps)
+    expect(report.errors).toMatchObject([{ stage: 'ack' }])
+    expect(interaction.acked).toBe(false)
+    expect(codes).toEqual([4])
+  })
+
   it('自动 ack 被平台拒收（返回 false 不抛错）时记进 errors 并写日志', async () => {
     const { deps, logged } = makeDeps([])
     const session = createMockSession({ interaction: { type: 'button', buttonId: 'b1' } })

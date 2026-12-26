@@ -3,7 +3,7 @@
  * typing（输入中）也要带被动凭据，以前没给序号、客户端默认填 1，正好撞上第一条回复。
  */
 import type { WebhookPayload } from '@qqbot/api'
-import type { SendOptions, SendResult } from '@qqbot/sdk'
+import type { SendOptions, SendResult, SendTarget } from '@qqbot/sdk'
 import { describe, expect, it } from 'vitest'
 import { buildSession, type Sender } from './session.js'
 
@@ -31,6 +31,26 @@ const c2cMessage: WebhookPayload = {
   t: 'C2C_MESSAGE_CREATE',
   d: { id: 'm1', content: 'hi', author: { user_openid: 'U1' } },
 }
+
+it('旧 JS 插件传入空串、false 或 0 时拒绝发送，只有省略目标或传 null 才使用当前会话', async () => {
+  const sent: string[] = []
+  const session = buildSession(c2cMessage, {
+    botId: 'bot', maxPassiveReplies: 5,
+    sender: {
+      async sendMessage(to) {
+        sent.push(to.id)
+        return OK
+      },
+    },
+  })
+  for (const target of ['', false, 0]) {
+    expect((await session.send('不应发送', target as unknown as SendTarget)).ok).toBe(false)
+  }
+  expect(sent).toEqual([])
+  await session.send('省略目标')
+  await session.send('空值', null as unknown as SendTarget)
+  expect(sent).toEqual(['U1', 'U1'])
+})
 
 it('跨群发送后默认撤回最后成功发送的目标；指定 ID 仍撤回当前会话的消息', async () => {
   const recalled: string[] = []

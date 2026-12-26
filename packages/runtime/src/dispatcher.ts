@@ -566,7 +566,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
 
   // 按钮/菜单必须回应平台，否则客户端一直转圈；插件没处理就替它回应成功
   const interaction = session.interaction
-  if (interaction && (interaction.type === 'button' || interaction.type === 'menu') && !interaction.acked) {
+  if (interaction && (interaction.type === 'button' || interaction.type === 'menu')) {
     try {
       // ack 失败（平台拒收、网络错误）是返回 false 而不是抛错，只靠 catch 永远看不到
       if (!(await finishInteraction(interaction))) {

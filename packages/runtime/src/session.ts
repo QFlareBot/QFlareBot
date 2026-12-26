@@ -119,14 +119,27 @@ function eventAvatarUrl(value: unknown): string {
 // 首次回应就占用机会。分发收尾也要等到它的结果，不能在失败或尚未完成时再补发 code 0。
 const ackAttempts = new WeakMap<Interaction, Promise<boolean>>()
 
-export function finishInteraction(interaction: Interaction): Promise<boolean> {
-  return ackAttempts.get(interaction) ?? interaction.ack(0)
+export function finishInteraction(interaction: Interaction): boolean | Promise<boolean> {
+  return ackAttempts.get(interaction) ?? (interaction.acked || interaction.ack(0))
 }
 
 function buildInteraction(d: RawInteractionEvent, sender: Sender): Interaction {
   const resolved = d.data?.resolved ?? {}
   const rawType = d.type ?? d.data?.type ?? 0
   let acked = false
+
+  async function respond(code: InteractionCode) {
+    // 老插件可能在调用 ack 后立即检查此标记。等待期间保持已占用，失败后再更正。
+    acked = true
+    try {
+      acked = await sender.ackInteraction!(d.id, code)
+      return acked
+    } catch (err) {
+      acked = false
+      throw err
+    }
+  }
+
   const interaction: Interaction = {
     id: d.id,
     type: INTERACTION_TYPES[rawType] ?? 'unknown',
@@ -141,10 +154,7 @@ function buildInteraction(d: RawInteractionEvent, sender: Sender): Interaction {
     },
     ack(code = 0) {
       if (ackAttempts.has(interaction) || !sender.ackInteraction) return Promise.resolve(false)
-      const attempt = (async () => {
-        acked = await sender.ackInteraction!(d.id, code)
-        return acked
-      })()
+      const attempt = respond(code)
       ackAttempts.set(interaction, attempt)
       return attempt
     },
@@ -268,7 +278,7 @@ export function buildSession(payload: WebhookPayload, options: SessionOptions): 
     },
 
     async send(message, target) {
-      const to = target ? { scene: target.scene, id: target.id } : here
+      const to = target == null ? here : { scene: target.scene, id: target.id }
       if (to.scene === 'unknown' || !to.id) return fail('缺少发送目标')
       return track(await sender.sendMessage(to, resolveQuote(message)), to)
     },

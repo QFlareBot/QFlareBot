@@ -1,4 +1,4 @@
-import { definePlugin } from '@qqbot/sdk'
+import { definePlugin, extractManifest } from '@qqbot/sdk'
 import { getKeyPair, hexToBytes } from '@qqbot/api'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { createRuntime } from './runtime.js'
@@ -581,6 +581,25 @@ describe('scheduled', () => {
     expect(ran).toEqual(['morning', 'evening', 'archive'])
   })
 
+  it('旧清单重排后，同名同表达式任务按出现顺序各跑一次，唯一名称仍按名匹配', async () => {
+    const ran: string[] = []
+    const plugin = definePlugin({
+      name: 'reports',
+      version: '1.0.0',
+      cron: [
+        { name: 'other', cron: '0 12 * * *', handler: () => void ran.push('other') },
+        { name: 'report', cron: '0 9 * * *', handler: () => void ran.push('first') },
+        { name: 'report', cron: '0 9 * * *', handler: () => void ran.push('second') },
+      ],
+    })
+    const manifest = extractManifest(plugin)
+    manifest.cron = [...manifest.cron.slice(1), { name: 'other', cron: '0 9 * * *' }]
+    const runtime = createRuntime({ plugins: [{ manifest, load: async () => ({ default: plugin }) }] })
+    const scheduledTime = Date.UTC(2026, 8, 18, 9)
+    await runtime.scheduled!({ scheduledTime } as ScheduledController, createEnv(), createExecutionContext())
+    expect(ran).toEqual(['first', 'second', 'other'])
+  })
+
   it.each(['onInstall', 'onBoot'] as const)('%s 失败只跳过当前插件，退避后下轮调度可恢复', async (hook) => {
     const initialize = vi.fn().mockRejectedValueOnce(new Error('暂时不可用')).mockResolvedValue(undefined)
     const run = vi.fn()
@@ -634,6 +653,44 @@ describe('scheduled', () => {
       createExecutionContext(),
     )
     expect(order).toEqual(['provider:install', 'provider:boot', 'provider:factory', 'svc:called'])
+  })
+
+  it.each(['*', 'optional'])('提供者启动失败时仍可用其服务，定时任务与钩子复用上下文（依赖 %s）', async (dep) => {
+    const source = definePlugin({
+      name: 'source',
+      hooks: { onBoot() { throw new Error('启动失败') } },
+      services: { value: () => 42 },
+    })
+    const relay = definePlugin({
+      name: 'relay',
+      depends: { value: 'optional' },
+      services: { read: (ctx) => () => ctx.service<number>('value') },
+    })
+    const contexts = new Set<object>()
+    const values: number[] = []
+    const runner = definePlugin({
+      name: 'runner',
+      depends: { value: dep, read: '*' },
+      hooks: {
+        onInstall: (ctx) => void contexts.add(ctx),
+        onBoot(ctx) {
+          contexts.add(ctx)
+          values.push(ctx.service<number>('value'))
+        },
+      },
+      cron: [{
+        name: 'tick',
+        cron: '* * * * *',
+        handler({ ctx }) {
+          contexts.add(ctx)
+          values.push(ctx.service<() => number>('read')())
+        },
+      }],
+    })
+    const runtime = createRuntime({ plugins: [source, relay, runner] })
+    await runtime.scheduled!({ scheduledTime: Date.now() } as ScheduledController, createEnv(), createExecutionContext())
+    expect(values).toEqual([42, 42])
+    expect(contexts.size).toBe(1)
   })
 
   it('独立插件的定时任务并发执行，慢插件不会阻塞其他插件', async () => {

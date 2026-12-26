@@ -7,6 +7,7 @@ import { cronImplementation, cronMatches } from './cron.js'
 import { pruneSeenEvents } from './dedupe.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
 import { error, json, PayloadTooLargeError } from './http.js'
+import { lifecycleFailure } from './lifecycle.js'
 import { createLogger, errorInfo } from './logger.js'
 import { PluginRegistry } from './registry.js'
 import { handlePluginRoute, PLUGIN_ROUTE_PREFIX, pluginCorsPreflight } from './routes.js'
@@ -185,8 +186,10 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
           const def = await plugin.load()
           if (!def) return
           try {
-            // 和手动调试一致，初始化失败时跳过本轮，退避后由下次调度重试。
-            await scope.contexts.ensureReady(plugin, def, logger, true)
+            // 只检查插件自身的初始化结果，保留旧插件的依赖解析和上下文复用方式。
+            await scope.contexts.ensureReady(plugin, def, logger)
+            const failure = lifecycleFailure(name)
+            if (failure) throw new Error(failure)
           } catch (err) {
             logger.error('定时任务初始化失败', { plugin: name, ...errorInfo(err) })
             return
