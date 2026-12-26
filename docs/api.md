@@ -74,6 +74,7 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 ```
 
 - 插件只有 1 个定时任务时可省略 `job`；有多个时需指定 `job` 或传 `all: true`。
+- 同名任务按 `job` 调试时仍选第一项，`all: true` 会逐项执行。建议给各任务起不同的名称。
 - 可选传 `scheduledAt`（ISO 字符串或毫秒时间戳，默认当前时间）；**生产环境切勿传入未来的 `scheduledAt`**，以免写时间游标或调度表的插件将真实 D1 游标推到未来导致后续线上轮询暂停。
 - 安全模式开启或插件停用时默认拒绝，传 `force: true` 可强制调试。
 

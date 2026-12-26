@@ -32,6 +32,33 @@ const c2cMessage: WebhookPayload = {
   d: { id: 'm1', content: 'hi', author: { user_openid: 'U1' } },
 }
 
+it('跨群发送后默认撤回最后成功发送的目标；指定 ID 仍撤回当前会话的消息', async () => {
+  const recalled: string[] = []
+  const sender: Sender = {
+    sendMessage: async (to) => ({ ...OK, ok: to.id !== 'C', messageId: 'sent-' + to.id }),
+    recallMessage: async (to, id) => {
+      recalled.push(`${to.id}/${id}`)
+      return true
+    },
+  }
+  const session = buildSession(
+    { op: 0, t: 'GROUP_AT_MESSAGE_CREATE', d: { id: 'm', group_openid: 'A' } },
+    { botId: 'bot', sender, maxPassiveReplies: 5 },
+  )
+  await session.reply('本群')
+  class Group {
+    get scene() { return 'group' as const }
+    id = 'B'
+  }
+  const target = new Group()
+  await session.send('另一群', target)
+  target.id = 'C'
+  await session.send('发送失败', target)
+  await session.recall()
+  await session.recall('specified')
+  expect(recalled).toEqual(['B/sent-B', 'A/specified'])
+})
+
 describe('session 用户资料', () => {
   it.each(['GROUP_AT_MESSAGE_CREATE', 'GROUP_MESSAGE_CREATE'])('%s 分别读取个人昵称和群昵称，优先使用推送的头像', (t) => {
     const avatar = 'https://thirdqq.qlogo.cn/avatar/qq?size=140&token=test%2Bvalue'

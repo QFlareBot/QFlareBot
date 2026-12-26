@@ -116,11 +116,18 @@ function eventAvatarUrl(value: unknown): string {
   }
 }
 
+// 首次回应就占用机会。分发收尾也要等到它的结果，不能在失败或尚未完成时再补发 code 0。
+const ackAttempts = new WeakMap<Interaction, Promise<boolean>>()
+
+export function finishInteraction(interaction: Interaction): Promise<boolean> {
+  return ackAttempts.get(interaction) ?? interaction.ack(0)
+}
+
 function buildInteraction(d: RawInteractionEvent, sender: Sender): Interaction {
   const resolved = d.data?.resolved ?? {}
   const rawType = d.type ?? d.data?.type ?? 0
   let acked = false
-  return {
+  const interaction: Interaction = {
     id: d.id,
     type: INTERACTION_TYPES[rawType] ?? 'unknown',
     rawType,
@@ -132,12 +139,17 @@ function buildInteraction(d: RawInteractionEvent, sender: Sender): Interaction {
     get acked() {
       return acked
     },
-    async ack(code = 0) {
-      if (acked || !sender.ackInteraction) return false
-      acked = true
-      return sender.ackInteraction(d.id, code)
+    ack(code = 0) {
+      if (ackAttempts.has(interaction) || !sender.ackInteraction) return Promise.resolve(false)
+      const attempt = (async () => {
+        acked = await sender.ackInteraction!(d.id, code)
+        return acked
+      })()
+      ackAttempts.set(interaction, attempt)
+      return attempt
     },
   }
+  return interaction
 }
 
 export function buildSession(payload: WebhookPayload, options: SessionOptions): Session {
@@ -195,7 +207,7 @@ export function buildSession(payload: WebhookPayload, options: SessionOptions): 
   let seq = 0
   // 回复条数与序号分开：typing 不计条数，一个流不论多少分片只占一条。
   let replies = 0
-  let lastSent: string | undefined
+  let lastSent: { target: SendTarget; id: string } | undefined
 
   const passive = (): SendOptions | null => {
     if (scene === 'unknown' || !targetId) return null
@@ -204,8 +216,8 @@ export function buildSession(payload: WebhookPayload, options: SessionOptions): 
     return null
   }
 
-  const track = (result: SendResult): SendResult => {
-    if (result.ok && result.messageId) lastSent = result.messageId
+  const track = (result: SendResult, target = here): SendResult => {
+    if (result.ok && result.messageId) lastSent = { target, id: result.messageId }
     return result
   }
 
@@ -256,9 +268,9 @@ export function buildSession(payload: WebhookPayload, options: SessionOptions): 
     },
 
     async send(message, target) {
-      const to = target ?? here
+      const to = target ? { scene: target.scene, id: target.id } : here
       if (to.scene === 'unknown' || !to.id) return fail('缺少发送目标')
-      return track(await sender.sendMessage(to, resolveQuote(message)))
+      return track(await sender.sendMessage(to, resolveQuote(message)), to)
     },
 
     async typing(seconds = 10) {
@@ -285,9 +297,9 @@ export function buildSession(payload: WebhookPayload, options: SessionOptions): 
     },
 
     async recall(id) {
-      const target = id ?? lastSent
-      if (!target || !sender.recallMessage || scene === 'unknown') return false
-      return sender.recallMessage(here, target)
+      const message = id == null ? lastSent : { target: here, id }
+      if (!message?.id || !sender.recallMessage || message.target.scene === 'unknown') return false
+      return sender.recallMessage(message.target, message.id)
     },
   }
   return session

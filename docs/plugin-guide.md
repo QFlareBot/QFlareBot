@@ -340,7 +340,7 @@ hooks: {
       CREATE INDEX IF NOT EXISTS {notes_ts} ON {notes}(ts);
     `)
   },
-  async onBoot(ctx) { /* 每个 isolate 一次的轻量初始化 */ },
+  async onBoot(ctx) { /* 每个 isolate 的轻量初始化，允许并发重复执行 */ },
 },
 ```
 
@@ -372,9 +372,11 @@ const [, , balance] = await ctx.db.batch<{ coins: number }>([
 
 两个钩子都是**第一次用到这个插件时**才跑：一条事件只加载按清单可能命中它的插件（命令词对得上、正则或事件或按键命中，或者声明了中间件），加上它们依赖的服务提供者；HTTP 路由、定时任务同样只碰到它自己。别的插件的消息不会让你的插件被加载，所以别指望「随便来一条消息 onBoot 就跑了」——要在什么时机准备好，就在那个时机的入口里用得上它。
 
-`onInstall` / `onBoot` 跑完之前，同一个 isolate 里进来的其他请求会等它（不会趁它没跑完就进处理器），所以迁移放在 `onBoot` 里是安全的；反过来它卡住也会挡住这个插件在该 isolate 的所有请求，要快。
+**建表和迁移放在 `onInstall` 里，升级时记得改插件版本号。** 框架在 KV 里记录上次成功执行 `onInstall` 的版本。首次使用时，如果没有标记或版本不同，就会执行这个钩子。同版本只换 Git 提交不会触发已有标记的迁移。框架没有单独的 `onUpgrade` 钩子。
 
-注意：**没有 onUpgrade 钩子**——升级版本不触发任何钩子，表结构/数据迁移请在 `onBoot` 里做惰性检查（`onInstall` 的 KV 标记保证它跨部署只跑一次）。`onEnable` / `onDisable` 已在契约中但运行时尚未接入；`onUninstall` 已接入，见下。
+`onBoot` 适合做每个 isolate 的轻量初始化。冷启动时，并发请求可能各自执行 `onInstall` 和 `onBoot`，两个钩子都要能安全地重复执行。钩子报错后，本轮定时任务会跳过该插件，当前 isolate 会等 30 秒再允许重试。
+
+`onEnable` / `onDisable` 已在契约中但运行时尚未接入。`onUninstall` 已接入，见下。
 
 ### 卸载时的数据
 

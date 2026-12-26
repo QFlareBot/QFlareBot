@@ -463,6 +463,25 @@ describe('增强模拟调试 POST /admin/test-event', () => {
 })
 
 describe('手动触发 Cron POST /admin/debug/cron', () => {
+  it('同名任务按名调试仍执行首条，all 则按声明顺序分别执行', async () => {
+    const ran: string[] = []
+    const plugin = definePlugin({
+      name: 'reports',
+      cron: [
+        { name: 'report', cron: '0 9 * * *', handler: () => void ran.push('morning') },
+        { name: 'report', cron: '0 18 * * *', handler: () => void ran.push('evening') },
+      ],
+    })
+    const runtime = createRuntime({ plugins: [plugin] })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN })
+    for (const selection of [{ job: 'report' }, { all: true }]) {
+      const body = JSON.stringify({ plugin: 'reports', ...selection })
+      const res = await runtime.fetch!(adminReq('/admin/debug/cron', { method: 'POST', body }), env, createExecutionContext())
+      expect(await res.json()).toMatchObject({ ok: true })
+    }
+    expect(ran).toEqual(['morning', 'morning', 'evening'])
+  })
+
   it('多任务未指定 job 且未传 all: true 时返回 400 及可用任务列表', async () => {
     const env = createEnv({ ADMIN_TOKEN: ADMIN })
     const runtime = createRuntime({ plugins: [makeRichPlugin()] })

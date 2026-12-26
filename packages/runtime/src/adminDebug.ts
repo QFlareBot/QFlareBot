@@ -10,6 +10,7 @@
 import type { OutgoingMessage, Scene, SendTarget, ToolActor } from '@qqbot/sdk'
 import type { AdminDeps } from './admin.js'
 import { botAdminsOf } from './botAdmins.js'
+import { cronImplementation } from './cron.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
 import { createDryRunHarness, resolveBotAdminsOverride } from './dryRunHarness.js'
 import { clearEvents, listEvents, setLiveDebug } from './events.js'
@@ -230,7 +231,7 @@ export async function handleDebugCron(request: Request, scope: RequestScope, dep
 
   const impls = normalizedOf(def).cron
   for (const job of selectedJobs) {
-    const impl = impls.find((c) => c.name === job.name)
+    const impl = cronImplementation(declaredJobs, impls, job)
     if (!impl) {
       const msg = `清单声明了定时任务 ${job.name}，但插件实现中未找到`
       errors.push({ job: job.name, stage: 'cron', message: msg })

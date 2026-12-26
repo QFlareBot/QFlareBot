@@ -3,7 +3,7 @@ import { handleAdminLogin } from './adminLogin.js'
 import { processPendingCleanups, syncBuildLedgerOnSchedule } from './adminManifest.js'
 import { serveAsset, type AssetBundle } from './assets.js'
 import type { AuthResult } from './auth.js'
-import { cronMatches } from './cron.js'
+import { cronImplementation, cronMatches } from './cron.js'
 import { pruneSeenEvents } from './dedupe.js'
 import { isEnabled, normalizedOf } from './dispatcher.js'
 import { error, json, PayloadTooLargeError } from './http.js'
@@ -185,7 +185,8 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
           const def = await plugin.load()
           if (!def) return
           try {
-            await scope.contexts.ensureReady(plugin, def, logger)
+            // 和手动调试一致，初始化失败时跳过本轮，退避后由下次调度重试。
+            await scope.contexts.ensureReady(plugin, def, logger, true)
           } catch (err) {
             logger.error('定时任务初始化失败', { plugin: name, ...errorInfo(err) })
             return
@@ -193,7 +194,7 @@ export function createRuntime(options: RuntimeOptions): ExportedHandler<RuntimeE
 
           const crons = normalizedOf(def).cron
           for (const job of jobs) {
-            const impl = crons.find((c) => c.name === job.name)
+            const impl = cronImplementation(plugin.manifest.cron, crons, job)
             if (!impl) continue
             try {
               const ctx = await scope.contexts.prepare(plugin)

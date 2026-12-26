@@ -15,6 +15,7 @@ import type { ContextFactory } from './context.js'
 import { errorInfo } from './logger.js'
 import type { PluginRegistry, RegisteredPlugin } from './registry.js'
 import { providerFor } from './services.js'
+import { finishInteraction } from './session.js'
 import type { Snapshot } from './types.js'
 
 export interface DispatchDeps {
@@ -568,7 +569,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
   if (interaction && (interaction.type === 'button' || interaction.type === 'menu') && !interaction.acked) {
     try {
       // ack 失败（平台拒收、网络错误）是返回 false 而不是抛错，只靠 catch 永远看不到
-      if (!(await interaction.ack(0))) {
+      if (!(await finishInteraction(interaction))) {
         report.errors.push({ plugin: 'runtime', stage: 'ack', message: '按钮回应失败：平台未返回成功' })
         deps.logger.error('按钮回应失败', { interactionId: interaction.id, type: interaction.type })
       }

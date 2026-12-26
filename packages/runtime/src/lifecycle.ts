@@ -33,8 +33,8 @@ function recordFailure(name: string, message: string): void {
 
 /**
  * 首次触及插件时执行生命周期钩子：
- * onInstall 以 KV 标记保证**每个版本**跑一次（幂等由插件保证），onBoot 每个 isolate 一次。
- * 钩子抛错只记日志、本 isolate 不再重试；读 KV 标记失败才会让这次就绪失败，下个请求重来。
+ * onInstall 按 KV 里的版本标记判断是否需要迁移，onBoot 初始化当前 isolate，二者都可能并发执行。
+ * 钩子失败时记录日志并退避，严格模式会抛出错误。读取 KV 标记失败时直接抛出，下个请求可重试。
  *
  * ## 为什么标记要存版本
  *

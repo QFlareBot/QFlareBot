@@ -553,6 +553,49 @@ describe('scheduled', () => {
     expect(ran).toEqual(['hourly'])
   })
 
+  it('同名任务按各自的声明执行，连表达式也相同时各跑一次', async () => {
+    const ran: string[] = []
+    const plugin = definePlugin({
+      name: 'reports',
+      cron: [
+        { name: 'report', cron: '0 9 * * *', handler: () => void ran.push('morning') },
+        { name: 'report', cron: '0 18 * * *', handler: () => void ran.push('evening') },
+        { name: 'report', cron: '0 18 * * *', handler: () => void ran.push('archive') },
+      ],
+    })
+    const runtime = createRuntime({ plugins: [plugin] })
+    const env = createEnv()
+    for (const hour of [9, 18]) {
+      const scheduledTime = Date.UTC(2026, 8, 18, hour)
+      await runtime.scheduled!({ scheduledTime } as ScheduledController, env, createExecutionContext())
+    }
+    expect(ran).toEqual(['morning', 'evening', 'archive'])
+  })
+
+  it.each(['onInstall', 'onBoot'] as const)('%s 失败只跳过当前插件，退避后下轮调度可恢复', async (hook) => {
+    const initialize = vi.fn().mockRejectedValueOnce(new Error('暂时不可用')).mockResolvedValue(undefined)
+    const run = vi.fn()
+    const other = vi.fn()
+    const runtime = createRuntime({ plugins: [
+      definePlugin({ name: 'flaky', hooks: { [hook]: initialize }, cron: { tick: { cron: '* * * * *', handler: run } } }),
+      definePlugin({ name: 'other', cron: { tick: { cron: '* * * * *', handler: other } } }),
+    ] })
+    const env = createEnv()
+    const tick = () => runtime.scheduled!({ scheduledTime: Date.now() } as ScheduledController, env, createExecutionContext())
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(Date.UTC(2026, 8, 18, 9))
+    try {
+      await tick()
+      expect(run).not.toHaveBeenCalled()
+      expect(other).toHaveBeenCalledOnce()
+      clock.mockReturnValue(Date.now() + 60_000)
+      await tick()
+      expect(initialize).toHaveBeenCalledTimes(2)
+      expect(run).toHaveBeenCalledOnce()
+    } finally {
+      clock.mockRestore()
+    }
+  })
+
   it('冷启动定时任务调 ctx.service() 会先跑服务提供者的 onInstall / onBoot', async () => {
     const order: string[] = []
     const provider = definePlugin({

@@ -205,9 +205,9 @@ export type Middleware<C = unknown> = (
 ) => Awaitable<void>
 
 export interface Hooks<C = unknown> {
-  /** 每次 isolate 冷启动，只做轻量初始化 */
+  /** isolate 首次使用插件时做轻量初始化，冷启动并发请求可能重复执行 */
   onBoot?(ctx: PluginContext<C>): Awaitable<void>
-  /** 首次安装后第一次运行（建表等，需幂等） */
+  /** 首次安装或版本号变化后首次使用时执行，建表和迁移需幂等 */
   onInstall?(ctx: PluginContext<C>): Awaitable<void>
   onEnable?(ctx: PluginContext<C>): Awaitable<void>
   onDisable?(ctx: PluginContext<C>): Awaitable<void>

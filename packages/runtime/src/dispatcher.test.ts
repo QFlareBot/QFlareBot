@@ -150,6 +150,35 @@ describe('dispatch 的容错', () => {
     expect(session.acks).toEqual([0])
   })
 
+  it.each([3, 4] as const)('手动 ack 或处理器返回 code %i 被拒时记录失败，不再补发 0', async (code) => {
+    const codes: number[] = []
+    const { deps } = makeDeps([definePlugin({
+      name: 'panel',
+      buttons: {
+        b1: async ({ interaction }) => {
+          if (code === 4) return code
+          await interaction.ack(code)
+        },
+      },
+    })])
+    const session = buildSession({
+      op: 0, t: 'INTERACTION_CREATE', d: { id: 'i', type: 11, data: { resolved: { button_id: 'b1' } } },
+    }, {
+      botId: 'bot', maxPassiveReplies: 5,
+      sender: {
+        sendMessage: async () => accepted(),
+        ackInteraction: async (_, value = 0) => {
+          codes.push(value)
+          return false
+        },
+      },
+    })
+    const report = await dispatch(session, deps)
+    expect(codes).toEqual([code])
+    expect(session.interaction?.acked).toBe(false)
+    expect(report.errors).toMatchObject([{ stage: 'ack' }])
+  })
+
   it('自动 ack 被平台拒收（返回 false 不抛错）时记进 errors 并写日志', async () => {
     const { deps, logged } = makeDeps([])
     const session = createMockSession({ interaction: { type: 'button', buttonId: 'b1' } })
