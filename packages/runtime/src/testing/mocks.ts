@@ -340,11 +340,11 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
         if (sql.startsWith('UPDATE rt_installs SET status = ?, error = ? WHERE id = ?')) {
           const [status, error, id] = params as [string, string | null, string]
           const row = installs.get(id!)
-          if (row) {
-            row.status = status
-            row.error = error
-          }
-          return { meta: { changes: row ? 1 : 0 } }
+          if (!row || (sql.includes('build_uuid IS NULL') && row.build_uuid != null)) return { meta: { changes: 0 } }
+          if (sql.includes("status IN ('pending', 'building')") && row.status !== 'pending' && row.status !== 'building') return { meta: { changes: 0 } }
+          row.status = status
+          row.error = error
+          return { meta: { changes: 1 } }
         }
         if (sql.startsWith('UPDATE rt_installs SET status = ?')) {
           const [status, cf_status, commit_hash, error, build_uuid] = params as [
@@ -358,6 +358,7 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
           const keep = sql.includes('COALESCE(?, cf_status)')
           let changes = 0
           for (const row of installs.values()) {
+            if (sql.includes("status IN ('pending', 'building')") && row.status !== 'pending' && row.status !== 'building') continue
             if (row.build_uuid === build_uuid) {
               row.status = status
               row.cf_status = keep ? (cf_status ?? row.cf_status ?? null) : cf_status

@@ -10,7 +10,6 @@ import {
   listInFlightInstalls,
   listManifestPlugins,
   manifestHash,
-  markPendingBuilding,
   settlePendingInstalls,
   type InstallRecord,
 } from './manifestStore.js'
@@ -309,7 +308,6 @@ async function triggerProjectionBuild(
     }
   }
 
-  await markPendingBuilding(db, buildUuid, pendingIds)
   const install = await insertInstall(db, {
     action: 'build',
     name: null,
@@ -317,6 +315,7 @@ async function triggerProjectionBuild(
     manifestHash: hash,
     status: 'building',
     buildUuid,
+    pendingIds,
   })
   return { ok: true, buildUuid, branch: branchName, hash, install }
 }

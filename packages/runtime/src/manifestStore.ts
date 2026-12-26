@@ -393,6 +393,8 @@ export interface NewInstall {
   manifestHash: string
   status: InstallRecord['status']
   buildUuid?: string | null
+  /** 触发构建前选定的暂存记录，与 build 行同一事务写入 */
+  pendingIds?: readonly string[]
   error?: string | null
 }
 
@@ -414,13 +416,18 @@ export async function insertInstall(db: D1Database, input: NewInstall, now = Dat
     error: input.error ?? null,
     ts: now,
   }
-  await db
+  const insert = db
     .prepare(
       `INSERT INTO ${TABLE_INSTALLS} (id, action, name, source, manifest_hash, build_uuid, cf_status, status, commit_hash, error, ts)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .bind(record.id, record.action, record.name, record.source, record.manifestHash, record.buildUuid, record.cfStatus, record.status, record.commitHash, record.error, record.ts)
-    .run()
+  // 并发同步只能看见未绑定的暂存记录或完整构建，避免拿暂存时间判断新构建超时。
+  if (record.action === 'build' && record.buildUuid && input.pendingIds?.length) {
+    await db.batch([insert, ...pendingBuildingUpdates(db, record.buildUuid, input.pendingIds)])
+  } else {
+    await insert.run()
+  }
   // 顺带把超出保留条数的旧记录清掉；清理失败不影响安装本身（下次写入会再试）
   await db
     .prepare(
@@ -431,14 +438,17 @@ export async function insertInstall(db: D1Database, input: NewInstall, now = Dat
   return record
 }
 
-/** 按 id 更新一条账本记录（用于没有 build_uuid 的卡死记录收敛） */
+/** 按 id 收敛没有 build_uuid 的卡死记录，跳过同步期间已并入构建或已结束的记录 */
 export async function updateInstallById(
   db: D1Database,
   id: string,
   patch: { status: InstallRecord['status']; error?: string | null },
 ): Promise<void> {
   await ensureSchema(db)
-  await db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = ?, error = ? WHERE id = ?`).bind(patch.status, patch.error ?? null, id).run()
+  await db
+    .prepare(`UPDATE ${TABLE_INSTALLS} SET status = ?, error = ? WHERE id = ? AND build_uuid IS NULL AND ${IN_FLIGHT}`)
+    .bind(patch.status, patch.error ?? null, id)
+    .run()
 }
 
 /** D1 单条 SQL 最多 100 个绑定参数；预留固定参数后按批分块 */
@@ -454,21 +464,27 @@ const IN_CHUNK_SIZE = 80
  * 传入 `ids`（在调 Cloudflare API 之前采集的 pending id 列表）时，只并入这批记录：
  * 避免在触发构建的 HTTP 往返期间并发写入（或 `build: false` 暂存）的新记录被误绑到这次构建。
  */
-export async function markPendingBuilding(db: D1Database, buildUuid: string, ids?: readonly string[]): Promise<void> {
-  await ensureSchema(db)
+function pendingBuildingUpdates(db: D1Database, buildUuid: string, ids?: readonly string[]): D1PreparedStatement[] {
   if (ids === undefined) {
-    await db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'building', build_uuid = ? WHERE status = 'pending'`).bind(buildUuid).run()
-    return
+    return [db.prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'building', build_uuid = ? WHERE status = 'pending'`).bind(buildUuid)]
   }
-  if (ids.length === 0) return
+  const updates: D1PreparedStatement[] = []
   for (let i = 0; i < ids.length; i += IN_CHUNK_SIZE) {
     const chunk = ids.slice(i, i + IN_CHUNK_SIZE)
     const placeholders = chunk.map(() => '?').join(', ')
-    await db
-      .prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'building', build_uuid = ? WHERE status = 'pending' AND id IN (${placeholders})`)
-      .bind(buildUuid, ...chunk)
-      .run()
+    updates.push(
+      db
+        .prepare(`UPDATE ${TABLE_INSTALLS} SET status = 'building', build_uuid = ? WHERE status = 'pending' AND id IN (${placeholders})`)
+        .bind(buildUuid, ...chunk),
+    )
   }
+  return updates
+}
+
+export async function markPendingBuilding(db: D1Database, buildUuid: string, ids?: readonly string[]): Promise<void> {
+  await ensureSchema(db)
+  const updates = pendingBuildingUpdates(db, buildUuid, ids)
+  if (updates.length) await db.batch(updates)
 }
 
 /**
@@ -494,7 +510,7 @@ export async function settlePendingInstalls(db: D1Database, ids?: readonly strin
 
 /**
  * 按 build_uuid 同步状态。一条语句就更新了这次构建的全部账本记录（安装、升级、卸载与构建本身共用一个 uuid），
- * 调用方按 uuid 去重调一次即可。
+ * 调用方按 uuid 去重调一次即可。同步期间别处已写入终态时，过期结果不能覆盖它。
  *
  * 错误信息只补不盖：构建机回报的具体原因（哪个插件、为什么）先到，
  * 之后 Builds API 同步过来的只是一句「构建未成功：fail」，不能把前者冲掉。
@@ -505,14 +521,15 @@ export async function updateInstallByBuildUuid(
   db: D1Database,
   buildUuid: string,
   patch: { status: InstallRecord['status']; cfStatus?: string | null; commitHash?: string | null; error?: string | null },
-): Promise<void> {
+): Promise<boolean> {
   await ensureSchema(db)
-  await db
+  const result = await db
     .prepare(
-      `UPDATE ${TABLE_INSTALLS} SET status = ?, cf_status = COALESCE(?, cf_status), commit_hash = COALESCE(?, commit_hash), error = COALESCE(error, ?) WHERE build_uuid = ?`,
+      `UPDATE ${TABLE_INSTALLS} SET status = ?, cf_status = COALESCE(?, cf_status), commit_hash = COALESCE(?, commit_hash), error = COALESCE(error, ?) WHERE build_uuid = ? AND ${IN_FLIGHT}`,
     )
     .bind(patch.status, patch.cfStatus ?? null, patch.commitHash ?? null, patch.error ?? null, buildUuid)
     .run()
+  return result.meta.changes > 0
 }
 
 /** 构建机回报的失败原因记到这次构建的全部账本记录上（已有错误的不覆盖） */

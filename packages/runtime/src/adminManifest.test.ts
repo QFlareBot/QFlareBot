@@ -507,7 +507,7 @@ describe('自部署触发与状态同步', () => {
     const { builds } = (await (await call('/admin/builds', { headers: { authorization: `Bearer ${ADMIN}` } })).json()) as {
       builds: Array<{ action: string; buildUuid: string | null }>
     }
-    // 安装那条被 markPendingBuilding 并进了这次构建，不会留一条永远 pending 的孤儿
+    // 安装那条并进了这次构建，不会留一条永远 pending 的孤儿
     expect(builds.map((b) => b.action).sort()).toEqual(['build', 'install'])
     expect(builds.every((b) => b.buildUuid === 'build-9')).toBe(true)
   })
@@ -2219,6 +2219,7 @@ describe('构建账本状态竞态防护', () => {
     const call = (path: string, init: RequestInit = {}) =>
       runtime.fetch!(new Request(`${BASE}${path}`, init), env, createExecutionContext())
 
+    const batch = vi.spyOn(db, 'batch')
     const first = install(call, { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' })
     await triggerEntered.promise
     try {
@@ -2230,10 +2231,76 @@ describe('构建账本状态竞态防护', () => {
     const firstOut = await first
     expect(firstOut.res.status).toBe(200)
 
+    // 绑定暂存记录与写入构建时间必须在同一事务中，避免并发同步只看到绑定后的旧记录。
+    expect(batch).toHaveBeenCalledWith(expect.arrayContaining([
+      expect.objectContaining({ sql: expect.stringContaining('INSERT INTO rt_installs') }),
+      expect.objectContaining({ sql: expect.stringContaining("UPDATE rt_installs SET status = 'building'") }),
+    ]))
     const rows = await listInstalls(db)
     expect(rows.find((r) => r.name === 'hello')).toMatchObject({ status: 'building', buildUuid: 'build-9' })
     // 并发暂存的 greeter 不能被误绑到 build-9，必须保持 pending
     expect(rows.find((r) => r.name === 'greeter')).toMatchObject({ status: 'pending', buildUuid: null })
+  })
+
+  it('旧部署分步记账：同步时补入的 build 行优先于旧暂存时间，确实缺行的旧账本仍按原规则超时', async () => {
+    const db = createManifestD1()
+    const old = Date.now() - 31 * 60_000
+    for (const buildUuid of ['just-started', 'legacy']) {
+      await insertInstall(db, { action: 'install', name: buildUuid, source: HELLO, manifestHash: 'h', status: 'building', buildUuid }, old)
+    }
+    const base = createFetchMock({}, [])
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (String(input).includes('/builds/workers/tag/builds')) {
+        await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h', status: 'building', buildUuid: 'just-started' })
+      }
+      return base(input, init)
+    }
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({ DB: db, CF_ACCOUNT_ID: 'acc', CF_BUILDS_TOKEN: 'tok', CF_WORKER_TAG: 'tag', CF_TRIGGER_UUID: 'trig-1' })
+    const rows = await ledger((path, init) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext()))
+    expect(rows.filter((r) => r.buildUuid === 'just-started').map((r) => r.status)).toEqual(['building', 'building'])
+    expect(rows.find((r) => r.buildUuid === 'legacy')?.status).toBe('failed')
+  })
+
+  it.each([
+    { outcome: 'success', late: 'missing', expected: 'ok' },
+    { outcome: 'fail', late: 'running', expected: 'failed' },
+  ])('同步期间旧暂存已并入新构建，晚到的 $late 不能覆盖 $outcome', async ({ outcome, late, expected }) => {
+    const db = createManifestD1()
+    const old = Date.now() - 25 * 3600_000
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h', status: 'building', buildUuid: 'old' }, old)
+    await insertInstall(db, { action: 'install', name: 'hello', source: HELLO, manifestHash: 'h', status: 'pending' }, old)
+    const entered = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const stale = createFetchMock({}, late === 'missing' ? [] : [{ build_uuid: 'old', status: 'running' }])
+    const fresh = createFetchMock({}, ['old', 'build-9'].map((build_uuid) => ({ build_uuid, status: 'stopped', build_outcome: outcome })))
+    let first = true
+    const fetchImpl: typeof fetch = async (input, init) => {
+      if (first && String(input).includes('/builds/workers/tag/builds')) {
+        first = false
+        entered.resolve()
+        await release.promise
+        return stale(input, init)
+      }
+      return fresh(input, init)
+    }
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({ DB: db, CF_ACCOUNT_ID: 'acc', CF_BUILDS_TOKEN: 'tok', CF_WORKER_TAG: 'tag', CF_TRIGGER_UUID: 'trig-1' })
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext())
+    const slow = ledger(call)
+    await entered.promise
+    try {
+      expect((await call('/admin/builds', { method: 'POST', headers: jsonHeaders })).status).toBe(200)
+      expect((await ledger(call)).map((row) => row.status)).toEqual([expected, expected, expected])
+    } finally {
+      release.resolve()
+    }
+    await slow
+    const rows = await listInstalls(db)
+    expect(rows.find((r) => r.name === 'hello')?.buildUuid).toBe('build-9')
+    for (const row of rows) {
+      expect(row).toMatchObject({ status: expected, cfStatus: outcome, error: outcome === 'fail' ? '构建未成功：fail' : null })
+    }
   })
 
   it('Race B：较早构建晚于较新的失败或进行中构建完成时，不擦除新构建回报的 buildError；最新构建成功才清空', async () => {

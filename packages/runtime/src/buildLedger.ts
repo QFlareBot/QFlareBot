@@ -7,6 +7,7 @@ import { buildsApi, resolveBuildTargets } from './buildTrigger.js'
 import { error, json } from './http.js'
 import {
   clearPluginBuildErrors,
+  getTriggeredBuild,
   listInFlightInstalls,
   listInstalls,
   updateInstallById,
@@ -35,6 +36,14 @@ function oneRowPerBuild(rows: readonly InstallRecord[]): InstallRecord[] {
     if (!current || (current.action !== 'build' && row.action === 'build')) builds.set(row.buildUuid, row)
   }
   return rows.filter((row) => !row.buildUuid || builds.get(row.buildUuid) === row)
+}
+
+/** 旧部署分两次写入 UUID 和 build 行。仅在缺行且即将判超时时复核，老账本确实缺行则沿用回退时间。 */
+async function expired(db: D1Database, row: InstallRecord, maxAge: number): Promise<boolean> {
+  if (Date.now() - row.ts <= maxAge) return false
+  if (!row.buildUuid || row.action === 'build') return true
+  const trigger = await getTriggeredBuild(db, row.buildUuid)
+  return !trigger || Date.now() - trigger.ts > maxAge
 }
 
 /**
@@ -91,7 +100,6 @@ async function syncBuildLedger(
       if (!build) continue
       const { status: next, cfStatus } = buildToInstallState(build)
       const commitHash = build.build_trigger_metadata?.commit_hash ?? null
-      if (next === 'ok') succeededUuids.add(row.buildUuid)
       const changed = rows.some(
         (r) =>
           r.buildUuid === row.buildUuid &&
@@ -99,19 +107,20 @@ async function syncBuildLedger(
           (next !== r.status || (cfStatus && cfStatus !== r.cfStatus) || (commitHash && commitHash !== r.commitHash)),
       )
       if (changed) {
-        await patchBuildRows(db, rows, row.buildUuid, {
+        const applied = await patchBuildRows(db, rows, row.buildUuid, {
           status: next,
           cfStatus,
           commitHash,
           ...(next === 'failed' ? { error: `构建未成功：${cfStatus}` } : {}),
         })
+        if (applied && next === 'ok') succeededUuids.add(row.buildUuid)
       }
     }
     // 构建列表里找不到的 in-flight 记录：超过 30 分钟仍不出现即收敛（同一个 uuid 只改一次，patchBuildRows 把同伴一起改成终态）
     const NOT_FOUND_MS = 30 * 60 * 1000
     for (const row of groups) {
       if (!row.buildUuid || !inFlight(row)) continue
-      if (!byUuid.has(row.buildUuid) && Date.now() - row.ts > NOT_FOUND_MS) {
+      if (!byUuid.has(row.buildUuid) && (await expired(db, row, NOT_FOUND_MS))) {
         const message =
           'Cloudflare 构建列表中找不到该构建：可能已超出 Builds API 的返回范围（构建太多），' +
           '也可能是配置了 CF_WORKER_TAG 但填成了 worker 名字（应填 workers/scripts 返回的 tag）'
@@ -168,8 +177,8 @@ async function patchBuildRows(
   rows: InstallRecord[],
   buildUuid: string,
   patch: { status: InstallRecord['status']; cfStatus?: string | null; commitHash?: string | null; error?: string },
-): Promise<void> {
-  await updateInstallByBuildUuid(db, buildUuid, patch)
+): Promise<boolean> {
+  if (!(await updateInstallByBuildUuid(db, buildUuid, patch))) return false
   for (const r of rows) {
     if (r.buildUuid !== buildUuid) continue
     r.status = patch.status
@@ -177,6 +186,7 @@ async function patchBuildRows(
     if (patch.commitHash) r.commitHash = patch.commitHash
     if (patch.error) r.error = r.error ?? patch.error
   }
+  return true
 }
 
 /** 卡死收敛：超过 24h 仍是非终态的记录按失败处理，避免账本永远"构建中"或"待构建"。纯 D1，不联网 */
@@ -185,7 +195,7 @@ async function settleStaleRecords(db: D1Database, rows: InstallRecord[], groups 
   const buildingStaleMessage = '构建状态超过 24h 未同步，已按失败处理（实际结果未知）'
   const stagedStaleMessage = '暂存超过 24h 未触发构建，可点重新构建或撤销'
   for (const row of groups) {
-    if (!inFlight(row) || Date.now() - row.ts <= STALE_MS) continue
+    if (!inFlight(row) || !(await expired(db, row, STALE_MS))) continue
     if (row.buildUuid) {
       await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', error: buildingStaleMessage })
     } else {
