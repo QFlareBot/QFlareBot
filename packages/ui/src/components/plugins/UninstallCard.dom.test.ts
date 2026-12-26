@@ -85,12 +85,12 @@ afterEach(() => {
 })
 
 describe('UninstallCard', () => {
-  it('点「仅暂存，稍后构建」传 { purge, build: false }，并提示在插件页一并构建后跳转 /plugins', async () => {
+  it('勾选清空数据时不能暂存，取消勾选后暂存请求不带 purge', async () => {
     const res: UninstallResult = {
       ok: true,
       removed: { name: 'demo', version: '1.0.0', source: 'git:me/demo@aaaaaaa' },
       build: { skipped: true, reason: '未触发构建' },
-      data: { purged: true, hook: 'ok' },
+      data: { purged: false, hook: 'ok' },
     }
     const uninstallSpy = vi.spyOn(api, 'uninstallPlugin').mockResolvedValue(res)
 
@@ -98,25 +98,31 @@ describe('UninstallCard', () => {
     await card.findAll('button').find((b) => b.text() === '卸载插件')!.trigger('click')
     await flushPromises()
 
-    // 勾选「同时清空它的数据」并点次要按钮「仅暂存，稍后构建」
     const checkbox = document.body.querySelector<HTMLInputElement>('[role="alertdialog"] input[type="checkbox"]')!
     checkbox.click()
     await flushPromises()
     const stageBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.trim() === '仅暂存，稍后构建')!
+    expect(stageBtn.disabled).toBe(true)
+    stageBtn.click()
+    await flushPromises()
+    expect(uninstallSpy).not.toHaveBeenCalled()
+    checkbox.click()
+    await flushPromises()
+    expect(stageBtn.disabled).toBe(false)
     stageBtn.click()
     await flushPromises()
 
-    expect(uninstallSpy).toHaveBeenCalledWith('demo', { purge: true, build: false })
+    expect(uninstallSpy).toHaveBeenCalledWith('demo', { build: false })
     expect(useToast().toasts.value.some((t) => t.message.includes('demo 已暂存卸载'))).toBe(true)
     expect(router.currentRoute.value.path).toBe('/plugins')
   })
 
-  it('点「卸载并重建」传 { purge: false } 并立即构建', async () => {
+  it.each([false, true])('点「卸载并重建」遵循清理选择 purge=%s', async (purge) => {
     const res: UninstallResult = {
       ok: true,
       removed: { name: 'demo', version: '1.0.0', source: 'git:me/demo@aaaaaaa' },
       build: { buildUuid: 'b-1' },
-      data: { purged: false, hook: 'none' },
+      data: { purged: purge, hook: 'none' },
     }
     const uninstallSpy = vi.spyOn(api, 'uninstallPlugin').mockResolvedValue(res)
 
@@ -124,11 +130,15 @@ describe('UninstallCard', () => {
     await card.findAll('button').find((b) => b.text() === '卸载插件')!.trigger('click')
     await flushPromises()
 
+    if (purge) {
+      document.body.querySelector<HTMLInputElement>('[role="alertdialog"] input[type="checkbox"]')!.click()
+      await flushPromises()
+    }
     const confirmBtn = [...document.body.querySelectorAll('button')].find((b) => b.textContent?.trim() === '卸载并重建')!
     confirmBtn.click()
     await flushPromises()
 
-    expect(uninstallSpy).toHaveBeenCalledWith('demo', { purge: false })
+    expect(uninstallSpy).toHaveBeenCalledWith('demo', { purge })
     expect(useToast().toasts.value.some((t) => t.message.includes('demo 已卸载，已触发构建'))).toBe(true)
     expect(router.currentRoute.value.path).toBe('/plugins')
   })
@@ -153,7 +163,7 @@ describe('UninstallCard', () => {
     const stageBtn = dialogButtons.find((b) => b.textContent?.trim() === '仅暂存，稍后构建')!
     expect(cancelBtn.hasAttribute('data-autofocus')).toBe(true)
     expect(confirmBtn.hasAttribute('data-autofocus')).toBe(false)
-    expect(document.body.textContent).toContain('撤销暂存卸载不会恢复数据')
+    expect(document.body.textContent).toContain('仅暂存请取消勾选')
 
     stageBtn.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     await flushPromises()

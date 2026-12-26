@@ -12,7 +12,7 @@ export interface ConfirmOptions {
   cancelText?: string
   danger?: boolean
   /** 附带的勾选项（如「同时清空数据」），默认不勾 */
-  checkbox?: { label: string; hint?: string }
+  checkbox?: { label: string; hint?: string; disableSecondaryWhenChecked?: boolean }
 }
 
 /** 确认返回勾选状态（secondary 为真表示点了次要确认按钮）；取消返回 null */

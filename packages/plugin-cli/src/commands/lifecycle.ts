@@ -133,8 +133,8 @@ const uninstallCommand: RemoteCommandDef = {
     timeout: { type: 'string' },
   },
   help: `用法：qqbot-plugin uninstall <插件名> [选项]
-  --purge         同时清理插件数据（KV / D1 / R2）
-  --no-build      只改清单不触发构建
+  --purge         立即清理插件数据（KV / D1 / R2），即使指定 --no-build 也无法撤回
+  --no-build      不触发构建，卸载钩子仍会执行
   --wait          轮询等待构建完成
   --timeout <秒>  等待超时（默认 300）`,
   async run(ctx) {

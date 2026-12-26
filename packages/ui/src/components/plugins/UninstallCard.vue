@@ -30,7 +30,8 @@ async function uninstall() {
     // 默认保留：误删不可逆
     checkbox: {
       label: '同时清空它的数据',
-      hint: '确认后会立即删除 KV / D1 / R2 与面板里的配置且不可恢复（即使选「仅暂存，稍后构建」也会立刻清空，撤销暂存卸载不会恢复数据）；不勾选则保留，之后可在「存储」页清掉',
+      hint: '勾选后只能立即卸载并重建，KV / D1 / R2 数据和配置将被删除，无法恢复。仅暂存请取消勾选。暂存时插件自己的卸载钩子仍会执行。',
+      disableSecondaryWhenChecked: true,
     },
     secondaryText: '仅暂存，稍后构建',
     confirmText: '卸载并重建',
@@ -40,7 +41,7 @@ async function uninstall() {
   removing.value = true
   try {
     const deferBuild = Boolean(answer.secondary)
-    const res = await api.uninstallPlugin(p.name, deferBuild ? { purge: answer.checked, build: false } : { purge: answer.checked })
+    const res = await api.uninstallPlugin(p.name, deferBuild ? { build: false } : { purge: answer.checked })
     void refresh()
     if (res.data.hook === 'failed') push(`已${deferBuild ? '暂存卸载' : '卸载'}，但插件的 onUninstall 报错：${res.data.hookError ?? '未知原因'}`, 'warning')
     if (deferBuild) {

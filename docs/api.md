@@ -101,9 +101,11 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 - **安装 / 预检：`POST /admin/manifest/plugins`**
   - `source` 除精确提交 `git:<owner>/<repo>@<sha>[#<subdir>]` 外，还支持 `owner/repo[#subdir]`、`git:owner/repo@latest[#subdir]`、`git:owner/repo@<branch>[#subdir]` 以及公开 GitHub 仓库 / `/tree/<branch>/<subdir>` 链接——后端经 `commits.atom` 自动解析为 40 位 SHA。
   - `dryRun: true` 只预检不写库（`plugins:read` 即可调用）；`build: false` 只写清单不立即构建。
+  - 按指定提交更新时可传 `expectedName`。上游清单名称不匹配时，预检和安装会返回 HTTP 409（`plugin_name_mismatch`）。按名称检查更新或更新时也会核对名称。
 - **对照线上状态：`GET /admin/manifest/plugins`**（`deployed` / `differs` / `not_deployed` / `removing` 与 `buildError`）
 - **检查更新 / 更新**：`POST /admin/manifest/plugins/:name/check-update`、`POST /admin/manifest/plugins/:name/update`
 - **卸载**：`DELETE /admin/manifest/plugins/:name[?purge=true][&build=false]`
+  - `build=false` 只推迟构建，卸载钩子仍会执行。API 的 `purge=true` 和 CLI 的 `--purge` 都会立即清理数据，撤销卸载无法恢复。面板选择「仅暂存」时不允许同时清空数据。
 - **构建**：`POST /admin/builds`、`GET /admin/builds`
 - **配置与开关**：`PATCH /admin/plugins/:name`（支持 `enabled`、`config`、`priority`、`groups`）
 
