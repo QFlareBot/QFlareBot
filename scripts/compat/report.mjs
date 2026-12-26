@@ -8,13 +8,22 @@ const known = {
 }
 
 // 5 份旧清单都有同一个未声明服务错误，只认整次输出的摘要，不能用截短的样例放行。
-const llmFailure = 'command /llm #1 1cc106130ff073104c0dbc70c098365b62519c78c2f15581c0fd6294359d7848'
+const llmFailure = 'command /llm #1 fb6f18819b03f585b0087f5433ddbb84157420dceaa40d4b5351ceee3df194ba'
 
-// 干跑把后台异常单独记在日志里。插件自行记录的降级错误不影响判定。
-export function dryRunErrors({ errors, logs }) {
-  const failed = logs?.filter((l) => l.level === 'error' && l.scope === 'waitUntil')
-  if (!failed?.length) return errors
-  return [...(errors ?? []), ...failed.map((l) => ({ stage: l.scope, message: l.data?.message ?? l.message }))]
+// 失败前也可能已经回复或调用 API。两条路径共用同一份去掉动态 ID、时间戳的输出。
+export function eventOutput(b, code, lifecycleError) {
+  const result = {
+    message: b.outbox?.map((o) => [o.target, o.message, o.options?.msgSeq]),
+    matches: b.matched,
+    denied: b.denied,
+    acks: b.acks?.map((a) => a.code),
+    streams: b.streams,
+    api: b.apiCalls?.map((a) => [a.method, a.args]),
+    errors: b.errors,
+  }
+  if (code === 200 && !b.errors?.length && !lifecycleError) return result
+  const logs = b.logs?.filter((l) => l.level === 'error').map((l) => [l.scope, l.message, l.data?.message])
+  return [code, b.error, lifecycleError, logs, result]
 }
 
 function issues(row) {
@@ -91,6 +100,8 @@ export function compare(rows, baseline) {
 const budgets = {
   'miss-cold': { d1: 4, changes: 1, 'kv.get': 1 },
   'miss-warm': { d1: 1, changes: 1 },
+  'non-at-cold': { d1: 4, changes: 1, 'kv.get': 1 },
+  'non-at-warm': { d1: 1, changes: 1 },
   'command-cold': { d1: 4, changes: 1, 'kv.get': 2, 'kv.put': 1 },
   'command-warm': { d1: 1, changes: 1 },
   'command-duplicate': { d1: 1 },

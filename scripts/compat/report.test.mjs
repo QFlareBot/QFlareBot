@@ -1,20 +1,28 @@
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { compare, dryRunErrors, quotaIncreases, summarize } from './report.mjs'
+import { compare, eventOutput, quotaIncreases, summarize } from './report.mjs'
 
 const check = { mode: 'manifest', kind: 'command', label: '/llm', ok: true, hash: 'a', sample: 'ok', usage: {} }
 const row = { key: 'llm-32d283d4', hash: 'built', fields: [], checks: [check] }
-const failure = {
-  ...check, ok: false, hash: '1cc106130ff073104c0dbc70c098365b62519c78c2f15581c0fd6294359d7848',
-  sample: '插件 llm 没有在 depends 中声明服务 llm',
+function failedCommand(outbox = []) {
+  const message = '插件 llm 没有在 depends 中声明服务 llm'
+  const sample = JSON.stringify(eventOutput({
+    outbox, matched: [{ plugin: 'llm', kind: 'command', name: 'llm' }],
+    denied: [], acks: [], streams: [], apiCalls: [],
+    errors: [{ plugin: 'llm', stage: 'command:llm', message }],
+    logs: [{ level: 'error', scope: 'runtime', message: '插件执行出错', data: { message } }],
+  }, 200))
+  return { ...check, ok: false, hash: createHash('sha256').update(sample).digest('hex'), sample: sample.slice(0, 210) }
 }
+const failure = failedCommand()
 
-it('干跑只合入框架记录的后台异常，保留原有错误', () => {
-  const log = { level: 'error', scope: 'waitUntil', message: '后台任务执行失败', data: { message: '写入失败' } }
-  const errors = [{ stage: 'command', message: '执行失败' }]
-  expect(dryRunErrors({ errors, logs: [log] })).toEqual([...errors, { stage: 'waitUntil', message: '写入失败' }])
-  expect(dryRunErrors({ errors: [], logs: [{ ...log, scope: 'plugin:demo' }] })).toEqual([])
+it('已知错误前多发了一条消息，默认检查和基线对照均报告回归', () => {
+  const extra = failedCommand([{ target: { scene: 'group', id: 'G1' }, message: '意外回复' }])
+  for (const base of [undefined, [{ ...row, checks: [failure] }]]) {
+    expect(compare([{ ...row, checks: [extra] }], base).regressions).toHaveLength(1)
+  }
 })
 
 it('仅固定样本的已知错误可以通过，新样本或新原因仍报告回归', () => {

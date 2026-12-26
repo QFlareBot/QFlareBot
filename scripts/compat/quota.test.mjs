@@ -8,7 +8,7 @@ import { createExecutionContext } from '../../packages/runtime/src/testing/execu
 import {
   createEnv, createQQFetch, groupMessagePayload, signedRequest,
 } from '../../packages/runtime/src/testing/mocks.ts'
-import { prepareCron, resetRuntime } from './fixtures.mjs'
+import { prepareCron, replayRequest, resetRuntime } from './fixtures.mjs'
 import { meterStorage, openDatabase } from './storage.mjs'
 import { quotaIncreases } from './report.mjs'
 
@@ -43,6 +43,28 @@ it('flush 等待其余写入完成后再报首错，下一轮不重复报错', a
   await expect(ctx.flush()).rejects.toBe(first)
   expect(await KV.get('test')).toBe('1')
   await ctx.flush()
+})
+
+it.each([[0, 1], [200, 1], [0, 6]])('干跑在 %i 条日志、%i 轮任务后仍只记录一次后台失败', async (count, rounds) => {
+  const env = createEnv()
+  function ping({ ctx }) {
+    for (let i = 0; i < count; i++) ctx.logger.info('filler')
+    async function task(n) {
+      await nextTurn()
+      if (n > 1) return ctx.waitUntil(task(n - 1))
+      await ctx.kv.put('done', '1')
+      throw new Error('写入后失败')
+    }
+    ctx.waitUntil(task(rounds))
+    return 'pong'
+  }
+  const app = createRuntime({ plugins: [{ name: 'background', commands: { ping } }] })
+  const [, body] = await replayRequest(app, new Request('https://local.test/admin/test-event', {
+    method: 'POST', headers: { authorization: 'Bearer admin-token' }, body: JSON.stringify({ content: '/ping' }),
+  }), env)
+  expect(body.outbox[0].message).toBe('pong')
+  expect(body.errors).toEqual([{ stage: 'waitUntil', message: '写入后失败' }])
+  expect(env.KV.store.get('p:background:done')).toBe('1')
 })
 
 it.runIf(sqlite)('额度探针本身不计入 SQL，batch 按子语句计，KV 操作分开计', async () => {
@@ -99,8 +121,13 @@ async function measureScene(scene, usage) {
       resetEventsSchema()
       take()
     }
+    const content = scene === 'miss' ? '你好' : scene === 'non-at' ? 'ping' : '/ping'
     async function send(label, id, replies) {
-      const payload = groupMessagePayload(scene === 'miss' ? '你好' : '/ping', id)
+      const payload = groupMessagePayload(content, id)
+      if (scene === 'non-at') {
+        payload.t = 'GROUP_MESSAGE_CREATE'
+        payload.id = payload.t + ':' + id
+      }
       const ctx = createExecutionContext()
       const res = await app.fetch(await signedRequest('https://local.test/webhook', payload), env, ctx)
       await ctx.flush()
@@ -109,9 +136,10 @@ async function measureScene(scene, usage) {
       expect(qq.sent).toHaveLength(replies)
       usage[scene + '-' + label] = take()
     }
-    await send('cold', '1', scene === 'miss' ? 0 : 1)
-    await send('warm', '2', scene === 'miss' ? 0 : 2)
-    if (scene !== 'miss') await send('duplicate', '2', 2)
+    const hit = scene === 'command' || scene === 'kv-only'
+    await send('cold', '1', hit ? 1 : 0)
+    await send('warm', '2', hit ? 2 : 0)
+    if (hit) await send('duplicate', '2', 2)
   } finally {
     db.close()
   }
@@ -125,7 +153,7 @@ it.runIf(sqlite)('检查普通消息、命令、重投和空闲定时任务的 D
   const warn = vi.spyOn(console, 'warn')
   const error = vi.spyOn(console, 'error')
   try {
-    for (const scene of ['miss', 'command', 'kv-only', 'cron']) await measureScene(scene, usage)
+    for (const scene of ['miss', 'non-at', 'command', 'kv-only', 'cron']) await measureScene(scene, usage)
     expect(warn).not.toHaveBeenCalled()
     expect(error).not.toHaveBeenCalled()
     if (process.env.COMPAT_QUOTA) writeFileSync(process.env.COMPAT_QUOTA, JSON.stringify(usage))

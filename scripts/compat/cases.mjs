@@ -6,8 +6,8 @@ import { createRuntime } from './runtime.js'
 import { lifecycleFailure, resetLifecycle } from './lifecycle.js'
 import { createEnv, createQQFetch } from './testing/mocks.js'
 import { createExecutionContext } from './testing/executionContext.js'
-import { prepareCron, resetRuntime } from '../../../scripts/compat/fixtures.mjs'
-import { dryRunErrors } from '../../../scripts/compat/report.mjs'
+import { prepareCron, replayRequest, resetRuntime } from '../../../scripts/compat/fixtures.mjs'
+import { eventOutput } from '../../../scripts/compat/report.mjs'
 import { meterStorage, openDatabase } from '../../../scripts/compat/storage.mjs'
 
 const metas = Object.values(import.meta.glob('./market/*/info.json', { eager: true, import: 'default' }))
@@ -118,23 +118,12 @@ async function exercise(m, mode, level) {
     const hash = createHash('sha256').update(text).digest('hex')
     checks.push({ mode, kind, label, ok, hash, usage: takeUsage(), sample: text.slice(0, 210) })
   }
-  async function req(path, body) {
-    const ctx = createExecutionContext()
-    const res = await app.fetch(
-      new Request('https://local.test' + path, {
-        headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' },
-        ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
-      }),
-      env,
-      ctx,
-    )
-    await ctx.flush()
-    const text = await res.text()
-    try {
-      return [res.status, JSON.parse(text)]
-    } catch {
-      return [res.status, { text }]
-    }
+  function req(path, body) {
+    const request = new Request('https://local.test' + path, {
+      headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' },
+      ...(body ? { method: 'POST', body: JSON.stringify(body) } : {}),
+    })
+    return replayRequest(app, request, env)
   }
   async function event(input, deny = false) {
     const label = input.buttonId || input.content
@@ -143,35 +132,17 @@ async function exercise(m, mode, level) {
       asBotAdmin: !deny,
       ...input,
     })
-    const errors = dryRunErrors(b)
-    const good = code === 200 && !errors?.length && !lifecycleFailure(n)
+    const failure = lifecycleFailure(n)
     const button = !!input.buttonId
     const hit = (deny ? b.denied : b.matched)?.some(
       (r) => r.plugin === n && r.kind === (button ? 'button' : 'command'),
     )
     const response = deny || (button ? b.acks?.length === 1 : b.outbox?.length > 0)
-    const result = {
-      message: b.outbox?.map((o) => [o.target, o.message, o.options?.msgSeq]),
-      matches: b.matched,
-      denied: b.denied,
-      acks: b.acks?.map((a) => a.code),
-      streams: b.streams,
-      api: b.apiCalls?.map((a) => [a.method, a.args]),
-      errors,
-    }
     check(
       deny ? 'deny' : button ? 'button' : 'command',
       label,
-      !!(good && hit && response),
-      !good
-        ? [
-            code,
-            errors,
-            b.error,
-            lifecycleFailure(n),
-            b.logs?.filter((l) => l.level === 'error').map((l) => [l.scope, l.message, l.data?.message]),
-          ]
-        : result,
+      !!(code === 200 && !b.errors?.length && !failure && hit && response),
+      eventOutput(b, code, failure),
     )
   }
   try {
@@ -247,16 +218,15 @@ async function exercise(m, mode, level) {
         check('effect', 'removed', jobsCount === 0, jobsCount)
       }
       const [status, debug] = await req('/admin/debug/cron', { plugin: n, all: true, scheduledAt: now })
-      const errors = dryRunErrors(debug)
       check(
         'debug',
         n,
         status === 200 &&
           debug.ok &&
-          !errors?.length &&
+          !debug.errors?.length &&
           debug.jobs?.length === m.declared.cron.length &&
           debug.jobs.every((j) => j.ok),
-        [status, debug.jobs?.map((j) => [j.name, j.ok]), errors, debug.error],
+        [status, debug.jobs?.map((j) => [j.name, j.ok]), debug.errors, debug.error],
       )
     }
   } catch (e) {
