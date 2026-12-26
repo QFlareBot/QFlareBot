@@ -127,6 +127,56 @@ beforeEach(resetAllState)
 afterEach(resetAllState)
 
 describe('增强模拟调试 POST /admin/test-event', () => {
+  it.each([
+    [{ content: '查看', atMe: false }, {}, '缺少指令前缀'],
+    [{ content: '/show' }, {}, '当前前缀为「!」'],
+    [{ content: '!show', scene: 'c2c' }, {}, '不支持当前场景'],
+    [{ content: '!show' }, { enabled: false }, '已禁用'],
+    [{ content: '!查看' }, { groups: { mode: 'allow', ids: ['G1'] } }, '群过滤'],
+    [{ content: '!show' }, { groups: { mode: 'deny', ids: ['test-group'] } }, '群过滤'],
+    [{ content: '!other' }, {}, '没有匹配的指令'],
+    [{ content: '<@ABC> !show', atMe: false }, {}, '发给了其他人'],
+  ])('只读清单诊断未命中，不加载插件 %j %j', async (body, state, reason) => {
+    const env = createEnv({ ADMIN_TOKEN: ADMIN })
+    env.KV.store.set('rt:snapshot', JSON.stringify({
+      revision: 1, commandPrefixes: ['!'],
+      plugins: { demo: { enabled: true, commandAliases: [{ alias: '查看', command: 'show', args: 'preset' }], ...state } },
+    }))
+    const plugin = definePlugin({ name: 'demo', commands: { show: { scenes: ['group'], handler: () => 'ok' } } })
+    const load = vi.fn(async () => ({ default: plugin }))
+    const runtime = createRuntime({ plugins: [{ manifest: extractManifest(plugin, { version: '1' }), load }] })
+    const res = await runtime.fetch!(
+      adminReq('/admin/test-event', { method: 'POST', body: JSON.stringify(body) }), env, createExecutionContext(),
+    )
+    expect(await res.json()).toMatchObject({
+      matched: [], denied: [], errors: [], outbox: [],
+      logs: [{ scope: 'runtime:command', message: expect.stringContaining(reason) }],
+    })
+    expect(load).not.toHaveBeenCalled()
+  })
+
+  it('诊断最长匹配与优先处理，只执行一次胜出的处理器', async () => {
+    const env = createEnv({ ADMIN_TOKEN: ADMIN })
+    const skipped = vi.fn(() => 'skipped')
+    const winner = vi.fn(() => 'ok')
+    const runtime = createRuntime({ plugins: [
+      definePlugin({ name: 'demo', commands: { show: skipped, 'show list': skipped } }),
+      definePlugin({ name: 'first', commands: { 'show list': { priority: 10, handler: winner } } }),
+    ] })
+    const res = await runtime.fetch!(
+      adminReq('/admin/test-event', { method: 'POST', body: JSON.stringify({ content: 'show list' }) }), env, createExecutionContext(),
+    )
+    expect(await res.json()).toMatchObject({
+      matched: [{ plugin: 'first', kind: 'command', name: 'show list' }], outbox: [{ message: 'ok' }],
+      logs: [
+        { scope: 'runtime:command', message: expect.stringContaining('更长的指令') },
+        { scope: 'runtime:command', message: expect.stringContaining('first / show list 优先处理') },
+      ],
+    })
+    expect(winner).toHaveBeenCalledTimes(1)
+    expect(skipped).not.toHaveBeenCalled()
+  })
+
   it('记录权限拒绝 denied 并支持 memberRole 模拟群管理员', async () => {
     const env = createEnv({ ADMIN_TOKEN: ADMIN })
     const runtime = createRuntime({ plugins: [makeRichPlugin()] })

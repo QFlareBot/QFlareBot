@@ -12,6 +12,7 @@ function mountSimulator(
   commandPrefixes?: string[],
   streams: TestEventResult['streams'] = [],
   outbox: TestEventResult['outbox'] = [],
+  logs: TestEventResult['logs'] = [],
 ) {
   vi.spyOn(api, 'status').mockResolvedValue({
     ok: true, runtime: '0.9.2', projection: null, bot: null, webhookPath: '/webhook', stats: null,
@@ -25,7 +26,7 @@ function mountSimulator(
     }],
   })
   const send = vi.spyOn(api, 'testEvent').mockResolvedValue({
-    ok: true, matched: [], errors: [], outbox, acks: [], recalls: [], streams,
+    ok: true, matched: [], errors: [], outbox, acks: [], recalls: [], streams, logs,
     session: { event: 'qq.c2c.message', scene: 'c2c', userId: 'U', content: '', canReply: true, interaction: null },
   })
   wrapper = mount(SimulatorPanel)
@@ -70,6 +71,21 @@ it('重叠前缀下仅给歧义命令加空格，预填、提示、快捷发送�
   expect(input.element.value).toBe('!id')
   await wrapper.findAll('button').find((b) => b.text() === '! sid')!.trigger('click')
   expect(input.element.value).toBe('! sid')
+})
+
+it('只把运行时诊断作为未命中提示，插件日志保留在详情中', async () => {
+  mountSimulator(undefined, [], [], [
+    { ts: 1, level: 'debug', scope: 'plugin:demo', message: '插件自己的提示' },
+    { ts: 2, level: 'debug', scope: 'runtime:command', message: 'sid / sid 不支持当前场景。' },
+  ])
+  await flushPromises()
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.text()).toContain('不支持当前场景')
+  expect(wrapper.text()).not.toContain('插件自己的提示')
+  expect(wrapper.text()).not.toContain('静默处理')
+  await wrapper.findAll('button').find((b) => b.text().includes('处理器命中'))!.trigger('click')
+  expect(wrapper.get('pre code').text()).toContain('插件自己的提示')
 })
 
 it.each([

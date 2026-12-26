@@ -64,6 +64,8 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 
 流式回复放在 `streams` 里。可按 `msgSeq` 区分多条回复，再按 `index` 拼接同一条回复的分片。旧版本可能不返回 `msgSeq`。
 
+在模拟事件的 `logs` 里查找 `scope` 为 `runtime:command` 的条目，可以看到指令被跳过的原因，例如缺少前缀、当前群被排除、场景不支持或其他指令优先处理。权限不足仍见 `denied`。正常消息不收集这组日志。
+
 ### 手动触发定时任务：`POST /admin/debug/cron`
 
 ```json

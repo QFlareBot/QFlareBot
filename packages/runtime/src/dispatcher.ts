@@ -26,6 +26,8 @@ export interface DispatchDeps {
   contexts: ContextFactory
   commandPrefixes: string[]
   logger: Logger
+  /** 只在模拟事件时提供，正常分发不收集未命中原因 */
+  explainCommand?: (message: string) => void
   /** 插件加载后、执行前的钩子（生命周期 onInstall/onBoot） */
   prepare?: (plugin: RegisteredPlugin, def: PluginDefinition<unknown>) => Promise<void>
 }
@@ -216,6 +218,35 @@ function commandOf(session: Session, deps: DispatchDeps): ParsedCommand | null {
   return parseCommand(session.content, prefixes) ?? parseBareCommand(session.content)
 }
 
+function needsPrefix(command: ParsedCommand, cmd: Manifest['commands'][number], session: Session): boolean {
+  return command.bare && !cmd.bare && !session.atMe
+}
+
+/** 没有命令进入候选时只回看清单，不能为了解释原因而加载插件或执行它的生命周期。 */
+function explainMissingCommand(session: Session, command: ParsedCommand, deps: DispatchDeps, fallback: boolean) {
+  const prefixes = effectiveCommandPrefixes(deps.snapshot, deps.commandPrefixes).filter(Boolean)
+  const list = prefixes.map((p) => `「${p}」`).join('、')
+  for (const { manifest, error } of deps.registry.all()) {
+    const { name, commands } = manifest
+    if (!Array.isArray(commands)) continue
+    try {
+      const aliases = aliasesFor(deps, name)
+      for (const cmd of commands) {
+        if (!matchCommand(command, cmd, aliases).words) continue
+        const label = `${name} / ${cmd.name}`
+        if (!isEnabled(deps.snapshot, name)) return `${label} 所属插件已禁用。`
+        if (!groupAllowed(deps.snapshot, name, session)) return `${label} 的群过滤规则排除了当前群。`
+        if (needsPrefix(command, cmd, session)) return `${label} 缺少指令前缀，请 @ 机器人${list ? `或使用前缀${list}` : ''}。`
+        if (!sceneAllowed(cmd.scenes, session)) return `${label} 不支持当前场景（${session.scene}）${cmd.scenes?.length ? `，仅支持 ${cmd.scenes.join('、')}` : ''}。`
+        if (error) return `${label} 所属插件加载失败。`
+      }
+    } catch {
+      // 与清单预筛一样，旧清单的异常不能打断分发。
+    }
+  }
+  if (fallback) return `没有匹配的指令或别名。${command.bare && list ? `未识别到前缀，当前前缀为${list}。` : ''}`
+}
+
 /**
  * 只看清单，判断插件这次事件**可能**用得上——用不上的连代码都不加载，onBoot / onInstall 也不跑。
  *
@@ -240,7 +271,7 @@ export function mayHandle(manifest: Manifest, session: Session, command: ParsedC
 
     if (command && !session.addressedToOthers) {
       for (const cmd of commands) {
-        if (command.bare && !cmd.bare && !session.atMe) continue
+        if (needsPrefix(command, cmd, session)) continue
         if (!sceneAllowed(cmd.scenes, session)) continue
         if (matchCommand(command, cmd, aliases).words) return true
       }
@@ -317,8 +348,14 @@ function collectCandidates(
 
   // 命令名最长的胜出：/pixiv random 命中了 'pixiv random' 就不再算 'pixiv'，跨插件也一样。
   // 权限不足的也参与比较——用户要的就是那条子命令，不能退回去执行父命令
-  const longest = Math.max(0, ...[...candidates, ...denied].map((c) => c.words ?? 0))
+  const matches = [...candidates, ...denied]
+  const longest = Math.max(0, ...matches.map((c) => c.words ?? 0))
   const keep = (c: { kind: string; words?: number }) => c.kind !== 'command' || c.words === longest
+  if (deps.explainCommand && longest > 1) {
+    for (const c of matches) {
+      if (!keep(c)) deps.explainCommand(`${c.plugin} / ${c.name} 已跳过，优先匹配更长的指令。`)
+    }
+  }
 
   // 稳定排序：优先级高的先执行；同级时主动匹配器（命令/正则/按键）排在事件前面。
   //
@@ -350,7 +387,7 @@ function collectForPlugin(
     for (const cmd of n.commands) {
       // 同 AstrBot：@ 机器人（含单聊）本身就是唤醒，无前缀也匹配所有命令；没 @ 时只有 bare 命令接得住。
       // 带前缀的消息对 bare 命令同样生效
-      if (command.bare && !cmd.bare && !session.atMe) continue
+      if (needsPrefix(command, cmd, session)) continue
       const { words, alias } = matchCommand(command, cmd, aliases)
       if (!words) continue
       if (!sceneAllowed(cmd.scenes, session)) continue
@@ -455,6 +492,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
   deps.contexts.bindSession(session)
   const report: DispatchReport = { matched: [], denied: [], errors: [] }
   if (deps.snapshot.safeMode) {
+    if (deps.explainCommand && isMessageEvent(session.event)) deps.explainCommand('安全模式已开启，所有插件暂停处理指令。')
     await session.interaction?.ack(0).catch(() => false)
     return report
   }
@@ -515,6 +553,14 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
     // Agent 这类挂了消息事件的插件就把 `reset` 当成聊天送进模型——而它不可能知道
     // 别的插件注册了什么命令，靠黑名单堵不住。权限不够本身就是一种消费。
     const commandDenied = denied.some((d) => d.kind === 'command')
+    if (deps.explainCommand && isMessageEvent(session.event) && !commandDenied && !candidates.some((c) => c.kind === 'command')) {
+      if (session.addressedToOthers) deps.explainCommand('消息发给了其他人，已跳过指令和正则匹配。')
+      else if (command) {
+        const fallback = !denied.length && !report.errors.length && candidates.every((c) => !command.bare && c.kind === 'event')
+        const reason = explainMissingCommand(session, command, deps, fallback)
+        if (reason) deps.explainCommand(reason)
+      }
+    }
     for (const c of candidates) {
       if (commandDenied && c.kind === 'event') continue
       report.matched.push({ plugin: c.plugin, kind: c.kind, name: c.name })
@@ -524,7 +570,14 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
       } catch (err) {
         fail(c.plugin, `${c.kind}:${c.name}`, err)
       }
-      if (c.block) break
+      if (c.block) {
+        if (deps.explainCommand) {
+          for (const skipped of candidates.slice(candidates.indexOf(c) + 1)) {
+            if (skipped.kind === 'command') deps.explainCommand(`${skipped.plugin} / ${skipped.name} 已跳过，${c.plugin} / ${c.name} 优先处理并阻止了后续匹配。`)
+          }
+        }
+        break
+      }
     }
     // 权限不足默认静默跳过；配置了统一回复时，仅当没有任何候选命中才补一句，避免遮蔽其他插件
     if (denied.length && !report.matched.length && deps.snapshot.permissionDeniedReply) {
@@ -556,6 +609,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
       returned = true
       // 调了 next() 却没 await：后半段还在跑，等它跑完。否则分发提前结束，自动 ack 和事件摘要都抢在处理器前面
       if (downstream) await downstream
+      else if (command) deps.explainCommand?.(`${mw.def.name} 的中间件结束了分发，未进入指令匹配。`)
     } catch (err) {
       // 后半段自己抛的错不算在这个中间件头上，照原样往上交
       if (returned) throw err

@@ -95,6 +95,7 @@ export async function handleTestEvent(request: Request, scope: RequestScope): Pr
   const { session, report } = await scope.dispatchPayload(payload, harness.sender, {
     contexts: dryRunContexts,
     logger: runtimeLogger,
+    explainCommand: harness.loggerFactory('runtime:command').debug,
     ...(botAdminsOverride ? { botAdminsOverride } : {}),
   })
   await harness.flush()

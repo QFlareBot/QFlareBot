@@ -27,6 +27,7 @@ interface Turn {
   input: string
   kind: 'message' | 'button' | 'raw'
   result: TestEventResult
+  commandHint: string | undefined
   replies: ReturnType<typeof previewReplies>
 }
 
@@ -127,6 +128,7 @@ async function run(payload?: { kind: Turn['kind']; input: string; body: Record<s
     const result = await api.testEvent(active.body)
     turns.value.push({
       at: Date.now(), input: active.input, kind: active.kind, result,
+      commandHint: result.logs?.find((log) => log.scope === 'runtime:command')?.message,
       replies: previewReplies(result),
     })
     if (turns.value.length > 12) turns.value.shift()
@@ -232,6 +234,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
           <p v-if="!t.replies.length && !t.result.errors.length && t.result.denied?.length" class="rounded-lg bg-warning-bg px-3 py-2 text-xs text-warning">
             命中命令但权限不足（{{ t.result.denied.map((d) => `${d.plugin}/${d.name}`).join('、') }}），已被跳过。可在右上角设置中切换群角色或开启「模拟 Bot 管理员」。
           </p>
+          <p v-else-if="t.commandHint && !t.result.errors.length && !t.result.denied?.length" class="text-xs break-words text-fg-muted">{{ t.commandHint }}</p>
           <p v-else-if="!t.replies.length && !t.result.errors.length" class="text-xs text-fg-muted">没有回复（插件可能只是静默处理了这条事件）</p>
           <RunDetails :result="t.result" :open="openDetails.has(t.at)" @toggle="toggleDetails(t.at)" />
         </div>

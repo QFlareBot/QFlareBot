@@ -95,6 +95,7 @@ export class RequestScope {
     dryRun?: {
       contexts: ContextFactory
       logger: Logger
+      explainCommand: (message: string) => void
       botAdminsOverride?: readonly string[]
     },
   ): Promise<{ session: Session; report: DispatchReport; outbox: number; failed: number }> {
@@ -142,6 +143,7 @@ export class RequestScope {
       contexts,
       commandPrefixes: this.options.commandPrefixes,
       logger,
+      ...(dryRun && { explainCommand: dryRun.explainCommand }),
       prepare: (plugin, def) => contexts.ensureReady(plugin, def, logger),
     })
     return { session, report, outbox, failed }

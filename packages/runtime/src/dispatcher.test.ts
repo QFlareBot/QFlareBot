@@ -217,6 +217,21 @@ describe('dispatch 的容错', () => {
 })
 
 describe('中间件的 next()', () => {
+  it('中间件截断和安全模式只向模拟器解释，正常分发不写诊断日志', async () => {
+    const { deps } = makeDeps([definePlugin({ name: 'guard', middleware: async () => {} })])
+    const messages: string[] = []
+    deps.logger.debug = (message) => void messages.push(message)
+    const send = () => dispatch(createMockSession({ content: '/hi' }), deps)
+    await send()
+    expect(messages).toEqual([])
+
+    deps.explainCommand = deps.logger.debug
+    await send()
+    deps.snapshot.safeMode = true
+    await send()
+    expect(messages).toEqual([expect.stringContaining('guard 的中间件'), expect.stringContaining('安全模式')])
+  })
+
   it('调两次也只把后面的链跑一遍，两次拿到同一个 promise', async () => {
     const seen: boolean[] = []
     const twice = definePlugin({
