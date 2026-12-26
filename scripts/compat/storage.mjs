@@ -38,9 +38,44 @@ export function meterStorage(env, sqlite) {
   }
 }
 
+function bindValue(value) {
+  if (typeof value === 'boolean') return Number(value)
+  if (value === null || typeof value === 'number' || typeof value === 'string') return value
+  if (Array.isArray(value)) {
+    for (const n of value) {
+      if (typeof n !== 'number' || !(n >= 0 && n < 256)) throw new TypeError('D1 BLOB 参数必须是字节数组')
+    }
+  }
+  if (Array.isArray(value) || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return new Uint8Array(value)
+  throw new TypeError('D1 不支持该参数类型')
+}
+
+// 未绑定时 SQLite 会把占位符展开为 NULL，引号、注释里的问号原样保留。
+function bindings(stmt, values, namedNumbers) {
+  const { sourceSQL, expandedSQL } = stmt
+  let slots = 0
+  let shift = 0
+  const named = new Map()
+  for (const m of sourceSQL.matchAll(/\?(\d*)/g)) {
+    if (expandedSQL[m.index + shift] === '?') continue
+    shift += 'NULL'.length - m[0].length
+    const slot = Number(m[1]) || slots + 1
+    slots = Math.max(slots, slot)
+    if (namedNumbers && m[1] && !named.has(slot)) named.set(slot, m[0])
+  }
+  if (slots > 100 || values.length > 100) throw new RangeError('D1 每条 SQL 最多绑定 100 个参数')
+  if (slots !== values.length) throw new RangeError('D1 参数数量不匹配')
+  if (!named.size) return values
+  const args = Object.fromEntries([...named].map(([slot, key]) => [key, values[slot - 1]]))
+  return [args, ...values.filter((_, i) => !named.has(i + 1))]
+}
+
 function memoryDB(sqlite, count, total) {
   // 共用一条 SQLite 连接，事务中不能 await，否则并发的独立写入会跟着一起回滚。
   const allSync = Symbol('allSync')
+  // Node 22.13 的 ?1 要按名称绑定，较新版按位置绑定。
+  const namedNumbers = sqlite.prepare('SELECT ?1, ? AS v').get({ '?1': 1 }, 2).v === 2
+  const lastId = sqlite.prepare('SELECT last_insert_rowid() AS id')
   function transaction(fn) {
     sqlite.exec('BEGIN')
     try {
@@ -56,41 +91,44 @@ function memoryDB(sqlite, count, total) {
   return {
     prepare: function prepare(sql, values = []) {
       // 延迟到执行时才编译，缺表等失败的尝试也计一次。
-      function execute() {
+      function query(raw = false) {
         count()
-        if (values.length > 100) throw new RangeError('D1 每条 SQL 最多绑定 100 个参数')
         const stmt = sqlite.prepare(sql)
         // Node 只编译第一条，别把尾部未执行的 SQL 当成成功。
         const tail = sql.slice(stmt.sourceSQL.length)
         if (tail.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, '').trim()) {
           throw new Error('离线 D1 的 prepare 仅支持单条 SQL，多条请用 exec 或 batch')
         }
-        return stmt
-      }
-      function queryAll() {
+        const args = bindings(stmt, values, namedNumbers)
+        if (raw) stmt.setReturnArrays?.(true)
         const before = total()
-        const results = execute().all(...values)
+        const results = stmt.all(...args)
+        for (const row of results) {
+          for (const key of Object.keys(row)) {
+            if (row[key] instanceof Uint8Array) row[key] = Array.from(row[key])
+          }
+        }
         return { success: true, results, meta: { changes: total() - before } }
       }
       return {
         bind(...args) {
-          return prepare(sql, args.map((v) => typeof v === 'boolean' ? Number(v) : v))
+          return prepare(sql, args.map(bindValue))
         },
         async run() {
-          const before = total()
-          const { lastInsertRowid } = execute().run(...values)
-          return { success: true, results: [], meta: { changes: total() - before, last_row_id: lastInsertRowid } }
+          const result = transaction(query)
+          result.meta.last_row_id = lastId.get().id
+          return result
         },
         async first(col) {
-          const result = execute().get(...values)
-          return (col ? result?.[col] : result) ?? null
+          const row = transaction(query).results[0]
+          return (col ? row?.[col] : row) ?? null
         },
-        [allSync]: queryAll,
+        [allSync]: query,
         async all() {
-          return queryAll()
+          return transaction(query)
         },
         async raw() {
-          return execute().all(...values).map((r) => Object.values(r))
+          return transaction(() => query(true)).results.map(Object.values)
         },
       }
     },

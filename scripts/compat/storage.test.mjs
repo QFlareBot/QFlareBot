@@ -40,6 +40,45 @@ it.runIf(sqlite)('重复 bind 保留各自的布尔参数，每条语句最多 1
   await expect(many(101)).rejects.toThrow('100')
 })
 
+it.runIf(sqlite)('按 SQLite 的实际占位符检查缺参、编号和重复引用', async () => {
+  const { db, take } = fixture()
+  const read = db.prepare(`SELECT '?1' AS [??], ?2 AS b, /* ?101 */ ?1 AS a, ?2 AS c, ? AS d, "?" AS e -- ?`)
+  expect(await read.bind(1, 2, 3).first()).toMatchObject({ a: 1, b: 2, c: 2, d: 3, e: '?' })
+  await expect(read.bind(1, 2).first()).rejects.toThrow('参数')
+  await expect(db.prepare('SELECT ?101').all()).rejects.toThrow('100')
+  await expect(db.batch([db.prepare('SELECT ?, ?').bind(1)])).rejects.toThrow('参数')
+  expect(await db.prepare('SELECT ?3 AS x').bind(1, 2, 3).first('x')).toBe(3)
+  expect(take()).toEqual({ d1: 5 })
+})
+
+it.runIf(sqlite)('单条语句 OR FAIL 也要回滚，保留执行计数', async () => {
+  const { db, take } = fixture()
+  await db.exec('CREATE TABLE t(id INTEGER PRIMARY KEY)')
+  take()
+  const insert = db.prepare('INSERT OR FAIL INTO t VALUES (1), (1)')
+  await expect(insert.run()).rejects.toThrow('UNIQUE')
+  expect(take()).toEqual({ d1: 1, changes: 1 })
+  expect(await db.prepare('SELECT * FROM t').first()).toBeNull()
+})
+
+it.runIf(sqlite)('字节数组与 ArrayBuffer 往返 BLOB，各查询入口均返回字节数组', async () => {
+  const { db } = fixture()
+  const bytes = [0, 65, 255]
+  const read = db.prepare('SELECT ? AS data')
+  expect(await read.bind(bytes).first('data')).toEqual(bytes)
+  expect(await read.bind(Uint8Array.from(bytes).buffer).raw()).toEqual([[bytes]])
+  expect((await read.bind(Uint8Array.from([1, ...bytes]).subarray(1)).all()).results).toEqual([{ data: bytes }])
+  expect((await db.batch([read.bind([])]))[0].results).toEqual([{ data: [] }])
+  await db.exec('CREATE TABLE t(v BLOB)')
+  expect((await db.prepare('INSERT INTO t VALUES (?) RETURNING v').bind(bytes).run()).results).toEqual([{ v: bytes }])
+  expect(await db.prepare('SELECT typeof(v) AS t FROM t').first('t')).toBe('blob')
+  // Miniflare 按元素转字节，DataView 没有可枚举的数组元素。
+  expect(await read.bind(new Uint16Array([65535])).first('data')).toEqual([255])
+  expect(await read.bind(new DataView(new ArrayBuffer(2))).first('data')).toEqual([])
+  expect(await read.bind([1.5, 255.9]).first('data')).toEqual([1, 255])
+  for (const bad of [[256], [-1], [NaN], ['1']]) expect(() => read.bind(bad)).toThrow('字节数组')
+})
+
 it.runIf(sqlite)('失败的 batch 不回滚同时发起的独立写入，计数保留回滚的改动', async () => {
   const { db, take } = fixture()
   await db.exec('CREATE TABLE t(id INTEGER PRIMARY KEY)')
