@@ -23,7 +23,7 @@ if (args.help) {
   console.log(`pnpm test:compat [--base <基线提交>] [--target <目标提交，默认 HEAD>]
   --plugins <目录>  插件 Git 仓库的父目录，默认框架的上级目录
   --fetch-missing  缺仓库或提交时，缓存对应的公开 GitHub 仓库
-  --refresh        将已登记仓库的新 HEAD 追加到 sources.json
+  --refresh        将已登记仓库的新 HEAD 追加到 sources.json，不能与 --base 同用
   --report <文件>   另存逐项 JSON 对照记录
 
 默认离线，只测 Git 提交。会运行插件代码，请只使用可信源码。`)
@@ -106,7 +106,7 @@ async function measure(ref, list, stage) {
 
   const load = (file) => import(pathToFileURL(join(cwd, 'apps/seed/scripts', file)).href)
   const { buildPluginIsolated } = await load('plugin-build.mjs')
-  const { compareDeclaredManifest } = await load('deploy-policy.mjs')
+  const { compareDeclaredManifest, stableStringify } = await load('deploy-policy.mjs')
   const queue = [...list]
   const rows = []
   async function pack() {
@@ -127,6 +127,13 @@ async function measure(ref, list, stage) {
       const { manifest, outFile } = built
       row.hash = createHash('sha256').update(readFileSync(outFile)).digest('hex')
       row.fields = compareDeclaredManifest(declared, manifest).fields ?? []
+      if (row.fields.length) {
+        row.fieldHashes = {}
+        for (const field of row.fields) {
+          const pair = stableStringify([declared[field], manifest[field]])
+          row.fieldHashes[field] = createHash('sha256').update(pair).digest('hex')
+        }
+      }
       const dest = join(src, 'market', item.key)
       mkdirSync(dest, { recursive: true })
       copyFileSync(outFile, join(dest, 'plugin.js'))
@@ -153,6 +160,7 @@ async function measure(ref, list, stage) {
 }
 
 try {
+  if (args.refresh && args.base !== undefined) throw new Error('--refresh 不能和 --base 同时使用')
   mkdirSync(home)
   const pins = json(lock)
   const list = samples(pins)

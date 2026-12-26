@@ -1,24 +1,26 @@
 // 未指定 --base 时，只豁免固定提交在特定环节的已知异常。
 const known = {
   'agent-85418c25': 'build', 'agent-c55af717': 'build', 'agent-138d472f': 'build',
-  'qqadmin-13d088af': 'events', 'wifepicker-00db168d': 'events',
+  // 仅豁免两条群消息事件缺失 priority: 10 的原始差异。
+  'qqadmin-13d088af': '清单 events 70f44de562a30c986117444c8f51a8ee623bfe6bb5f5ab9c6cc0abea0292b672',
+  'wifepicker-00db168d': '清单 events ca46eb7714ca326ed7cd7e73f0272548fef1e50617a6b2598dd78e000db77d1c',
   'llm-32d283d4': 'llm', 'llm-4ca07ee1': 'llm', 'llm-93fb155f': 'llm', 'llm-ccee9532': 'llm', 'llm-ecb3e3b1': 'llm',
 }
 
 function issues(row) {
   if (row.error) return ['打包 ' + row.error]
   return [
-    ...row.fields.map((field) => '清单 ' + field),
-    ...row.checks.filter((c) => !c.ok).map((c) => [c.mode, c.kind, c.label, c.sample].join(' ')),
+    ...row.fields.map((field) => `清单 ${field} ${row.fieldHashes?.[field] ?? '缺少摘要'}`),
+    // 保留完整调用序号，同一命令的前一次失败不能豁免后一次。
+    ...row.checks.flatMap((c, i) => c.ok ? [] : [`${c.mode} ${c.kind} ${c.label} #${i + 1} ${c.sample}`]),
   ]
 }
 
 function expected(key, issue) {
   switch (known[key]) {
     case 'build': return issue.startsWith('打包 插件 agent 的 durableObjects 键名与入口的导出名不一致')
-    case 'events': return issue === '清单 events'
     case 'llm': return /^\w+ command \/llm .*没有在 depends 中声明服务 llm/.test(issue)
-    default: return false
+    default: return issue === known[key]
   }
 }
 

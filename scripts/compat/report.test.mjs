@@ -1,3 +1,5 @@
+import { spawnSync } from 'node:child_process'
+import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
 import { compare, summarize } from './report.mjs'
 
@@ -31,4 +33,32 @@ it('同一命令重复执行，第二次结果变化或漏跑都能定位', () =
     expect(compare([{ ...row, checks }], base).changed).toEqual([[row.key, 'manifest', 'command', '/llm']])
   }
   expect(compare(base, base).changed).toEqual([])
+})
+
+it('同样的错误仅豁免原来的调用位置，第二次失败或错误位置互换都算回归', () => {
+  const base = [{ ...row, checks: [failure, check] }]
+  for (const checks of [[failure, failure], [check, failure]]) {
+    expect(compare([{ ...row, checks }], base).regressions).toEqual([[row.key, expect.stringContaining('#2')]])
+  }
+  expect(compare([{ ...row, checks: [check, check] }], base)).toEqual({ known: [], changed: [], regressions: [] })
+})
+
+it('旧版群管缺少事件优先级的豁免不覆盖同一字段的新差异', () => {
+  const old = {
+    ...row, key: 'qqadmin-13d088af', fields: ['events'],
+    fieldHashes: { events: '70f44de562a30c986117444c8f51a8ee623bfe6bb5f5ab9c6cc0abea0292b672' },
+  }
+  const changed = { ...old, fieldHashes: { events: 'missing-join-request' } }
+  for (const base of [undefined, [old]]) {
+    expect(compare([old], base).known).toEqual([old.key])
+    expect(compare([changed], base).regressions).toHaveLength(1)
+    expect(compare([{ ...old, fieldHashes: undefined }], base).regressions).toHaveLength(1)
+  }
+})
+
+it('拒绝同时对照基线和刷新固定样本', () => {
+  const cli = fileURLToPath(new URL('./run.mjs', import.meta.url))
+  const res = spawnSync(process.execPath, [cli, '--refresh', '--base', 'invalid:ref'], { encoding: 'utf8' })
+  expect(res.status).toBe(2)
+  expect(res.stderr).toContain('--refresh 不能和 --base 同时使用')
 })
