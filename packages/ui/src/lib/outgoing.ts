@@ -2,6 +2,40 @@
  * 调试页把插件的出站消息画成聊天气泡：从 OutgoingMessage（字符串，或 text / image / media / markdown / keyboard / quote）
  * 里拆出要显示的几块。字段与 @qqbot/sdk 的 OutgoingMessage、Keyboard 对应；面板不依赖 sdk，这里只取显示要用的。
  */
+import type { TestEventResult } from '../api/types.js'
+
+/** 流式分片按消息序号归并。旧响应没有序号时，仍按收到的顺序拼接，遇到跳号保留单片。 */
+export function previewReplies({ outbox, streams = [] }: Pick<TestEventResult, 'outbox' | 'streams'>) {
+  const replies = outbox.map(({ message, target, options }) => ({
+    message,
+    label: `→ ${target.scene}:${target.id}`,
+    seq: typeof options?.msgSeq === 'number' ? options.msgSeq : undefined,
+  }))
+  type Stream = { message: string; seq?: number; next: number }
+  const groups: Stream[] = []
+  const open = new Map<number | undefined, Stream>()
+  for (const { msgSeq: seq, index, content, final } of streams) {
+    let group = open.get(seq)
+    const contiguous = index === (group?.next ?? 0)
+    if (!group || !contiguous) {
+      group = { message: '', seq, next: 0 }
+      groups.push(group)
+    }
+    group.message += content
+    if (final || !contiguous) open.delete(seq)
+    else {
+      group.next++
+      open.set(seq, group)
+    }
+  }
+  // 只和有序号的回复比较，普通消息和主动发送仍保留原顺序。
+  for (const { message, seq } of groups) {
+    if (!message) continue
+    const at = replies.findIndex((o) => seq !== undefined && o.seq !== undefined && o.seq > seq)
+    replies.splice(at < 0 ? replies.length : at, 0, { message, seq, label: '流式回复' })
+  }
+  return replies
+}
 
 export interface PreviewButton {
   id: string

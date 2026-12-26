@@ -8,7 +8,11 @@ import SimulatorPanel from './SimulatorPanel.vue'
 
 let wrapper: VueWrapper
 
-function mountSimulator(commandPrefixes?: string[], streams: TestEventResult['streams'] = []) {
+function mountSimulator(
+  commandPrefixes?: string[],
+  streams: TestEventResult['streams'] = [],
+  outbox: TestEventResult['outbox'] = [],
+) {
   vi.spyOn(api, 'status').mockResolvedValue({
     ok: true, runtime: '0.9.2', projection: null, bot: null, webhookPath: '/webhook', stats: null,
     bindings: { kv: true, d1: true, r2: false },
@@ -21,7 +25,7 @@ function mountSimulator(commandPrefixes?: string[], streams: TestEventResult['st
     }],
   })
   const send = vi.spyOn(api, 'testEvent').mockResolvedValue({
-    ok: true, matched: [], errors: [], outbox: [], acks: [], recalls: [], streams,
+    ok: true, matched: [], errors: [], outbox, acks: [], recalls: [], streams,
     session: { event: 'qq.c2c.message', scene: 'c2c', userId: 'U', content: '', canReply: true, interaction: null },
   })
   wrapper = mount(SimulatorPanel)
@@ -50,6 +54,43 @@ it.each([
   await wrapper.findAll('button').find((b) => b.text() === prefix + 'sid')!.trigger('click')
   expect(input.element.value).toBe(prefix + 'sid')
   expect(send).toHaveBeenCalledTimes(1)
+})
+
+it('重叠前缀下仅给歧义命令加空格，预填、提示、快捷发送和补全保持一致', async () => {
+  const send = mountSimulator(['!', '!si', '/'])
+  await flushPromises()
+  const input = wrapper.get<HTMLInputElement>('[aria-label="消息内容"]')
+  expect(input.element.value).toBe('! sid')
+  expect(input.element.placeholder).toContain('! sid')
+  await wrapper.findAll('button').find((b) => b.text() === '! sid')!.trigger('click')
+  await flushPromises()
+  expect(send).toHaveBeenCalledWith(expect.objectContaining({ content: '! sid' }))
+  await wrapper.findAll('button').find((b) => b.text() === '!id')!.trigger('click')
+  expect(input.element.value).toBe('!id')
+  await wrapper.findAll('button').find((b) => b.text() === '! sid')!.trigger('click')
+  expect(input.element.value).toBe('! sid')
+})
+
+it.each([
+  { prefixes: ['', 'si'], expected: 'si sid' },
+  { prefixes: ['!', '!si', '! si'], expected: '! si sid' },
+])('旧配置 $prefixes 加空格仍有歧义时选用最长前缀', async ({ prefixes, expected }) => {
+  mountSimulator(prefixes)
+  await flushPromises()
+  expect(wrapper.get<HTMLInputElement>('[aria-label="消息内容"]').element.value).toBe(expected)
+})
+
+it('流式回复按消息序号穿插在普通回复之间，保留原始分片', async () => {
+  const target = { scene: 'c2c', id: 'U' }
+  mountSimulator(undefined, [
+    { msgSeq: 1, index: 0, content: '首', final: false },
+    { msgSeq: 3, index: 0, content: '最后', final: true },
+    { msgSeq: 1, index: 1, content: '先', final: true },
+  ], [{ target, message: '接着', options: { msgSeq: 2 } }])
+  await flushPromises()
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.findAllComponents(ChatMessage).map((reply) => reply.props('message'))).toEqual(['首先', '接着', '最后'])
 })
 
 it('流式回复按消息序号分组，兼容旧版顺序分片，展开详情保留原分片', async () => {

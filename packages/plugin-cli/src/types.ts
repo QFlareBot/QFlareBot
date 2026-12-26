@@ -233,6 +233,7 @@ export interface CapturedLog {
 export interface DryRunOutboxItem {
   target: { scene: string; id: string }
   message: unknown
+  options?: { msgSeq?: number; [key: string]: unknown }
 }
 
 export interface TestEventResponse {

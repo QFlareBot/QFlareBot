@@ -8,6 +8,7 @@ import type {
   CapturedLog,
   DryRunOutboxItem,
   StatusPluginInfo,
+  TestEventResponse,
   WaitForBuildResult,
 } from '../types.js'
 
@@ -200,8 +201,27 @@ export function formatMessagePreview(msg: unknown): string {
   return typeof msg === 'string' ? msg : JSON.stringify(msg)
 }
 
-export function printOutbox(outbox: readonly DryRunOutboxItem[], log: (line: string) => void): void {
-  for (const o of outbox) log(`  → [${o.target.scene}:${o.target.id}] ${formatMessagePreview(o.message)}`)
+export function printOutbox(
+  outbox: readonly DryRunOutboxItem[],
+  log: (line: string) => void,
+  streams: TestEventResponse['streams'] = [],
+): void {
+  const lines = outbox.map((o) => ({
+    seq: o.options?.msgSeq,
+    text: `  → [${o.target.scene}:${o.target.id}] ${formatMessagePreview(o.message)}`,
+  }))
+  // 单流显示完整文本，交错流保留分片。旧响应没有序号时仍追加到普通回复后面。
+  function insert(seq: number | undefined, text: string) {
+    const at = lines.findIndex((line) => seq !== undefined && line.seq !== undefined && line.seq > seq)
+    lines.splice(at < 0 ? lines.length : at, 0, { seq, text })
+  }
+  const first = streams[0]
+  if (first && streams.every((s, i) => s.index === i && s.msgSeq === first.msgSeq)) {
+    insert(first.msgSeq, `流式回复：${streams.map((s) => s.content).join('')}`)
+  } else {
+    for (const s of streams) insert(s.msgSeq, `流式分片（${s.msgSeq ?? '-'}/${s.index}）：${s.content}`)
+  }
+  for (const line of lines) log(line.text)
 }
 
 export function printLogs(logs: readonly CapturedLog[] | undefined, log: (line: string) => void): void {
