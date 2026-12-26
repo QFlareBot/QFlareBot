@@ -2,9 +2,10 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, nextTick } from 'vue'
 import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
-import { api, session } from '../api/client.js'
+import { api, ApiError, session } from '../api/client.js'
 import type { Snapshot, Status } from '../api/types.js'
 import ConfirmHost from '../components/ConfirmHost.vue'
+import PermissionSection from '../components/settings/PermissionSection.vue'
 import SidePanel from '../components/shell/SidePanel.vue'
 import { useAuth } from '../composables/useAuth.js'
 import { useConfirmHost } from '../composables/useConfirm.js'
@@ -70,6 +71,79 @@ afterEach(() => {
 })
 
 describe('SettingsPage', () => {
+  it('别处改过管理员时只重试回复文案，后续改管理员使用保存后的版本', async () => {
+    vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
+    const latest = { ...SNAPSHOT_FIXTURE, revision: 2, admins: ['admin-2'] }
+    vi.spyOn(api, 'snapshot')
+      .mockResolvedValueOnce({ ok: true, snapshot: SNAPSHOT_FIXTURE })
+      .mockResolvedValueOnce({ ok: true, snapshot: latest })
+    const patch = vi.spyOn(api, 'patchSettings')
+      .mockRejectedValueOnce(new ApiError(409, '快照已被修改'))
+      .mockResolvedValueOnce({ ok: true, snapshot: { ...latest, revision: 3, permissionDeniedReply: undefined } })
+      .mockResolvedValueOnce({ ok: true, snapshot: { revision: 4, plugins: {}, admins: ['admin-3'] } })
+    wrapper = mount(PermissionSection)
+    await flushPromises()
+    await wrapper.get('#deny-reply').setValue('')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch.mock.calls).toEqual([
+      [{ expectedRevision: 1, permissionDeniedReply: null }],
+      [{ expectedRevision: 2, permissionDeniedReply: null }],
+    ])
+    expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('admin-2')
+    expect(wrapper.text()).not.toContain('未保存')
+    await wrapper.get('#admins').setValue('admin-3')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 3, admins: ['admin-3'] })
+  })
+
+  it('保存回复途中才编辑名单时，下一次保存仍能识别异地名单冲突', async () => {
+    vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
+    const pending = deferred<{ ok: true; snapshot: Snapshot }>()
+    const other = { ...SNAPSHOT_FIXTURE, revision: 2, admins: ['other'] }
+    const latest = { ...other, revision: 3, permissionDeniedReply: '拒绝' }
+    vi.spyOn(api, 'snapshot')
+      .mockResolvedValueOnce({ ok: true, snapshot: SNAPSHOT_FIXTURE })
+      .mockResolvedValueOnce({ ok: true, snapshot: other })
+      .mockResolvedValueOnce({ ok: true, snapshot: latest })
+    const conflict = new ApiError(409, '快照已被修改')
+    const patch = vi.spyOn(api, 'patchSettings')
+      .mockRejectedValueOnce(conflict)
+      .mockReturnValueOnce(pending.promise)
+      .mockRejectedValueOnce(conflict)
+    wrapper = mount(PermissionSection)
+    await flushPromises()
+    await wrapper.get('#deny-reply').setValue('拒绝')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('#admins').setValue('draft')
+    pending.resolve({ ok: true, snapshot: latest })
+    await flushPromises()
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenCalledTimes(3)
+    expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 1, admins: ['draft'] })
+    expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('draft')
+    expect(wrapper.text()).toContain('未保存')
+  })
+
+  it('两页都改管理员时保留本页草稿，不自动覆盖另一页的保存', async () => {
+    vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
+    vi.spyOn(api, 'snapshot')
+      .mockResolvedValueOnce({ ok: true, snapshot: SNAPSHOT_FIXTURE })
+      .mockResolvedValueOnce({ ok: true, snapshot: { ...SNAPSHOT_FIXTURE, revision: 2, admins: ['other'] } })
+    const patch = vi.spyOn(api, 'patchSettings').mockRejectedValue(new ApiError(409, '快照已被修改'))
+    wrapper = mount(PermissionSection)
+    await flushPromises()
+    await wrapper.get('#admins').setValue('draft')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenCalledTimes(1)
+    expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('draft')
+    expect(wrapper.text()).toContain('未保存')
+  })
+
   it('有未保存修改时点击退出登录：取消保持登录态与草稿完整，确认后清空会话并跳到 /login', async () => {
     vi.spyOn(api, 'login').mockResolvedValueOnce({ ok: true, session: 'sess-1' })
     await useAuth().login('admin-secret')

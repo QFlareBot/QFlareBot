@@ -113,7 +113,7 @@ export const api = {
   snapshot: () => request<{ ok: true; snapshot: Snapshot }>('GET', '/snapshot'),
   putSnapshot: (snapshot: Snapshot) => request<{ ok: true; snapshot: Snapshot }>('PUT', '/snapshot', snapshot),
   /** 只改顶层设置字段，服务端在最新快照上合并；值为 null 表示清掉 */
-  patchSettings: (patch: SettingsPatch) => request<{ ok: true; snapshot: Snapshot }>('PATCH', '/snapshot', patch),
+  patchSettings: (patch: SettingsPatch & { expectedRevision?: number }) => request<{ ok: true; snapshot: Snapshot }>('PATCH', '/snapshot', patch),
   patchPlugin: (name: string, patch: { enabled?: boolean; config?: unknown; priority?: number; groups?: GroupScope | null }) =>
     request<{ ok: true; revision: number }>('PATCH', `/plugins/${encodeURIComponent(name)}`, patch),
   bridgeToken: (name: string) => request<{ ok: true; token: string }>('POST', `/plugins/${encodeURIComponent(name)}/bridge`),

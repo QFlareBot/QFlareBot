@@ -1,7 +1,26 @@
 import { ref } from 'vue'
-import { api, type SettingsPatch } from '../api/client.js'
+import { api, ApiError, type SettingsPatch } from '../api/client.js'
+import type { Snapshot } from '../api/types.js'
+import { sameValue } from '../lib/schemaState.js'
 import { useStatus } from './useStatus.js'
 import { useToast } from './useToast.js'
+
+/** 提供了编辑前的快照时，若别处只改了无关字段，就用最新版本重试一次。 */
+async function patchSettings(patch: SettingsPatch, base?: Snapshot) {
+  if (!base) return api.patchSettings(patch)
+  try {
+    return await api.patchSettings({ ...patch, expectedRevision: base.revision })
+  } catch (e) {
+    if (!(e instanceof ApiError) || e.status !== 409) throw e
+    const { snapshot } = await api.snapshot()
+    if (snapshot.revision <= base.revision) throw e
+    const fields = Object.keys(patch) as (keyof SettingsPatch)[]
+    if (fields.some((key) => !sameValue(base[key], snapshot[key]))) {
+      throw new Error('同一项设置已在别处修改。草稿已保留，请复制后刷新核对。')
+    }
+    return api.patchSettings({ ...patch, expectedRevision: snapshot.revision })
+  }
+}
 
 /** 设置页各分区共用：只把改了的字段交给服务端合并 */
 export function useSettingsPatch() {
@@ -9,20 +28,16 @@ export function useSettingsPatch() {
   const { push } = useToast()
   const saving = ref(false)
 
-  async function save(patch: Partial<Record<keyof SettingsPatch, unknown>>): Promise<boolean> {
+  async function save(patch: SettingsPatch, base?: Snapshot): Promise<Snapshot | null> {
     saving.value = true
     try {
-      // 以前读整份快照再 PUT 回去，两次往返之间别处保存的插件配置会被盖掉。
-      // 值是 undefined 的字段（比如清空了权限不足回复）换成 null，JSON 里才留得住「清掉」这个意思
-      const body: Record<string, unknown> = {}
-      for (const [key, value] of Object.entries(patch)) body[key] = value === undefined ? null : value
-      await api.patchSettings(body as SettingsPatch)
+      const { snapshot } = await patchSettings(patch, base)
       await refresh()
       push('已保存', 'success')
-      return true
+      return snapshot
     } catch (e) {
       push(`保存失败：${(e as Error).message}`, 'error')
-      return false
+      return null
     } finally {
       saving.value = false
     }

@@ -1,9 +1,11 @@
 <script setup lang="ts">
 /** 权限：Bot 管理员名单（逐条输入）与权限不足时的回复 */
-import { computed, onMounted, ref } from 'vue'
-import { api } from '../../api/client.js'
+import { computed, onMounted, ref, shallowRef } from 'vue'
+import { api, type SettingsPatch } from '../../api/client.js'
+import type { Snapshot } from '../../api/types.js'
 import { useSettingsPatch } from '../../composables/useSettingsPatch.js'
 import { trackUnsaved } from '../../composables/useUnsavedGuard.js'
+import { sameList } from '../../lib/listInput.js'
 import QBadge from '../ui/QBadge.vue'
 import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
@@ -13,30 +15,29 @@ import QListInput from '../ui/QListInput.vue'
 import QSkeleton from '../ui/QSkeleton.vue'
 
 const { saving, save } = useSettingsPatch()
-const loaded = ref(false)
+const saved = shallowRef<Snapshot>()
 /** 读不到现有名单就不给保存：不然存进去的是空名单，把原来的管理员全清掉 */
 const loadError = ref('')
 const admins = ref<string[]>([])
-const savedAdmins = ref<string[]>([])
+const savedAdmins = computed(() => saved.value?.admins ?? [])
 const denyReply = ref('')
-const savedDenyReply = ref('')
+const savedDenyReply = computed(() => saved.value?.permissionDeniedReply ?? '')
 /** 撤销时换 key 重建列表输入框，顺带清掉未提交的空行 */
 const formKey = ref(0)
 
 onMounted(async () => {
   try {
     const { snapshot } = await api.snapshot()
-    admins.value = [...(snapshot.admins ?? [])]
-    savedAdmins.value = [...admins.value]
-    denyReply.value = savedDenyReply.value = snapshot.permissionDeniedReply ?? ''
-    loaded.value = true
+    saved.value = snapshot
+    admins.value = [...savedAdmins.value]
+    denyReply.value = savedDenyReply.value
   } catch (e) {
     loadError.value = (e as Error).message
   }
 })
 
 const dirty = computed(
-  () => loaded.value && (JSON.stringify(admins.value) !== JSON.stringify(savedAdmins.value) || denyReply.value !== savedDenyReply.value),
+  () => !!saved.value && (!sameList(admins.value, savedAdmins.value) || denyReply.value !== savedDenyReply.value),
 )
 trackUnsaved(() => dirty.value)
 
@@ -47,15 +48,27 @@ function undo() {
 }
 
 async function submit() {
-  if (!loaded.value) return
+  const base = saved.value
+  if (!base || !dirty.value || saving.value) return
   const nextAdmins = [...admins.value]
   const draftReply = denyReply.value
-  const nextReply = draftReply.trim()
-  if (await save({ admins: nextAdmins, permissionDeniedReply: nextReply || undefined })) {
-    savedAdmins.value = nextAdmins
-    savedDenyReply.value = nextReply
-    if (denyReply.value === draftReply) denyReply.value = nextReply
+  const patch: SettingsPatch = {}
+  if (!sameList(nextAdmins, savedAdmins.value)) patch.admins = nextAdmins
+  if (draftReply !== savedDenyReply.value) patch.permissionDeniedReply = draftReply.trim() || null
+  const snapshot = await save(patch, base)
+  if (!snapshot) return
+  // 请求发出后才开始编辑的字段仍基于旧值，下次保存要能检测到这期间的异地修改。
+  const editingAdmins = !sameList(admins.value, nextAdmins)
+  const editingReply = denyReply.value !== draftReply
+  if (editingAdmins && !('admins' in patch) && !sameList(nextAdmins, snapshot.admins ?? [])) {
+    saved.value = { ...snapshot, revision: base.revision, admins: base.admins }
+  } else if (editingReply && !('permissionDeniedReply' in patch) && draftReply !== (snapshot.permissionDeniedReply ?? '')) {
+    saved.value = { ...snapshot, revision: base.revision, permissionDeniedReply: base.permissionDeniedReply }
+  } else {
+    saved.value = snapshot
   }
+  if (!editingAdmins) admins.value = [...savedAdmins.value]
+  if (!editingReply) denyReply.value = savedDenyReply.value
 }
 </script>
 
@@ -63,7 +76,7 @@ async function submit() {
   <QCard title="权限" description="命令可以声明 bot_admin / group_admin / member 三档，高的一档自动满足低的；按钮回调没有门槛，由插件自己判断">
     <template v-if="dirty" #actions><QBadge tone="warning">未保存</QBadge></template>
     <p v-if="loadError" class="rounded-md bg-danger-bg px-3 py-2 text-sm text-danger">读取权限设置失败：{{ loadError }}。刷新页面重试。</p>
-    <QSkeleton v-else-if="!loaded" :rows="2" label="正在读取权限设置" />
+    <QSkeleton v-else-if="!saved" :rows="2" label="正在读取权限设置" />
     <form v-else :key="formKey" class="flex flex-col gap-5" @submit.prevent="submit">
       <QField id="admins" label="Bot 管理员（超级管理员）" hint="用户的 openid；在会话里发 /sid 可查到自己的。可以一次粘贴多个">
         <template #default="{ describedBy }">
