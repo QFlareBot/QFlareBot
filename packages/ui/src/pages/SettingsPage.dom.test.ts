@@ -197,16 +197,60 @@ describe('SettingsPage', () => {
     expect(form.text()).not.toContain('未保存')
   })
 
-  it('冲突后手动对齐远端名单，后续修改以远端版本为准', async () => {
+  it.each([['#admins', 'other'], ['#deny-reply', '仅管理员']])('冲突后连续输入经过远端值，%s 仍按原版本保存', async (field, remote) => {
+    const { form, patch } = await conflictOn(field)
+    patch.mockRejectedValueOnce(new ApiError(409, '快照已被修改'))
+    const input = form.get<HTMLInputElement>(field)
+    await input.trigger('focusin')
+    await input.setValue(remote)
+    await input.setValue(remote + '2')
+    await form.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenLastCalledWith(expect.objectContaining({ expectedRevision: 1 }))
+    expect(input.element.value).toBe(remote + '2')
+  })
+
+  it('冲突后手动对齐远端名单，重新聚焦编辑时以远端版本为准', async () => {
     const { form, patch } = await conflictOn('#admins')
     patch.mockResolvedValueOnce({ ok: true, snapshot: { ...SNAPSHOT_FIXTURE, revision: 3 } })
     await form.get('#admins').setValue('other')
     expect(form.text()).not.toContain('未保存')
+    await form.get('#admins').trigger('focusin')
     await form.get('#admins').setValue('openid-admin-1')
     await form.get('form').trigger('submit')
     await flushPromises()
     expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 2, admins: ['openid-admin-1'] })
     expect(form.text()).not.toContain('未保存')
+  })
+
+  it('权限保存重试期间改回远端值，切页仍需确认，取消后保留草稿', async () => {
+    const remote = { ...SNAPSHOT_FIXTURE, revision: 2, admins: [] }
+    const pending = deferred<{ ok: true; snapshot: Snapshot }>()
+    vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
+    vi.spyOn(api, 'snapshot')
+      .mockResolvedValueOnce({ ok: true, snapshot: SNAPSHOT_FIXTURE })
+      .mockResolvedValueOnce({ ok: true, snapshot: remote })
+    vi.spyOn(api, 'patchSettings')
+      .mockRejectedValueOnce(new ApiError(409, '快照已被修改'))
+      .mockReturnValueOnce(pending.promise)
+    const router = createTestRouter()
+    await router.push('/settings?section=permission')
+    wrapper = mount(ShellTestApp, { global: { plugins: [router] } })
+    await flushPromises()
+    await wrapper.get('#deny-reply').setValue('拒绝')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    await wrapper.get('#admins').setValue('')
+    await wrapper.get('#deny-reply').setValue(SNAPSHOT_FIXTURE.permissionDeniedReply)
+    const nav = router.push('/plugins')
+    await flushPromises()
+    expect(useConfirmHost().pending.value).toBeTruthy()
+    useConfirmHost().settle(null)
+    await nav
+    pending.resolve({ ok: true, snapshot: { ...remote, revision: 3, permissionDeniedReply: '拒绝' } })
+    await flushPromises()
+    expect(wrapper.get<HTMLInputElement>('#deny-reply').element.value).toBe(SNAPSHOT_FIXTURE.permissionDeniedReply)
+    expect(wrapper.text()).toContain('未保存')
   })
 
   it('有未保存修改时点击退出登录：取消保持登录态与草稿完整，确认后清空会话并跳到 /login', async () => {

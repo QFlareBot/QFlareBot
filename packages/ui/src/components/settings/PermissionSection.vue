@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 权限：Bot 管理员名单（逐条输入）与权限不足时的回复 */
-import { computed, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, ref, shallowRef } from 'vue'
 import { api, type SettingsPatch } from '../../api/client.js'
 import type { Snapshot } from '../../api/types.js'
 import { useSettingsPatch } from '../../composables/useSettingsPatch.js'
@@ -42,11 +42,12 @@ onMounted(async () => {
 const adminsChanged = computed(() => !sameList(admins.value, savedAdmins.value))
 const replyChanged = computed(() => denyReply.value !== savedDenyReply.value)
 const dirty = computed(() => adminsChanged.value || replyChanged.value)
-trackUnsaved(() => dirty.value)
-// 撤销或手动改到与远端一致后，后续编辑都从最新版本开始。
-watch([dirty, saving], ([changed, busy]) => {
-  if (!changed && !busy && latest.value) draftBase.value = latest.value
-})
+trackUnsaved(() => dirty.value || saving.value)
+
+// 只在开始下一次编辑时采用已对齐的版本，避免把连续输入中的短暂相等当作确认。
+function beginEdit() {
+  if (!dirty.value && !saving.value) draftBase.value = saved.value
+}
 
 const changes = computed(() => {
   const base = draftBase.value
@@ -60,6 +61,7 @@ const changes = computed(() => {
 })
 
 function undo() {
+  draftBase.value = saved.value
   admins.value = [...savedAdmins.value]
   denyReply.value = savedDenyReply.value
   formKey.value++
@@ -93,7 +95,7 @@ async function submit() {
     <template v-if="dirty" #actions><QBadge tone="warning">未保存</QBadge></template>
     <p v-if="loadError" class="rounded-md bg-danger-bg px-3 py-2 text-sm text-danger">读取权限设置失败：{{ loadError }}。刷新页面重试。</p>
     <QSkeleton v-else-if="!draftBase" :rows="2" label="正在读取权限设置" />
-    <form v-else :key="formKey" class="flex flex-col gap-5" @submit.prevent="submit">
+    <form v-else :key="formKey" class="flex flex-col gap-5" @focusin="beginEdit" @submit.prevent="submit">
       <QField id="admins" label="Bot 管理员（超级管理员）" hint="用户的 openid；在会话里发 /sid 可查到自己的。可以一次粘贴多个">
         <template #default="{ describedBy }">
           <QListInput id="admins" v-model="admins" mono separator="any" label="管理员 openid" add-label="添加管理员" :described-by="describedBy" />
