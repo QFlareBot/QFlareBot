@@ -83,7 +83,13 @@ npm test                 # @qqbot/sdk/testing 提供 runCommand / createMockSess
 
 ### 在插件仓库里测兼容性
 
-按模板布局开发的老插件可以按需复制 [CI 工作流](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/.github/workflows/ci.yml) 和 [契约测试](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/src/compat.test.ts)，保留自己的业务测试。安装插件不要求这些文件。以上面的 `remember` 为例，把下面的用例放进 `src/index.test.ts` 就能同时检查回复和存储结果。
+老插件可以自愿接入，安装和运行都不要求这些测试文件。保留自己的业务测试，接入时检查三处。
+
+1. 复制[契约测试](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/src/compat.test.ts)，按插件实际入口调整导入路径。
+2. Node 无法直接加载 `cloudflare:workers`。没有 Vitest 配置时复制[模板配置](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/vitest.config.ts)，已有配置只需合并缺少的 `resolve.alias`。先构建 `@qqbot/plugin-cli`，确保别名指向的桩文件存在。
+3. 采用 [CI 工作流](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/.github/workflows/ci.yml) 时，框架检出目录要与插件 `package.json` 的 `file:` 路径一致。模板使用 `../QFlareBot`，如果本地用的是 `../qqbot-workers`，同步调整工作流中的框架目录。
+
+以上面的 `remember` 为例，把下面的用例放进 `src/index.test.ts` 就能同时检查回复和存储结果。
 
 ```ts
 import { expect, it } from 'vitest'
@@ -99,7 +105,7 @@ it('remember 按发消息的人保存内容', async () => {
 
 插件仓库收到 PR、向 `main` 推送或推送 `v*` 标签时，CI 分别用框架最新正式版和 `main` 构建、比对清单并运行 `npm test`。也可以在 Actions → CI 手动触发。类型检查只用 `main`，旧 SDK 可能还没有插件已做降级处理的可选字段。
 
-契约测试用每一版的 SDK 校验声明清单，还检查 `apiVersion` 能否覆盖源码显式声明的最低版本，以及必需的 `core.tools` 和 `core.commands`。两版通过不能保证兼容所有历史版本。可选依赖要补测服务缺失时的行为，处理器里用到的 SDK 函数仍要按第 2 节核对引入版本。`runCommand` 直接调用处理器，路由、权限和真实 QQ 投递需要另测。
+契约测试用每一版的 SDK 校验清单，对照源码检查依赖是否同步、必需的 `core.*` 服务名与最低 `apiVersion` 是否匹配。可选依赖要补测服务缺失时的行为。两版通过不能保证兼容所有历史版本，处理器里用到的 SDK 函数仍要按第 2 节核对引入版本。`runCommand` 直接调用处理器，路由、权限和真实 QQ 投递需要另测。
 
 ## 2. 规则
 
