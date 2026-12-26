@@ -44,26 +44,62 @@ export function summarize(rows) {
 /** 逐个样本比较，避免一个旧问题恢复把另一个新问题抵消。 */
 export function compare(rows, baseline) {
   const before = new Map(baseline?.map((r) => [r.key, r]))
-  const result = { known: [], regressions: [], changed: [] }
+  const result = { known: [], regressions: [], changed: [], increases: [] }
   for (const row of rows) {
     const old = before.get(row.key)
     const errors = issues(row)
     const prior = old && issues(old)
     const added = errors.filter((issue) => !(prior ? prior.includes(issue) : expected(row.key, issue)))
-    if (added.length) {
-      result.regressions.push([row.key, ...added])
-      continue
-    }
-    if (errors.length) result.known.push(row.key)
+    if (added.length) result.regressions.push([row.key, ...added])
+    else if (errors.length) result.known.push(row.key)
     if (!old?.hash || !row.hash) continue
     // 同一命令可能执行多次。按顺序比对调用及输出，排除原来失败、这次恢复的用例。
-    const index = old.checks.findIndex((c, i) => {
-      const next = row.checks[i]
-      return !next || c.mode !== next.mode || c.kind !== next.kind || c.label !== next.label ||
-        (c.ok === next.ok && c.hash !== next.hash)
-    })
-    const first = old.checks[index] ?? row.checks[old.checks.length]
-    if (first) result.changed.push([row.key, first.mode, first.kind, first.label])
+    let first
+    for (let i = 0; i < Math.max(old.checks.length, row.checks.length); i++) {
+      const prev = old.checks[i]
+      const c = row.checks[i]
+      if (!prev || !c || prev.mode !== c.mode || prev.kind !== c.kind || prev.label !== c.label) {
+        first ??= prev ?? c
+        continue
+      }
+      if (prev.ok === c.ok && prev.hash !== c.hash) first ??= prev
+      if (prev.ok && c.ok) {
+        const action = c.kind === 'scheduled' ? 'scheduled 整轮' : `${c.kind} ${c.label}`
+        const label = `${row.key} ${c.mode} #${i + 1} ${action}`
+        result.increases.push(...increasesFor(label, c.usage, prev.usage))
+      }
+    }
+    if (first && !added.length) result.changed.push([row.key, first.mode, first.kind, first.label])
   }
   return result
+}
+
+// 每个场景独立设上限，没列出的计数均为 0。
+const budgets = {
+  'miss-cold': { d1: 4, changes: 1, 'kv.get': 1 },
+  'miss-warm': { d1: 1, changes: 1 },
+  'command-cold': { d1: 4, changes: 1, 'kv.get': 2, 'kv.put': 1 },
+  'command-warm': { d1: 1, changes: 1 },
+  'command-duplicate': { d1: 1 },
+  'kv-only-cold': { 'kv.get': 3, 'kv.put': 2 },
+  'kv-only-warm': { 'kv.get': 1, 'kv.put': 1 },
+  'kv-only-duplicate': { 'kv.get': 1 },
+  'cron-cold': { d1: 11 },
+  'cron-warm': { d1: 1 },
+  'cron-ledger': { d1: 2 },
+}
+
+function increasesFor(label, usage, limit) {
+  const increases = []
+  for (const [key, n] of Object.entries(usage)) {
+    if (n > (limit[key] ?? 0)) increases.push([label, key, limit[key] ?? 0, n])
+  }
+  return increases
+}
+
+export function quotaIncreases(usage, before = budgets) {
+  return Object.keys(budgets).flatMap((label) => {
+    if (!usage[label] || !before[label]) throw new Error('缺少额度场景 ' + label)
+    return increasesFor(label, usage[label], before[label])
+  })
 }

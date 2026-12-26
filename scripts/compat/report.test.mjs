@@ -1,9 +1,9 @@
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { compare, summarize } from './report.mjs'
+import { compare, quotaIncreases, summarize } from './report.mjs'
 
-const check = { mode: 'manifest', kind: 'command', label: '/llm', ok: true, hash: 'a', sample: 'ok' }
+const check = { mode: 'manifest', kind: 'command', label: '/llm', ok: true, hash: 'a', sample: 'ok', usage: {} }
 const row = { key: 'llm-32d283d4', hash: 'built', fields: [], checks: [check] }
 const failure = { ...check, ok: false, hash: 'b', sample: '插件 llm 没有在 depends 中声明服务 llm' }
 
@@ -12,7 +12,7 @@ it('仅固定样本的已知错误可以通过，新样本或新原因仍报告�
   expect(compare([old]).known).toEqual([old.key])
   expect(compare([{ ...old, key: 'llm-00000000' }]).regressions).toHaveLength(1)
   expect(compare([{ ...row, checks: [{ ...failure, sample: '其他异常' }] }]).regressions).toHaveLength(1)
-  expect(compare([row], [old])).toEqual({ known: [], changed: [], regressions: [] })
+  expect(compare([row], [old])).toEqual({ known: [], changed: [], regressions: [], increases: [] })
 })
 
 it('已知异常恢复不能抵消另一份样本的打包错误', () => {
@@ -40,7 +40,31 @@ it('同样的错误仅豁免原来的调用位置，第二次失败或错误位�
   for (const checks of [[failure, failure], [check, failure]]) {
     expect(compare([{ ...row, checks }], base).regressions).toEqual([[row.key, expect.stringContaining('#2')]])
   }
-  expect(compare([{ ...row, checks: [check, check] }], base)).toEqual({ known: [], changed: [], regressions: [] })
+  expect(compare([{ ...row, checks: [check, check] }], base)).toEqual({ known: [], changed: [], regressions: [], increases: [] })
+})
+
+it('按调用比较，第一次省下的查询不能抵消第二次增加的读写', () => {
+  const more = { ...check, usage: { d1: 1, 'kv.put': 1 } }
+  const target = [{ ...row, checks: [check, more] }]
+  expect(compare(target, [{ ...row, checks: [more, check] }]).increases).toEqual([
+    [expect.stringContaining('#2'), 'd1', 0, 1],
+    [expect.stringContaining('#2'), 'kv.put', 0, 1],
+  ])
+  expect(compare(target, [{ ...row, checks: [more, failure] }]).increases).toEqual([])
+  expect(compare(target).increases).toEqual([])
+})
+
+it('额度场景漏跑不能当成成本降为零', () => {
+  expect(() => quotaIncreases({})).toThrow('缺少额度场景')
+})
+
+it('回复变化不遮住其他调用的增量，同次 scheduled 的用量按整轮报告', () => {
+  const cron = { ...check, kind: 'scheduled', label: 'votes' }
+  const old = { ...row, checks: [check, cron] }
+  const next = { ...row, checks: [{ ...check, hash: 'b' }, { ...cron, usage: { changes: 1 } }] }
+  const diff = compare([next], [old])
+  expect(diff.changed).toHaveLength(1)
+  expect(diff.increases).toEqual([[expect.stringContaining('scheduled 整轮'), 'changes', 0, 1]])
 })
 
 it('默认豁免只覆盖两种清单各自第一次 /llm 调用', () => {

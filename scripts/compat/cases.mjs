@@ -4,58 +4,12 @@ import { DatabaseSync } from 'node:sqlite'
 import { writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { createRuntime } from './runtime.js'
+import { resetDedupeSchema } from './dedupe.js'
 import { lifecycleFailure, resetLifecycle } from './lifecycle.js'
 import { resetSnapshotCache } from './store.js'
 import { createEnv, createQQFetch, createExecutionContext } from './testing/mocks.js'
+import { meterStorage } from '../../../scripts/compat/storage.mjs'
 
-// 每份插件、每种清单分别使用空数据库和新 KV。D1 子集在内存 SQLite 执行原始 SQL。
-function memoryDB(sqlite) {
-  return {
-    prepare(sql) {
-      const stmt = sqlite.prepare(sql)
-      let values = []
-      return {
-        bind(...args) {
-          values = args
-          return this
-        },
-        async run() {
-          const { changes, lastInsertRowid } = stmt.run(...values)
-          return { success: true, results: [], meta: { changes, last_row_id: lastInsertRowid } }
-        },
-        async first(col) {
-          const result = stmt.get(...values)
-          return (col ? result?.[col] : result) ?? null
-        },
-        async all() {
-          return { success: true, results: stmt.all(...values), meta: { changes: 0 } }
-        },
-        async raw() {
-          return stmt.all(...values).map((r) => Object.values(r))
-        },
-        async batchOp() {
-          return stmt.columns().length ? this.all() : this.run()
-        },
-      }
-    },
-    async exec(sql) {
-      sqlite.exec(sql)
-      return { count: 1, duration: 0 }
-    },
-    async batch(stmts) {
-      sqlite.exec('BEGIN')
-      try {
-        const results = []
-        for (const stmt of stmts) results.push(await stmt.batchOp())
-        sqlite.exec('COMMIT')
-        return results
-      } catch (err) {
-        sqlite.exec('ROLLBACK')
-        throw err
-      }
-    },
-  }
-}
 const metas = Object.values(import.meta.glob('./market/*/info.json', { eager: true, import: 'default' }))
 const impls = import.meta.glob('./market/*/plugin.js')
 const compact = (x) =>
@@ -109,11 +63,11 @@ async function exercise(m, mode, level) {
   const n = m.name
   resetLifecycle()
   resetSnapshotCache()
+  resetDedupeSchema()
   vi.setSystemTime(base)
   const sqlite = new DatabaseSync(':memory:')
   const email = []
   const env = createEnv({
-    DB: memoryDB(sqlite),
     EMAIL: {
       async send(msg) {
         email.push(msg)
@@ -121,6 +75,7 @@ async function exercise(m, mode, level) {
       },
     },
   })
+  const takeUsage = meterStorage(env, sqlite)
   if (n === 'email')
     env.KV.store.set(
       'rt:snapshot',
@@ -163,7 +118,7 @@ async function exercise(m, mode, level) {
   const check = (kind, label, ok, payload) => {
     const text = compact(payload)
     const hash = createHash('sha256').update(text).digest('hex')
-    checks.push({ mode, kind, label, ok, hash, sample: text.slice(0, 210) })
+    checks.push({ mode, kind, label, ok, hash, usage: takeUsage(), sample: text.slice(0, 210) })
   }
   async function req(path, body) {
     const ctx = createExecutionContext()

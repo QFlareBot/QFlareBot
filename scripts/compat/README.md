@@ -14,6 +14,16 @@ pnpm test:compat --plugins ../my-plugins --base f2280ea --target HEAD --report c
 - 默认按 [report.mjs](./report.mjs) 识别已知异常。指定 `--base` 后，按相同样本在两版的实际结果比较，同时检查消息内容、序号、命中、任务等输出变化。插件包哈希供查阅，单独变化不导致失败。新增失败或输出变化返回 1，环境或样本准备失败返回 2。
 - `--report` 写入逐提交 JSON，含构建摘要、各项检查的哈希和截短样例。`fieldHashes` 记录清单中每个不一致字段的声明值与重抽值的联合摘要。重复调用同一命令时按调用顺序逐项比较。
 
+## D1 和 KV 额度回归
+
+日常运行 `pnpm test` 会在支持内置 SQLite 的 Node 上检查框架的固定上限。也可以只跑 `pnpm exec vitest run scripts/compat/quota.test.mjs`，无需下载市场插件。用例通过本地签名的 webhook 重放普通群消息、命令和重复投递，区分冷启动与缓存命中，覆盖无 D1 时的 KV 去重，以及空闲和检查构建账本的定时任务。等后台任务结束再取数。
+
+运行 `pnpm test:compat` 时，报告的 `target.quota` 记录框架场景，插件的 `checks[].usage` 记录每步增量。同一轮定时任务共享一次调度，整轮用量记在第一条 `scheduled` 检查上。默认只检查框架固定上限。加 `--base` 后，两版共用当前探针，按同一场景的实测值比较，也会对照两版都通过的插件调用。任一计数增加都会列入 `increases`，显示位置、指标、原值和新值，退出码为 1。准备数据或测量失败返回 2。
+
+- `d1` 按执行的语句计，`batch` 分开计各子语句，`exec` 每行一条。SQLite 的 `changes` 取 `total_changes()` 差值，包含后来回滚的改动。
+- `kv.get`、`kv.put`、`kv.list`、`kv.delete` 分开计次，零值省略。测试不接触线上存储。
+- 这些数值用于定位新增调用。查询扫描行数、索引维护等实际计费差异需要单独核实。
+
 ## 更新样本
 
 [sources.json](./sources.json) 每个仓库保存一组完整 Git SHA，末项为该仓库的代表版本。初始 13 个仓库、93 份源码中 83 份全部通过。已知异常包括 3 份 agent 导出名不匹配、2 份群管理与抽老婆插件的事件声明不同、5 份 llm 请求未声明服务。

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
-import { compare, summarize } from './report.mjs'
+import { compare, quotaIncreases, summarize } from './report.mjs'
 
 const { values: args } = parseArgs({
   options: {
@@ -26,7 +26,8 @@ if (args.help) {
   --refresh        将已登记仓库的新 HEAD 追加到 sources.json，不能与 --base 同用
   --report <文件>   另存逐项 JSON 对照记录
 
-默认离线，只测 Git 提交。会运行插件代码，请只使用可信源码。`)
+默认离线，只测 Git 提交。会运行插件代码，请只使用可信源码。
+默认检查框架的 D1/KV 固定上限，指定 --base 后逐项对比框架与插件的用量。`)
   process.exit(0)
 }
 const here = dirname(fileURLToPath(import.meta.url))
@@ -103,6 +104,9 @@ async function measure(ref, list, stage) {
   run(join(cwd, 'plugins/t2i'), process.execPath, [join(cwd, 'packages/plugin-cli/dist/cli.js'), 'build'])
   cpSync(join(cwd, 'plugins/t2i/dist'), join(src, 't2i-fixture'), { recursive: true })
   copyFileSync(join(here, 'cases.mjs'), join(src, 'market.compat.test.ts'))
+  const probes = join(cwd, 'scripts/compat')
+  mkdirSync(probes, { recursive: true })
+  for (const name of ['quota.test.mjs', 'storage.mjs', 'report.mjs']) copyFileSync(join(here, name), join(probes, name))
 
   const load = (file) => import(pathToFileURL(join(cwd, 'apps/seed/scripts', file)).href)
   const { buildPluginIsolated } = await load('plugin-build.mjs')
@@ -143,10 +147,13 @@ async function measure(ref, list, stage) {
   await Promise.all(Array.from({ length: 4 }, pack))
   const packed = rows.filter((row) => row.hash)
   if (!packed.length) throw new Error('没有成功打包的插件。' + rows[0].error)
+  const quotaFile = join(cwd, 'quota.json')
   for (const mode of ['manifest', 'declared']) {
     const file = join(cwd, mode + '.json')
-    run(cwd, process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--no-cache', 'market.compat.test.ts'], {
-      ...clean, MARKET_MODE: mode, MARKET_RESULTS: file,
+    const tests = ['market.compat.test.ts']
+    if (mode === 'manifest') tests.push('scripts/compat/quota.test.mjs')
+    run(cwd, process.execPath, ['node_modules/vitest/vitest.mjs', 'run', '--no-cache', ...tests], {
+      ...clean, MARKET_MODE: mode, MARKET_RESULTS: file, COMPAT_QUOTA: quotaFile,
     })
     const results = json(file)
     for (const row of packed) {
@@ -156,7 +163,7 @@ async function measure(ref, list, stage) {
   }
   const s = summarize(rows)
   console.log(`打包 ${s.built}/${s.samples}，清单一致 ${s.matched}/${s.samples}，全部通过 ${s.passed}/${s.samples}，运行检查 ${s.passedChecks}/${s.checks}`)
-  return { sha, summary: s, rows }
+  return { sha, summary: s, quota: json(quotaFile), rows }
 }
 
 try {
@@ -167,10 +174,13 @@ try {
   const base = args.base ? await measure(args.base, list, 'base') : undefined
   const target = await measure(args.target, list, 'target')
   const diff = compare(target.rows, base?.rows)
+  diff.increases.push(...quotaIncreases(target.quota, base?.quota))
   console.log(`已知异常 ${diff.known.length}，新增回归 ${diff.regressions.length}，输出变化 ${diff.changed.length}`)
+  console.log(`框架额度场景 ${Object.keys(target.quota).length}，${base ? '框架与插件对比基线' : '框架对比固定上限'}超出 ${diff.increases.length} 项`)
+  for (const [label, key, prev, next] of diff.increases) console.error(`${label} ${key}: ${prev} → ${next}`)
   for (const entry of [...diff.regressions, ...diff.changed]) console.error(entry)
   if (args.report) write(resolve(args.report), { base, target, ...diff })
-  if (diff.regressions.length || diff.changed.length) process.exitCode = 1
+  if (diff.regressions.length || diff.changed.length || diff.increases.length) process.exitCode = 1
   else if (args.refresh) write(lock, pins)
 } catch (err) {
   console.error(err.message)
