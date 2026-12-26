@@ -173,16 +173,86 @@ describe('help 内置插件', () => {
     expect(await runHelp(sampleSnapshot, 'zzzzz')).toContain('未找到')
   })
 
-  it('搜索最多显示五条，保留插件归属、转义和字节上限', async () => {
+  it('关键词按名称、别名、说明的匹配顺序每页显示五条，支持别名翻页和越界提示', async () => {
+    const images = buildSnapshot([{
+      plugin: 'pics', displayName: '图库',
+      commands: [
+        cmd('pics', '图库', '压缩', { description: '压缩图片', permission: 'group_admin' }),
+        ...Array.from({ length: 9 }, (_, i) => cmd('pics', '图库', `图片处理${i}`)),
+        cmd('pics', '图库', '裁剪', { aliases: ['图片裁剪'], description: '裁剪图片' }),
+      ],
+    }])
+    const first = await runHelp(images, '图片')
+    const second = await runHelp(images, '图片 2')
+    const last = await runHelp(images, '图片 3', { command: '指令', scene: 'guild' })
+    expect(first).toContain('第 1/3 页，发送 `/helps 图片 2` 查看下一页')
+    expect(second).toContain('第 2/3 页，发送 `/helps 图片 3` 查看下一页')
+    expect(last).toContain('第 3/3 页，发送 /helps 图片 1 返回首页')
+    expect(first.match(/^- .+$/gm)).toHaveLength(5)
+    expect(second.match(/^- .+$/gm)).toHaveLength(5)
+    expect([first, second].join('\n').match(/图片处理\d/g)).toEqual(
+      Array.from({ length: 9 }, (_, i) => `图片处理${i}`),
+    )
+    expect(second).toContain('`/裁剪` · 图库')
+    expect(last.match(/^- .+$/gm)).toEqual(['- /压缩 [群管] · 图库（pics） — 压缩图片'])
+    expect(await runHelp(images, '图片 4')).toContain('超出范围（共 3 页）')
+    expect(await runHelp(images, '未知关键词 2')).toContain('未找到')
+  })
+
+  it('带数字的完整指令及别名优先于翻页，带前缀的多词关键词可绕开同名插件翻页', async () => {
+    const images = buildSnapshot([{
+      plugin: 'pics', displayName: '编辑 图片',
+      commands: [
+        cmd('pics', '编辑 图片', '图片 2', { aliases: ['图片 3'] }),
+        ...Array.from({ length: 6 }, (_, i) => cmd('pics', '编辑 图片', `编辑 图片工具${i}`)),
+      ],
+    }], ['!', '!!'])
+    for (const query of ['图片 2', '图片 3', '!!图片   3']) {
+      expect(await runHelp(images, query)).toContain('所属插件：编辑 图片（pics）')
+    }
+    expect(await runHelp(images, '图片')).toContain('!helps 图片 第2页')
+    expect(await runHelp(images, '图片 第2页')).toContain('`!编辑 图片工具5`')
+    expect(await runHelp(images, '编辑 图片 1')).toContain('**编辑 图片**（pics）')
+    expect(await runHelp(images, '!!编辑 图片')).toContain('!helps !!编辑 图片 2')
+    const second = await runHelp(images, '!!编辑   图片\t2', { command: '命令' })
+    expect(second).toContain('`!编辑 图片工具5`')
+    expect(second).toContain('!helps !!编辑 图片 1')
+  })
+
+  it('优先翻到存在的页，页码越界时仍可查找以数字结尾的完整短语', async () => {
+    const models = buildSnapshot([{
+      plugin: 'ai', displayName: '助手',
+      commands: [
+        cmd('ai', '助手', '旧版', { description: '使用模型 2' }),
+        ...Array.from({ length: 6 }, (_, i) => cmd('ai', '助手', `问答${i}`, { description: '使用模型 4' })),
+      ],
+    }])
+    const page = await runHelp(models, '模型 2')
+    expect(page).toContain('第 2/2 页')
+    expect(page).not.toContain('/旧版')
+    const phrase = await runHelp(models, '模型 4')
+    expect(phrase).toContain('/helps 模型 4 2')
+    expect(phrase).not.toContain('/旧版')
+    expect(await runHelp(models, '模型 4 2')).toContain('`/问答5`')
+    expect(await runHelp(models, '模型 2 1')).toContain('`/旧版`')
+  })
+
+  it('搜索翻页保留插件归属、转义和字节上限，超长关键词仍显示页码', async () => {
+    const long = '🎉'.repeat(100)
     const many = buildSnapshot([{
       plugin: 'pics', displayName: '*图片*',
-      commands: Array.from({ length: 8 }, (_, i) => cmd('pics', '*图片*', `img ${i}`, { description: '🎉'.repeat(100) })),
+      commands: Array.from({ length: 10 }, (_, i) => cmd('pics', '*图片*', `img ${i}`, { description: long })),
     }])
     const result = await runHelp(many, 'IMG')
     expect(result.match(/\/img \d/g)).toHaveLength(5)
     expect(result).toContain('\\*图片\\*')
     expect(utf8Bytes(result)).toBeLessThanOrEqual(1500)
     expect(hasLoneSurrogate(result)).toBe(false)
+    const last = await runHelp(many, `${long} 2`)
+    expect(last.match(/\/img \d/g)).toHaveLength(5)
+    expect(last).toContain('（第 2/2 页）')
+    expect(utf8Bytes(last)).toBeLessThanOrEqual(1500)
+    expect(hasLoneSurrogate(last)).toBe(false)
   })
 
   it('同名指令在多插件出现时全部展示；/helps help 提示其他插件的 /help，带前缀 /helps /help 直达指令', async () => {
