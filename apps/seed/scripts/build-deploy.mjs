@@ -62,7 +62,9 @@ const BUILD_UUID = process.env.WORKERS_CI_BUILD_UUID?.trim() || null
 
 function git(...args) {
   try {
-    return execFileSync('git', args, { cwd: appDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    // 限定到框架自己的 .git（也支持 worktree），源码包不能向上找到外层仓库。
+    const gitDir = path.resolve(appDir, '../../.git')
+    return execFileSync('git', ['--git-dir', gitDir, ...args], { cwd: appDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
   } catch {
     return '' // 源码压缩包或无 Git 的构建环境
   }
@@ -424,8 +426,8 @@ async function prepare() {
     // （「新版本不导出某个类，而它的命名空间还在」）。
     // 拉不到清单的老路径（no-d1 / forced-fallback）没有这份数据，退化成空——那种部署本来也没有 D1 记录。
     const retiredDoClasses = Array.isArray(remote.retiredDoClasses) ? remote.retiredDoClasses : []
-    const commit = git('rev-parse', 'HEAD') || process.env.WORKERS_CI_COMMIT_SHA || process.env.GITHUB_SHA
-    const originUrl = git('config', '--get', 'remote.origin.url')
+    const commit = git('rev-parse', '--verify', 'HEAD') || process.env.WORKERS_CI_COMMIT_SHA || process.env.GITHUB_SHA
+    const originUrl = git('config', '--local', '--get', 'remote.origin.url')
       || (process.env.GITHUB_REPOSITORY && `https://github.com/${process.env.GITHUB_REPOSITORY}`)
     const resolved = {
       core: { ...base.core, build: frameworkBuild(commit, originUrl, Date.now()) },
