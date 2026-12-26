@@ -1,15 +1,14 @@
 // run.mjs 把这个用例复制到对应提交的 packages/runtime/src，沿用它自己的 Worker 桩和 Vitest 配置。
 import { it, vi } from 'vitest'
-import { DatabaseSync } from 'node:sqlite'
 import { writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { createRuntime } from './runtime.js'
-import { resetDedupeSchema } from './dedupe.js'
 import { lifecycleFailure, resetLifecycle } from './lifecycle.js'
-import { resetSnapshotCache } from './store.js'
 import { createEnv, createQQFetch } from './testing/mocks.js'
 import { createExecutionContext } from './testing/executionContext.js'
-import { meterStorage } from '../../../scripts/compat/storage.mjs'
+import { prepareCron, resetRuntime } from '../../../scripts/compat/fixtures.mjs'
+import { dryRunErrors } from '../../../scripts/compat/report.mjs'
+import { meterStorage, openDatabase } from '../../../scripts/compat/storage.mjs'
 
 const metas = Object.values(import.meta.glob('./market/*/info.json', { eager: true, import: 'default' }))
 const impls = import.meta.glob('./market/*/plugin.js')
@@ -62,11 +61,9 @@ function inputs(m) {
 
 async function exercise(m, mode, level) {
   const n = m.name
-  resetLifecycle()
-  resetSnapshotCache()
-  resetDedupeSchema()
+  resetRuntime()
   vi.setSystemTime(base)
-  const sqlite = new DatabaseSync(':memory:')
+  const sqlite = openDatabase()
   const email = []
   const env = createEnv({
     EMAIL: {
@@ -146,7 +143,8 @@ async function exercise(m, mode, level) {
       asBotAdmin: !deny,
       ...input,
     })
-    const good = code === 200 && !b.errors?.length && !lifecycleFailure(n)
+    const errors = dryRunErrors(b)
+    const good = code === 200 && !errors?.length && !lifecycleFailure(n)
     const button = !!input.buttonId
     const hit = (deny ? b.denied : b.matched)?.some(
       (r) => r.plugin === n && r.kind === (button ? 'button' : 'command'),
@@ -159,7 +157,7 @@ async function exercise(m, mode, level) {
       acks: b.acks?.map((a) => a.code),
       streams: b.streams,
       api: b.apiCalls?.map((a) => [a.method, a.args]),
-      errors: b.errors,
+      errors,
     }
     check(
       deny ? 'deny' : button ? 'button' : 'command',
@@ -168,7 +166,7 @@ async function exercise(m, mode, level) {
       !good
         ? [
             code,
-            b.errors,
+            errors,
             b.error,
             lifecycleFailure(n),
             b.logs?.filter((l) => l.level === 'error').map((l) => [l.scope, l.message, l.data?.message]),
@@ -177,6 +175,7 @@ async function exercise(m, mode, level) {
     )
   }
   try {
+    if (m.declared.cron.length) await prepareCron(env.DB, takeUsage)
     app = createRuntime({ plugins, fetchImpl })
     const [code, h] = await req('/healthz?plugins=1')
     // 版本号本身不算行为变化。
@@ -248,14 +247,16 @@ async function exercise(m, mode, level) {
         check('effect', 'removed', jobsCount === 0, jobsCount)
       }
       const [status, debug] = await req('/admin/debug/cron', { plugin: n, all: true, scheduledAt: now })
+      const errors = dryRunErrors(debug)
       check(
         'debug',
         n,
         status === 200 &&
           debug.ok &&
+          !errors?.length &&
           debug.jobs?.length === m.declared.cron.length &&
           debug.jobs.every((j) => j.ok),
-        [status, debug.jobs?.map((j) => [j.name, j.ok]), debug.errors, debug.error],
+        [status, debug.jobs?.map((j) => [j.name, j.ok]), errors, debug.error],
       )
     }
   } catch (e) {

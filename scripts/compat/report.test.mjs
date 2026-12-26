@@ -1,17 +1,28 @@
 import { spawnSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import { expect, it } from 'vitest'
-import { compare, quotaIncreases, summarize } from './report.mjs'
+import { compare, dryRunErrors, quotaIncreases, summarize } from './report.mjs'
 
 const check = { mode: 'manifest', kind: 'command', label: '/llm', ok: true, hash: 'a', sample: 'ok', usage: {} }
 const row = { key: 'llm-32d283d4', hash: 'built', fields: [], checks: [check] }
-const failure = { ...check, ok: false, hash: 'b', sample: '插件 llm 没有在 depends 中声明服务 llm' }
+const failure = {
+  ...check, ok: false, hash: '1cc106130ff073104c0dbc70c098365b62519c78c2f15581c0fd6294359d7848',
+  sample: '插件 llm 没有在 depends 中声明服务 llm',
+}
+
+it('干跑只合入框架记录的后台异常，保留原有错误', () => {
+  const log = { level: 'error', scope: 'waitUntil', message: '后台任务执行失败', data: { message: '写入失败' } }
+  const errors = [{ stage: 'command', message: '执行失败' }]
+  expect(dryRunErrors({ errors, logs: [log] })).toEqual([...errors, { stage: 'waitUntil', message: '写入失败' }])
+  expect(dryRunErrors({ errors: [], logs: [{ ...log, scope: 'plugin:demo' }] })).toEqual([])
+})
 
 it('仅固定样本的已知错误可以通过，新样本或新原因仍报告回归', () => {
   const old = { ...row, checks: [failure] }
   expect(compare([old]).known).toEqual([old.key])
   expect(compare([{ ...old, key: 'llm-00000000' }]).regressions).toHaveLength(1)
-  expect(compare([{ ...row, checks: [{ ...failure, sample: '其他异常' }] }]).regressions).toHaveLength(1)
+  // 新增错误可能在样例截断位置之后。
+  expect(compare([{ ...row, checks: [{ ...failure, hash: 'changed' }] }]).regressions).toHaveLength(1)
   expect(compare([row], [old])).toEqual({ known: [], changed: [], regressions: [], increases: [] })
 })
 

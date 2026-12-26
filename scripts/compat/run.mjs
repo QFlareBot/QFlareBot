@@ -108,7 +108,7 @@ async function measure(ref, list, stage) {
   copyFileSync(join(root, 'packages/runtime/src/testing/executionContext.ts'), join(src, 'testing/executionContext.ts'))
   const probes = join(cwd, 'scripts/compat')
   mkdirSync(probes, { recursive: true })
-  for (const name of ['quota.test.mjs', 'storage.mjs', 'report.mjs']) copyFileSync(join(here, name), join(probes, name))
+  for (const name of ['quota.test.mjs', 'fixtures.mjs', 'storage.mjs', 'report.mjs']) copyFileSync(join(here, name), join(probes, name))
 
   const load = (file) => import(pathToFileURL(join(cwd, 'apps/seed/scripts', file)).href)
   const { buildPluginIsolated } = await load('plugin-build.mjs')

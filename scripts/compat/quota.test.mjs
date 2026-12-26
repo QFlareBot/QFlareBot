@@ -2,17 +2,14 @@
 import { writeFileSync } from 'node:fs'
 import { setImmediate as nextTurn } from 'node:timers/promises'
 import { expect, it, vi } from 'vitest'
-import { resetDedupeSchema } from '../../packages/runtime/src/dedupe.ts'
 import { resetEventsSchema, setLiveDebug } from '../../packages/runtime/src/events.ts'
-import { resetLifecycle } from '../../packages/runtime/src/lifecycle.ts'
-import { listManifestPlugins, resetManifestSchema } from '../../packages/runtime/src/manifestStore.ts'
 import { createRuntime } from '../../packages/runtime/src/runtime.ts'
-import { resetSnapshotCache } from '../../packages/runtime/src/store.ts'
 import { createExecutionContext } from '../../packages/runtime/src/testing/executionContext.ts'
 import {
   createEnv, createQQFetch, groupMessagePayload, signedRequest,
 } from '../../packages/runtime/src/testing/mocks.ts'
-import { meterStorage } from './storage.mjs'
+import { prepareCron, resetRuntime } from './fixtures.mjs'
+import { meterStorage, openDatabase } from './storage.mjs'
 import { quotaIncreases } from './report.mjs'
 
 // 早期 Node 22 没有内置 SQLite，仍可跑框架其余单测。
@@ -33,8 +30,23 @@ it('flush 等到嵌套的后台任务结束，循环追加则明确失败', asyn
   await expect(ctx.flush()).rejects.toThrow('waitUntil')
 })
 
+it('flush 等待其余写入完成后再报首错，下一轮不重复报错', async () => {
+  const ctx = createExecutionContext()
+  const { KV } = createEnv()
+  const first = new Error('first')
+  ctx.waitUntil(nextTurn().then(async () => {
+    ctx.waitUntil(Promise.reject(first))
+    await nextTurn()
+    ctx.waitUntil(nextTurn().then(() => KV.put('test', '1')))
+    throw new Error('second')
+  }))
+  await expect(ctx.flush()).rejects.toBe(first)
+  expect(await KV.get('test')).toBe('1')
+  await ctx.flush()
+})
+
 it.runIf(sqlite)('额度探针本身不计入 SQL，batch 按子语句计，KV 操作分开计', async () => {
-  const db = new sqlite.DatabaseSync(':memory:')
+  const db = openDatabase()
   try {
     const env = createEnv()
     const take = meterStorage(env, db)
@@ -59,10 +71,8 @@ it.runIf(sqlite)('额度探针本身不计入 SQL，batch 按子语句计，KV �
 const start = Date.UTC(2026, 11, 20, 3)
 
 async function measureScene(scene, usage) {
-  resetLifecycle()
-  resetSnapshotCache()
-  resetDedupeSchema()
-  const db = new sqlite.DatabaseSync(':memory:')
+  resetRuntime()
+  const db = openDatabase()
   try {
     const env = createEnv()
     const take = meterStorage(env, db)
@@ -70,10 +80,7 @@ async function measureScene(scene, usage) {
     const plugin = { name: 'demo', commands: { ping: () => 'pong' } }
     const app = createRuntime({ plugins: [plugin], fetchImpl: qq.fetchImpl })
     if (scene === 'cron') {
-      // 已部署实例的冷启动。先完成各版自己的首次建库，再清空内存缓存和计数。
-      await listManifestPlugins(env.DB)
-      resetManifestSchema()
-      take()
+      await prepareCron(env.DB, take)
       // 前两分钟无任务，第三分钟会顺带检查构建账本。
       for (const [i, label] of ['cold', 'warm', 'ledger'].entries()) {
         vi.setSystemTime(start + (i + 1) * 60_000)

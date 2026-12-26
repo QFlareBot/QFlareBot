@@ -7,6 +7,16 @@ const known = {
   'llm-32d283d4': 'llm', 'llm-4ca07ee1': 'llm', 'llm-93fb155f': 'llm', 'llm-ccee9532': 'llm', 'llm-ecb3e3b1': 'llm',
 }
 
+// 5 份旧清单都有同一个未声明服务错误，只认整次输出的摘要，不能用截短的样例放行。
+const llmFailure = 'command /llm #1 1cc106130ff073104c0dbc70c098365b62519c78c2f15581c0fd6294359d7848'
+
+// 干跑把后台异常单独记在日志里。插件自行记录的降级错误不影响判定。
+export function dryRunErrors({ errors, logs }) {
+  const failed = logs?.filter((l) => l.level === 'error' && l.scope === 'waitUntil')
+  if (!failed?.length) return errors
+  return [...(errors ?? []), ...failed.map((l) => ({ stage: l.scope, message: l.data?.message ?? l.message }))]
+}
+
 function issues(row) {
   if (row.error) return ['打包 ' + row.error]
   const errors = row.fields.map((field) => `清单 ${field} ${row.fieldHashes?.[field] ?? '缺少摘要'}`)
@@ -16,7 +26,7 @@ function issues(row) {
     const key = `${c.mode} ${c.kind} ${c.label}`
     const n = (counts.get(key) ?? 0) + 1
     counts.set(key, n)
-    if (!c.ok) errors.push(`${key} #${n} ${c.sample}`)
+    if (!c.ok) errors.push(`${key} #${n} ${c.hash} ${c.sample}`)
   }
   return errors
 }
@@ -24,7 +34,7 @@ function issues(row) {
 function expected(key, issue) {
   switch (known[key]) {
     case 'build': return issue.startsWith('打包 插件 agent 的 durableObjects 键名与入口的导出名不一致')
-    case 'llm': return /^(manifest|declared) command \/llm #1 .*没有在 depends 中声明服务 llm/.test(issue)
+    case 'llm': return ['manifest', 'declared'].some((mode) => issue.startsWith(`${mode} ${llmFailure} `))
     default: return issue === known[key]
   }
 }

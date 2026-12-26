@@ -1,3 +1,9 @@
+export function openDatabase() {
+  const { DatabaseSync } = process.getBuiltinModule('node:sqlite')
+  // 和本地 D1 一样，允许老插件在 SQL 里用双引号写字符串。
+  return new DatabaseSync(':memory:', { enableDoubleQuotedStringLiterals: true })
+}
+
 // 只计通过绑定执行的语句。prepare/bind 不算，batch 按子语句计，桩自己的事务和探针不计。
 export function meterStorage(env, sqlite) {
   let calls = {}
@@ -9,8 +15,10 @@ export function meterStorage(env, sqlite) {
       // 框架的 KV 桩只支持单键。批量读取也按键计，包括未命中。
       if (op === 'get' && Array.isArray(args[0])) {
         const [keys, type] = args
-        return new Map(await Promise.all(keys.map(async (key) => [key, await this.get(key, type?.type ?? type)])))
+        if (!keys.length || keys.length > 100) throw new RangeError('KV 批量读取只支持 1 至 100 个键')
+        return new Map(await Promise.all(keys.map(async (key) => [key, await this.get(key, type)])))
       }
+      if (op === 'get') args[1] = args[1]?.type ?? args[1]
       count('kv.' + op)
       return fn.apply(this, args)
     }
@@ -46,13 +54,19 @@ function memoryDB(sqlite, count, total) {
   }
 
   return {
-    prepare(sql) {
+    prepare: function prepare(sql, values = []) {
       // 延迟到执行时才编译，缺表等失败的尝试也计一次。
       function execute() {
         count()
-        return sqlite.prepare(sql)
+        if (values.length > 100) throw new RangeError('D1 每条 SQL 最多绑定 100 个参数')
+        const stmt = sqlite.prepare(sql)
+        // Node 只编译第一条，别把尾部未执行的 SQL 当成成功。
+        const tail = sql.slice(stmt.sourceSQL.length)
+        if (tail.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, '').trim()) {
+          throw new Error('离线 D1 的 prepare 仅支持单条 SQL，多条请用 exec 或 batch')
+        }
+        return stmt
       }
-      let values = []
       function queryAll() {
         const before = total()
         const results = execute().all(...values)
@@ -60,8 +74,7 @@ function memoryDB(sqlite, count, total) {
       }
       return {
         bind(...args) {
-          values = args
-          return this
+          return prepare(sql, args.map((v) => typeof v === 'boolean' ? Number(v) : v))
         },
         async run() {
           const before = total()
