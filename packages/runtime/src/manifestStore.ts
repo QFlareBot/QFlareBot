@@ -405,20 +405,22 @@ export async function deleteManifestPlugin(db: D1Database, name: string): Promis
   await db.prepare(`DELETE FROM ${TABLE_PLUGINS} WHERE name = ?`).bind(name).run()
 }
 
-/** 同一 source 仍展示最近一次收到的报告。时间只用于判断后续成功能否清错。 */
+/** 同一 source 的失败回报可能乱序，旧构建不能把错误时间往回拨。 */
 export async function setPluginBuildError(db: D1Database, name: string, source: string, message: string, at = Date.now()): Promise<void> {
   await ensureSchema(db)
   await db
-    .prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = ?, build_error_at = ? WHERE name = ? AND source = ?`)
-    .bind(message, at, name, source)
+    .prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = ?, build_error_at = ?
+      WHERE name = ? AND source = ? AND (build_error_at IS NULL OR build_error_at <= ?)`)
+    .bind(message, at, name, source, at)
     .run()
 }
 
-/** 构建机每次拉完整清单，成功只能清掉在它触发前就存在的错误。 */
+/** 回滚到旧版后写入的错误没有时间戳，沿用清单更新时间作为下界。 */
 export async function clearPluginBuildErrors(db: D1Database, before: number): Promise<void> {
   await ensureSchema(db)
   await db
-    .prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = NULL, build_error_at = NULL WHERE build_error_at < ?`)
+    .prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = NULL, build_error_at = NULL
+      WHERE build_error IS NOT NULL AND COALESCE(build_error_at, updated_at) < ?`)
     .bind(before)
     .run()
 }

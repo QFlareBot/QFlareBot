@@ -234,14 +234,14 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
         if (sql.startsWith('UPDATE rt_manifest_plugins SET build_error = ?')) {
           const [message, at, name, source] = params as [string, number, string, string]
           const row = plugins.get(name)
-          if (!row || row.source !== source) return { meta: { changes: 0 } }
+          if (!row || row.source !== source || Number(row.build_error_at) > at) return { meta: { changes: 0 } }
           row.build_error = message
           row.build_error_at = at
           return { meta: { changes: 1 } }
         }
         if (sql.startsWith('UPDATE rt_manifest_plugins SET build_error = NULL')) {
           for (const row of plugins.values()) {
-            if (row.build_error_at == null || Number(row.build_error_at) >= Number(params[0])) continue
+            if (row.build_error == null || Number(row.build_error_at ?? row.updated_at) >= Number(params[0])) continue
             row.build_error = row.build_error_at = null
           }
           return { meta: { changes: 1 } }

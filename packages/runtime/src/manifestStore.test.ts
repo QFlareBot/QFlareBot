@@ -272,13 +272,16 @@ describe('声明清单与构建错误', () => {
     expect(await listManifestPlugins(d1)).toEqual([{ name: 'echo', version: '1.0.1', source: 'git:me/echo@b2c3d4e5' }])
   })
 
-  it('构建错误只记在 source 仍是报告里那一份的条目上', async () => {
+  it('构建错误只记在同一 source 上，较早构建的迟到回报不能覆盖新错误', async () => {
     reset()
     await upsertManifestPlugin(d1, { name: 'echo', version: '2.0.0', source: 'git:me/echo@b2c3d4e5' })
     await setPluginBuildError(d1, 'echo', 'git:me/echo@a1b2c3d4', '旧版本的错误')
     expect((await listManifestPluginRecords(d1))[0]!.buildError).toBeNull()
 
     await setPluginBuildError(d1, 'echo', 'git:me/echo@b2c3d4e5', '新版本的错误', 20)
+    await setPluginBuildError(d1, 'echo', 'git:me/echo@b2c3d4e5', '迟到的错误', 10)
+    await clearPluginBuildErrors(d1, 15)
+    expect((await listManifestPluginRecords(d1))[0]!.buildError).toBe('新版本的错误')
     await clearPluginBuildErrors(d1, 20)
     expect((await listManifestPluginRecords(d1))[0]!.buildError).toBe('新版本的错误')
     await clearPluginBuildErrors(d1, 21)
@@ -315,6 +318,17 @@ describe('老库迁移', () => {
     expect((await listManifestPluginRecords(db))[0]!.buildError).toBe('旧错误')
     await clearPluginBuildErrors(db, Date.now() + 1)
     expect((await listManifestPluginRecords(db))[0]!.buildError).toBeNull()
+  })
+
+  it('回滚后旧版写入的无时间戳错误，只由清单更新后触发的成功构建清除', async () => {
+    reset()
+    await upsertManifestPlugin(d1, { name: 'echo', version: '1', source: 'git:me/echo@a1b2c3d4' }, 20)
+    d1.plugins.get('echo')!.build_error = '旧版回报'
+    resetManifestSchema()
+    await clearPluginBuildErrors(d1, 19)
+    expect((await listManifestPluginRecords(d1))[0]!.buildError).toBe('旧版回报')
+    await clearPluginBuildErrors(d1, 21)
+    expect((await listManifestPluginRecords(d1))[0]!.buildError).toBeNull()
   })
 
   it('列已经在了就不再 ALTER；并发补同一列撞 duplicate column 不算失败', async () => {
