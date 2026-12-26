@@ -903,6 +903,26 @@ describe('插件检查更新与一键更新', () => {
     expect(data.latestSource).toBe(`git:me/qqbot-plugin-hello@${NEW_SHA}`)
   })
 
+  it('check-update：清单暂时不可用时报错，旧仓库仍从 dist 读出新增 DO', async () => {
+    const db = createManifestD1()
+    await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: HELLO })
+    const upstream = createFetchMock({ '/dist/manifest.json': declaredManifest({ durableObjects: ['Arena'] }) })
+    let unavailable = true
+    const runtime = createRuntime({
+      plugins: [],
+      fetchImpl: async (url, init) => {
+        if (unavailable && String(url).endsWith(`/${NEW_SHA}/manifest.json`)) return new Response(null, { status: 503 })
+        return upstream(url, init)
+      },
+    })
+    const env = createEnv({ DB: db })
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext())
+    const check = () => post(call, '/admin/manifest/plugins/hello/check-update')
+    expect((await check()).status).toBe(502)
+    unavailable = false
+    expect(await (await check()).json()).toMatchObject({ newDurableObjects: ['Arena'] })
+  })
+
   it('check-update：本地已是最新时 upToDate=true 且不拉清单', async () => {
     const { call } = setupWithNewVersion()
     await post(call, '/admin/manifest/plugins', { source: `git:me/qqbot-plugin-hello@${NEW_SHA}` })

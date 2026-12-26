@@ -501,6 +501,8 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
   let newDurableObjects: string[] = []
   if (!upToDate) {
     const fetched = await fetchDeclaredManifest({ ...git, sha: latestSha }, deps.options.fetchImpl)
+    // 上游暂时不可用时让面板取消勾选，避免把未知的新增权限和 DO 当成空列表。
+    if (!fetched.ok && fetched.status === 502) return error(fetched.error, fetched.status)
     if (fetched.ok) {
       const declared = fetched.manifest
       const mismatch = pluginNameMismatch(name, declared.name)
