@@ -172,7 +172,9 @@ export function sceneAllowed(scenes: string[] | undefined, session: Pick<Session
 
 /** 当前生效的命令前缀：快照覆盖优先，形状不对或未设置时回落到运行时默认值 */
 export function effectiveCommandPrefixes(snapshot: Snapshot, defaults: readonly string[]): string[] {
-  return Array.isArray(snapshot.commandPrefixes) ? [...snapshot.commandPrefixes] : [...defaults]
+  const prefixes = Array.isArray(snapshot.commandPrefixes) ? snapshot.commandPrefixes : defaults
+  // 旧整包快照没有逐项校验，忽略非字符串，保留显式空前缀。
+  return prefixes.filter((p) => typeof p === 'string')
 }
 
 /** 权限不足但其余条件（命令词/正则/场景）都命中的匹配器，供统一回复兜底判断 */

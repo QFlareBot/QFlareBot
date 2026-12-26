@@ -164,6 +164,13 @@ describe('core.commands 命令目录服务', () => {
     expect(empty.factory.for(empty.registry.get('viewer')!).service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list().prefixes).toEqual([])
   })
 
+  it('旧快照混入非字符串时，命令目录保留合法前缀及其顺序', () => {
+    const commandPrefixes = [null, '!', 2, ''] as unknown as string[]
+    const { factory, registry } = makeFactory({ snapshot: { revision: 1, plugins: {}, commandPrefixes } })
+    const catalog = factory.for(registry.get('viewer')!).service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+    expect(catalog.list().prefixes).toEqual(['!', ''])
+  })
+
   it('在事件上下文和 HTTP 路由上下文经由 createRuntime 正常工作', async () => {
     const runtime = createRuntime({ plugins: [alpha, mod, viewer], commandPrefixes: ['!'] })
     const env = createEnv()

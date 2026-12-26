@@ -419,21 +419,23 @@ describe('插件生命周期 CLI 命令（install / update / uninstall / builds�
 })
 
 describe('调试与运维 CLI 命令（debug / cron / tool / route / plugin / storage / settings / logs / healthz）', () => {
-  it('debug 按消息序号穿插显示流式和普通回复', async () => {
+  it('debug 按序号穿插普通回复，并保留交错分片的到达顺序', async () => {
     const { fetchImpl } = mockFetch(() => ({
       body: {
         ok: true, session: { event: 'qq.c2c.message', scene: 'c2c' }, durationMs: 1,
         matched: [], denied: [], errors: [],
         outbox: [{ target: { scene: 'c2c', id: 'U' }, message: '接着', options: { msgSeq: 2 } }],
         streams: [
-          { msgSeq: 1, index: 0, content: '首先', final: true },
-          { msgSeq: 3, index: 0, content: '最后', final: true },
+          { msgSeq: 1, index: 0, content: 'A1', final: false },
+          { msgSeq: 3, index: 0, content: 'B1', final: false },
+          { msgSeq: 3, index: 1, content: 'B2', final: true },
+          { msgSeq: 1, index: 1, content: 'A2', final: true },
         ],
       },
     }))
     const { out, io } = makeIO(new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'test', fetchImpl }))
     expect(await runRemoteCommand('debug', ['/chat', '--scene', 'c2c'], io)).toBe(0)
-    expect(out.join('\n')).toMatch(/首先.*接着.*最后/s)
+    expect(out.join('\n')).toMatch(/A1.*接着.*B1.*B2.*A2/s)
   })
 
   it('单聊只有流式分片时显示回复，兼容没有 msgSeq 的旧响应', async () => {

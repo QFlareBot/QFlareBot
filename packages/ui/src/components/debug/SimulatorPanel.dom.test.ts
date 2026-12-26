@@ -40,6 +40,7 @@ afterEach(() => {
 
 it.each([
   { prefixes: ['!', '/'], prefix: '!' },
+  { prefixes: [null, '!', 2] as unknown as string[], prefix: '!' },
   { prefixes: [], prefix: '' },
   { prefixes: undefined, prefix: '/' },
 ])('模拟器预填、快捷发送与命令补全跟随前缀 $prefixes', async ({ prefixes, prefix }) => {

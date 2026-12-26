@@ -39,10 +39,13 @@ const targetId = ref('test-group')
 const userId = ref('test-user')
 const memberRole = ref('')
 const asBotAdmin = ref(false)
-// 旧版状态没有前缀字段。显式空数组则只用命令名。异步加载状态时保留手动输入。
+// 兼容旧服务端的未校验快照。运行时先裁掉消息开头的空白，再匹配最长前缀。
+const commandPrefixes = computed(() => {
+  const raw = status.value?.snapshot.commandPrefixes
+  return Array.isArray(raw) ? raw.filter((p) => typeof p === 'string' && p === p.trimStart()) : ['/']
+})
 function commandText(name: string) {
-  // 运行时先裁掉消息开头的空白，再匹配最长前缀。
-  const prefixes = (status.value?.snapshot.commandPrefixes ?? ['/']).filter((p) => p === p.trimStart())
+  const prefixes = commandPrefixes.value
   const first = prefixes[0] ?? ''
   const ambiguous = (text: string) => prefixes.some((p) => p.length > first.length && text.startsWith(p))
   if (!ambiguous(first + name)) return first + name
