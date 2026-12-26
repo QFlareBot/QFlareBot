@@ -427,7 +427,9 @@ async function prepare() {
     // 拉不到清单的老路径（no-d1 / forced-fallback）没有这份数据，退化成空——那种部署本来也没有 D1 记录。
     const retiredDoClasses = Array.isArray(remote.retiredDoClasses) ? remote.retiredDoClasses : []
     const commit = git('rev-parse', '--verify', 'HEAD') || process.env.WORKERS_CI_COMMIT_SHA || process.env.GITHUB_SHA
-    const originUrl = git('config', '--local', '--get', 'remote.origin.url')
+    // 工作树可单独配置 origin，未覆盖时用仓库共享配置，忽略全局 remote。
+    const originUrl = git('config', '--worktree', '--get', 'remote.origin.url')
+      || git('config', '--local', '--get', 'remote.origin.url')
       || (process.env.GITHUB_REPOSITORY && `https://github.com/${process.env.GITHUB_REPOSITORY}`)
     const resolved = {
       core: { ...base.core, build: frameworkBuild(commit, originUrl, Date.now()) },
