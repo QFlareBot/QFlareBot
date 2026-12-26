@@ -169,6 +169,12 @@ describe('QFlareBotClient 请求、错误与构建轮询', () => {
     const resNet = await clientNetErr.waitForBuild('b-net', { pollIntervalMs: 1, timeoutMs: 2000 })
     expect(resNet.ok).toBe(true)
     expect(resNet.healthWarning).toContain('/healthz?plugins=1')
+
+    const { io, out, err } = makeIO(clientNetErr)
+    expect(await runRemoteCommand('builds', ['wait', 'b-net'], io)).toBe(0)
+    expect(out.join('\n')).toContain('健康状态未知')
+    expect(out.join('\n')).not.toContain('已通过健康检查')
+    expect(err.join('\n')).toContain('探测失败')
   })
 
   it('waitForBuild 容忍 2 次偶发 5xx、401 立即中止、连续 3 次 syncError 快速失败并回查 buildError', async () => {
@@ -413,6 +419,20 @@ describe('插件生命周期 CLI 命令（install / update / uninstall / builds�
 })
 
 describe('调试与运维 CLI 命令（debug / cron / tool / route / plugin / storage / settings / logs / healthz）', () => {
+  it('单聊只有流式分片时显示回复，兼容没有 msgSeq 的旧响应', async () => {
+    const { fetchImpl } = mockFetch(() => ({
+      body: {
+        ok: true, session: { event: 'qq.c2c.message', scene: 'c2c' }, durationMs: 1,
+        matched: [], denied: [], errors: [], outbox: [],
+        streams: [{ index: 0, content: '早上', final: false }, { index: 1, content: '好！', final: true }],
+      },
+    }))
+    const { out, io } = makeIO(new QFlareBotClient({ baseUrl: 'https://bot.test', token: 'test', fetchImpl }))
+    expect(await runRemoteCommand('debug', ['/chat', '--scene', 'c2c'], io)).toBe(0)
+    expect(out.join('\n')).toContain('流式回复：早上好！')
+    expect(out.join('\n')).not.toContain('回复：无')
+  })
+
   it('debug 正确构造载荷、支持环境变量默认 ID、数字 --interaction 并在 errors 非空时返回退出码 1', async () => {
     let returnErr = false
     const { calls, fetchImpl } = mockFetch(() => ({

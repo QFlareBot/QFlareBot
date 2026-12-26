@@ -27,9 +27,10 @@ interface Turn {
   input: string
   kind: 'message' | 'button' | 'raw'
   result: TestEventResult
+  streamReplies: string[]
 }
 
-const { plugins } = useStatus()
+const { status, plugins } = useStatus()
 const { push } = useToast()
 
 const kind = ref<'message' | 'button' | 'raw'>('message')
@@ -38,7 +39,13 @@ const targetId = ref('test-group')
 const userId = ref('test-user')
 const memberRole = ref('')
 const asBotAdmin = ref(false)
-const content = ref('/sid')
+// 旧版状态没有前缀字段。显式空数组则只用命令名。异步加载状态时保留手动输入。
+const prefix = computed(() => (status.value?.snapshot.commandPrefixes ?? ['/'])[0] ?? '')
+const draft = ref<string>()
+const content = computed({
+  get: () => draft.value ?? `${prefix.value}sid`,
+  set: (value: string) => { draft.value = value },
+})
 const buttonId = ref('')
 const buttonData = ref('')
 const rawType = ref('GROUP_ADD_ROBOT')
@@ -86,6 +93,24 @@ function identityFields(): Record<string, unknown> {
   }
 }
 
+/** 按消息序号拼接增量。旧响应没有序号，遇到交错或跳号时保留单片，避免把不同回复拼在一起。 */
+function streamReplies(chunks: TestEventResult['streams']): string[] {
+  const replies: string[] = []
+  const open = new Map<number | undefined, { slot: number; next: number }>()
+  for (const { msgSeq, index, content, final } of chunks) {
+    const { slot, next } = open.get(msgSeq) ?? { slot: replies.length, next: 0 }
+    if (index !== next) {
+      open.delete(msgSeq)
+      replies.push(content)
+      continue
+    }
+    replies[slot] = (replies[slot] ?? '') + content
+    if (final) open.delete(msgSeq)
+    else open.set(msgSeq, { slot, next: index + 1 })
+  }
+  return replies.filter(Boolean)
+}
+
 async function run(payload?: { kind: Turn['kind']; input: string; body: Record<string, unknown> }) {
   const active = payload ?? (() => {
     const base = identityFields()
@@ -105,7 +130,10 @@ async function run(payload?: { kind: Turn['kind']; input: string; body: Record<s
   await nextTick()
   try {
     const result = await api.testEvent(active.body)
-    turns.value.push({ at: Date.now(), input: active.input, kind: active.kind, result })
+    turns.value.push({
+      at: Date.now(), input: active.input, kind: active.kind, result,
+      streamReplies: streamReplies(result.streams ?? []),
+    })
     if (turns.value.length > 12) turns.value.shift()
   } catch (e) {
     push(`模拟失败：${(e as Error).message}`, 'error')
@@ -122,7 +150,7 @@ function sendMessage() {
 }
 function quickCommand(name: string) {
   kind.value = 'message'
-  content.value = `/${name}`
+  content.value = prefix.value + name
   sendMessage()
 }
 function onButton(b: PreviewButton) {
@@ -190,7 +218,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
         title="模拟一条消息，看看机器人会怎么回"
         description="回复与 ctx.api 会被干跑拦截，不发给 QQ；插件自身的存储读写、Durable Object 与邮件绑定仍会真实执行。"
       >
-        <QButton v-for="c in commands.slice(0, 4)" :key="c.name" size="sm" @click="quickCommand(c.name)">/{{ c.name }}</QButton>
+        <QButton v-for="c in commands.slice(0, 4)" :key="c.name" size="sm" @click="quickCommand(c.name)">{{ prefix + c.name }}</QButton>
       </QEmpty>
 
       <template v-for="t in turns" :key="t.at">
@@ -202,14 +230,15 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
         </div>
         <div class="flex flex-col gap-1.5">
           <ChatMessage v-for="(o, i) in t.result.outbox" :key="i" :message="o.message" :label="`→ ${o.target.scene}:${o.target.id}`" @button="onButton" />
+          <ChatMessage v-for="(text, i) in t.streamReplies" :key="`stream-${i}`" :message="text" label="流式回复" />
           <p v-for="a in t.result.acks" :key="a.interactionId" class="text-xs" :class="a.code === 0 ? 'text-fg-muted' : 'text-warning'">
             交互回应 code {{ a.code }}<span v-if="a.code === 5">（仅管理员）</span>
           </p>
           <p v-for="(e, i) in t.result.errors" :key="i" class="rounded-lg bg-danger-bg px-3 py-2 text-xs text-danger">{{ e.plugin }} · {{ e.stage }}：{{ e.message }}</p>
-          <p v-if="!t.result.outbox.length && !t.result.errors.length && t.result.denied?.length" class="rounded-lg bg-warning-bg px-3 py-2 text-xs text-warning">
+          <p v-if="!t.result.outbox.length && !t.streamReplies.length && !t.result.errors.length && t.result.denied?.length" class="rounded-lg bg-warning-bg px-3 py-2 text-xs text-warning">
             命中命令但权限不足（{{ t.result.denied.map((d) => `${d.plugin}/${d.name}`).join('、') }}），已被跳过。可在右上角设置中切换群角色或开启「模拟 Bot 管理员」。
           </p>
-          <p v-else-if="!t.result.outbox.length && !t.result.errors.length" class="text-xs text-fg-muted">没有回复（插件可能只是静默处理了这条事件）</p>
+          <p v-else-if="!t.result.outbox.length && !t.streamReplies.length && !t.result.errors.length" class="text-xs text-fg-muted">没有回复（插件可能只是静默处理了这条事件）</p>
           <RunDetails :result="t.result" :open="openDetails.has(t.at)" @toggle="toggleDetails(t.at)" />
         </div>
       </template>
@@ -220,7 +249,7 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
       <div class="flex flex-wrap items-center gap-2">
         <QSelect v-model="kind" :options="KINDS" class="w-28" aria-label="事件类型" />
         <template v-if="kind === 'message'">
-          <QInput v-model="content" class="min-w-0 flex-1 basis-48" placeholder="发给机器人的消息，如 /sid" aria-label="消息内容" />
+          <QInput v-model="content" class="min-w-0 flex-1 basis-48" :placeholder="`发给机器人的消息，如 ${prefix}sid`" aria-label="消息内容" />
         </template>
         <template v-else-if="kind === 'button'">
           <QSelect v-if="knownButtons.length" v-model="buttonId" :options="[{ value: '', label: '选择按键…' }, ...knownButtons]" class="min-w-0 flex-1 basis-40" aria-label="按键 id" />
@@ -238,9 +267,9 @@ const time = (at: number) => new Date(at).toLocaleTimeString('zh-CN', { hour12: 
           type="button"
           class="h-6 cursor-pointer rounded-full bg-surface-muted px-2 font-mono text-xs text-fg-muted transition-colors duration-(--qb-duration) hover:text-fg"
           :title="`${c.plugin}：${c.description ?? ''}`"
-          @click="content = `/${c.name}`"
+          @click="content = prefix + c.name"
         >
-          /{{ c.name }}
+          {{ prefix + c.name }}
         </button>
         <span v-if="commands.length > 8" class="text-xs text-fg-muted">等 {{ commands.length }} 个</span>
       </div>

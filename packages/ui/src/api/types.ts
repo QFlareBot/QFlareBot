@@ -86,7 +86,7 @@ export interface Status {
   bot: { appId: string; source: 'secret' | 'kv'; name?: string } | null
   webhookPath: string
   bindings: { kv: boolean; d1: boolean; r2: boolean }
-  snapshot: { revision: number; safeMode: boolean; logContent: boolean }
+  snapshot: { revision: number; safeMode: boolean; logContent: boolean; commandPrefixes?: string[] }
   /** 来自 Workers Logs；没配构建 token 或缺日志权限时为 null。sampled：平台抽样后的估算值 */
   stats: { total: number; last24h: number; errors24h: number; sampled?: boolean } | null
   /** 有人提供的服务 */
@@ -169,7 +169,7 @@ export interface TestEventResult {
   outbox: Array<{ target: { scene: string; id: string }; message: unknown; options?: Record<string, unknown> }>
   acks: Array<{ interactionId: string; code: number }>
   recalls: string[]
-  streams: Array<{ index: number; content: string; final: boolean }>
+  streams: Array<{ index: number; content: string; final: boolean; msgSeq?: number }>
   typing?: Array<{ userOpenid: string; seconds?: number }>
   apiCalls?: Array<{ method: string; args?: unknown }>
   logs?: Array<{ ts: number; level: 'debug' | 'info' | 'warn' | 'error'; scope: string; message: string; data?: unknown }>

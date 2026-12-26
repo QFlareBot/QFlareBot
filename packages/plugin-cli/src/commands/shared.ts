@@ -255,7 +255,8 @@ export function printWaitedResult(
   logErr: (line: string) => void,
 ): number {
   if (waited.ok) {
-    log(`${successText}${waited.commitHash ? `（commit ${waited.commitHash.slice(0, 8)}）` : ''}`)
+    const message = waited.healthWarning ? '构建成功，健康状态未知' : successText
+    log(`${message}${waited.commitHash ? `（commit ${waited.commitHash.slice(0, 8)}）` : ''}`)
     if (waited.healthWarning) logErr(`⚠ ${waited.healthWarning}`)
     return 0
   }

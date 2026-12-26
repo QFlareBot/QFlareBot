@@ -122,9 +122,15 @@ const debugCommand: RemoteCommandDef = {
     if (res.outbox.length) {
       ctx.log(`回复（${res.outbox.length}）：`)
       printOutbox(res.outbox, ctx.log)
-    } else {
-      ctx.log('回复：无')
     }
+    if (res.streams?.length) {
+      // 单流直接读完整文本。多流或旧服务端交错分片时逐片列出，避免拼错。
+      if (res.streams.every((s, i) => s.index === i && s.msgSeq === res.streams[0]!.msgSeq)) {
+        ctx.log(`流式回复：${res.streams.map((s) => s.content).join('')}`)
+      } else {
+        for (const s of res.streams) ctx.log(`流式分片（${s.msgSeq ?? '-'}/${s.index}）：${s.content}`)
+      }
+    } else if (!res.outbox.length) ctx.log('回复：无')
     if (res.apiCalls?.length) {
       ctx.log(`ctx.api 干跑拦截（${res.apiCalls.length}）：${res.apiCalls.map((c) => c.method).join(', ')}`)
     }

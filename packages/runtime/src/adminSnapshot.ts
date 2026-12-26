@@ -12,6 +12,7 @@ import { dependentsOf, knownManifests } from './adminManifest.js'
 import { issueBridge, type AuthResult } from './auth.js'
 import { validateConfig, withConfigDefaults } from './configSchema.js'
 import { maskSecrets, restoreSecrets } from './configSecrets.js'
+import { effectiveCommandPrefixes } from './dispatcher.js'
 import { error, isPlainObject, json, readJson } from './http.js'
 import { dispatchStats } from './logs.js'
 import { listManifestPluginRecords, type ManifestPluginRecord } from './manifestStore.js'
@@ -143,6 +144,7 @@ export async function handleStatus(scope: RequestScope, deps: AdminDeps): Promis
     bindings: { kv: true, d1: !!scope.env.DB, r2: !!scope.env.R2 },
     snapshot: {
       revision: scope.snapshot.revision,
+      commandPrefixes: effectiveCommandPrefixes(scope.snapshot, deps.options.commandPrefixes),
       safeMode: scope.snapshot.safeMode ?? false,
       logContent: scope.snapshot.logContent ?? false,
     },

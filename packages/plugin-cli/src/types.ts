@@ -251,7 +251,7 @@ export interface TestEventResponse {
   outbox: DryRunOutboxItem[]
   acks: Array<{ interactionId: string; code: number }>
   recalls: string[]
-  streams: Array<{ index: number; content: string; final: boolean }>
+  streams: Array<{ index: number; content: string; final: boolean; msgSeq?: number }>
   typing?: Array<{ userOpenid: string; seconds?: number }>
   apiCalls?: Array<{ method: string; args?: unknown }>
   logs?: CapturedLog[]

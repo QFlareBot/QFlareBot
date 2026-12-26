@@ -59,7 +59,7 @@ const ROLE: Record<string, string> = { owner: '群主', admin: '群管理员', m
       </p>
       <p v-if="result.recalls.length" class="text-fg-muted">撤回 {{ result.recalls.length }} 条消息</p>
       <p v-if="result.typing?.length" class="text-fg-muted">输入中状态（{{ result.typing.length }} 次）</p>
-      <div v-if="result.streams.length">
+      <div v-if="result.streams?.length">
         <p class="mb-1 text-fg-muted">流式分片（{{ result.streams.length }}）</p>
         <QCode :value="result.streams" />
       </div>

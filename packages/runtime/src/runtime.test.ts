@@ -401,6 +401,14 @@ describe('交互与扩展能力（干跑）', () => {
     expect(r.outbox[0]!.options).toMatchObject({ eventId: expect.stringMatching(/^GROUP_ADD_ROBOT:/), msgSeq: 1 })
   })
 
+  it('单聊干跑记录流式回复的消息序号，便于分组展示', async () => {
+    const r = await testEvent(createRuntime({ plugins: [panel] }), undefined, { scene: 'c2c', content: '/stream' })
+    expect(r.streams).toEqual([
+      { msgSeq: 1, index: 0, content: '你', final: false },
+      { msgSeq: 1, index: 1, content: '好', final: true },
+    ])
+  })
+
   it('recall 默认撤回最后一条成功发送的消息', async () => {
     const runtime = createRuntime({ plugins: [panel] })
     const r = await testEvent(runtime, undefined, { content: '/undo' })
@@ -411,7 +419,7 @@ describe('交互与扩展能力（干跑）', () => {
 describe('admin', () => {
   it('PATCH 插件状态写入快照并递增 revision', async () => {
     const { echo } = makePlugins()
-    const runtime = createRuntime({ plugins: [echo], projection: 'sha256-abc' })
+    const runtime = createRuntime({ plugins: [echo], projection: 'sha256-abc', commandPrefixes: ['!'] })
     const env = createEnv()
     const res = await runtime.fetch!(
       new Request(`${BASE}/admin/plugins/echo`, {
@@ -431,6 +439,7 @@ describe('admin', () => {
     )
     expect(await status.json()).toMatchObject({
       projection: 'sha256-abc',
+      snapshot: { commandPrefixes: ['!'] },
       // installed=false：仓库内置插件，面板不显示卸载入口（改 qqbot.manifest.json 重新构建才下架）
       plugins: [{ name: 'echo', enabled: false, installed: false, commands: [{ name: 'echo', aliases: ['say'] }] }],
     })

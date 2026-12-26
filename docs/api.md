@@ -62,6 +62,8 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 
 响应返回：`durationMs`、`session`、`matched`、`denied`（权限不足被跳过的命令/正则）、`errors`、`outbox`、`acks`、`recalls`、`streams`、`typing`、`apiCalls`、`logs`。
 
+流式回复放在 `streams` 里。可按 `msgSeq` 区分多条回复，再按 `index` 拼接同一条回复的分片。旧版本可能不返回 `msgSeq`。
+
 ### 手动触发定时任务：`POST /admin/debug/cron`
 
 ```json
@@ -158,7 +160,7 @@ qqbot-plugin status --compact --json          # 精简摘要（跳过各插件 c
 qqbot-plugin status --plugin myplugin --json  # 仅查看单个插件完整状态与 D1 清单对照
 qqbot-plugin status
 
-# 安装插件并自动轮询等待 Workers Builds 上线及 /healthz?plugins=1 通过
+# 等待 Workers Builds 完成并探测 /healthz?plugins=1
 qqbot-plugin install owner/qflarebot-plugin-foo --dry-run
 qqbot-plugin install owner/qflarebot-plugin-foo --wait
 qqbot-plugin install . --wait                 # 在插件仓库目录内直接按当前 Git HEAD 安装
@@ -183,3 +185,5 @@ qqbot-plugin logs --limit 20
 qqbot-plugin uninstall myplugin --purge --wait
 qqbot-plugin storage purge myplugin --all
 ```
+
+构建成功但健康探测不可用时，`--wait` 会提示「健康状态未知」，保留退出码 0。脚本可检查等待结果里的 `healthWarning`。如果健康检查明确报告插件错误，CLI 会以非零状态退出。

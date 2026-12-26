@@ -48,7 +48,7 @@ export interface DryRunOutbox {
   messages: Array<{ target: SendTarget; message: OutgoingMessage; options?: SendOptions }>
   acks: Array<{ interactionId: string; code: number }>
   recalls: string[]
-  streams: Array<{ index: number; content: string; final: boolean }>
+  streams: Array<{ index: number; content: string; final: boolean; msgSeq?: number }>
   typing: TypingRecord[]
 }
 
@@ -148,7 +148,8 @@ export function createDryRunHarness(scope: RequestScope): DryRunHarness {
       return ok('dry-run-typing')
     },
     async streamChunk(_user, content, options) {
-      outbox.streams.push({ index: options.index, content, final: options.final })
+      const { index, final, msgSeq } = options
+      outbox.streams.push({ index, content, final, ...(msgSeq !== undefined ? { msgSeq } : {}) })
       return ok('dry-run-stream')
     },
     async recallMessage(_target, id) {
