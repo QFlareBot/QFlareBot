@@ -1,8 +1,9 @@
 <script setup lang="ts">
-/** 框架给每个插件的运行规则：优先级、生效的群（只管群消息与群事件）。和插件配置一样标「未保存」、能撤销 */
+/** 框架给每个插件的运行规则：优先级、生效的群、指令别名。 */
+import { Plus, X } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
-import { api } from '../../api/client.js'
-import type { GroupScope, PluginInfo } from '../../api/types.js'
+import { api, type PluginPatch } from '../../api/client.js'
+import type { CommandAlias, GroupScope, PluginInfo } from '../../api/types.js'
 import { useStatus } from '../../composables/useStatus.js'
 import { useToast } from '../../composables/useToast.js'
 import { trackUnsaved } from '../../composables/useUnsavedGuard.js'
@@ -12,6 +13,7 @@ import QButton from '../ui/QButton.vue'
 import QCard from '../ui/QCard.vue'
 import QCollapse from '../ui/QCollapse.vue'
 import QField from '../ui/QField.vue'
+import QInput from '../ui/QInput.vue'
 import QListInput from '../ui/QListInput.vue'
 import QNumberInput from '../ui/QNumberInput.vue'
 import QSelect from '../ui/QSelect.vue'
@@ -33,7 +35,15 @@ const priorityError = ref('')
 const groupMode = ref('all')
 const groupIds = ref<string[]>([])
 const groupError = ref('')
+const aliases = ref<CommandAlias[]>([])
+const commands = computed(() => (props.plugin.commands ?? []).map(({ name }) => ({ value: name, label: name })))
 const saving = ref(false)
+
+function targets(command: string) {
+  if (commands.value.some((c) => c.value === command)) return commands.value
+  return [{ value: command, label: `已失效 · ${command}` }, ...commands.value]
+}
+
 /** 撤销时换 key 重建表单：优先级框里没填完的内容一并清掉 */
 const formKey = ref(0)
 
@@ -43,25 +53,32 @@ function load() {
   groupMode.value = props.plugin.groups?.mode ?? 'all'
   groupIds.value = [...(props.plugin.groups?.ids ?? [])]
   groupError.value = ''
+  aliases.value = (props.plugin.commandAliases ?? []).map((rule) => ({ ...rule }))
 }
 // 只在服务端的值真的变了才重置，别把正在改的内容冲掉
-watch(() => JSON.stringify([props.plugin.priority, props.plugin.groups ?? null]), load, { immediate: true })
+watch(() => JSON.stringify([props.plugin.name, props.plugin.priority, props.plugin.groups, props.plugin.commandAliases]), load, { immediate: true })
 
 /** 表单 → PATCH 的 groups；「只在这些群」却一个都没填时返回 undefined（等于哪个群都不生效，多半是漏填） */
-function groupsPatch(): GroupScope | null | undefined {
+const groupsPatch = computed<GroupScope | null | undefined>(() => {
   if (groupMode.value === 'all') return null
   if (groupMode.value === 'deny' && !groupIds.value.length) return null
   if (!groupIds.value.length) return undefined
   return { mode: groupMode.value as GroupScope['mode'], ids: groupIds.value }
-}
-
-/** 按保存时的规则比：「除了这些群」一个没填等于所有群 */
-const dirty = computed(() => {
-  if (priorityError.value || (priority.value ?? 0) !== props.plugin.priority) return true
-  const groups = groupsPatch()
-  const current = groups === undefined ? { mode: 'allow', ids: [] } : groups
-  return !sameValue(current, props.plugin.groups ?? null)
 })
+
+/** 只保存改动的字段。尤其不能把未设置的优先级写成 0，覆盖插件自己的声明。 */
+const changes = computed(() => {
+  const patch: PluginPatch = {}
+  const groups = groupsPatch.value
+  const rules = aliases.value.map(({ alias, command, args }) => ({
+    alias: alias.trim().replace(/\s+/g, ' '), command, ...(args?.trim() ? { args: args.trim() } : {}),
+  }))
+  if ((priority.value ?? 0) !== props.plugin.priority) patch.priority = priority.value ?? 0
+  if (groups !== undefined && !sameValue(groups, props.plugin.groups ?? null)) patch.groups = groups
+  if (!sameValue(rules, props.plugin.commandAliases ?? [])) patch.commandAliases = rules
+  return Object.keys(patch).length ? patch : null
+})
+const dirty = computed(() => !!priorityError.value || groupsPatch.value === undefined || !!changes.value)
 trackUnsaved(() => dirty.value)
 
 function undo() {
@@ -70,16 +87,16 @@ function undo() {
 }
 
 async function save() {
-  if (priorityError.value) return
-  const groups = groupsPatch()
-  if (groups === undefined) {
+  if (saving.value || priorityError.value) return
+  if (groupsPatch.value === undefined) {
     groupError.value = '至少填一个群 ID'
     return
   }
+  if (!changes.value) return
   groupError.value = ''
   saving.value = true
   try {
-    await api.patchPlugin(props.plugin.name, { priority: priority.value ?? 0, groups })
+    await api.patchPlugin(props.plugin.name, changes.value)
     await refresh()
     push('已保存，本节点立即生效，其他节点最多约 60 秒', 'success')
   } catch (e) {
@@ -124,6 +141,27 @@ async function save() {
             </QField>
           </div>
         </QCollapse>
+      </div>
+      <div v-if="commands.length || aliases.length" class="flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-2">
+          <span class="text-sm font-medium text-fg">指令别名</span>
+          <QButton v-if="commands.length" size="sm" variant="ghost" :disabled="saving"
+            @click="aliases.push({ alias: '', command: commands[0]!.value })">
+            <Plus class="size-3.5" aria-hidden="true" />添加别名
+          </QButton>
+        </div>
+        <div v-for="(rule, i) in aliases" :key="i" class="flex items-start gap-1.5">
+          <div class="grid min-w-0 flex-1 grid-cols-2 gap-1.5 sm:grid-cols-3">
+            <QInput v-model="rule.alias" :aria-label="`第 ${i + 1} 个别名`" placeholder="别名" :disabled="saving" />
+            <QSelect v-model="rule.command" :options="targets(rule.command)" :aria-label="`别名 ${i + 1} 的原指令`" :disabled="saving" />
+            <QInput :model-value="rule.args ?? ''" :aria-label="`别名 ${i + 1} 的预设参数`" placeholder="预设参数（选填）"
+              class="col-span-2 sm:col-span-1" :disabled="saving" @update:model-value="rule.args = $event" />
+          </div>
+          <QButton size="sm" variant="ghost" :aria-label="`删除第 ${i + 1} 个别名`" :disabled="saving" @click="aliases.splice(i, 1)">
+            <X class="size-4" aria-hidden="true" />
+          </QButton>
+        </div>
+        <p v-if="aliases.length" class="text-xs text-fg-muted">别名不带前缀，预设参数在前，沿用原指令权限。</p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <QButton type="submit" variant="primary" :loading="saving" :disabled="!dirty">保存规则</QButton>

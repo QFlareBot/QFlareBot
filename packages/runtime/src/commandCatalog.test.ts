@@ -104,6 +104,31 @@ describe('core.commands 命令目录服务', () => {
     expect(second.commands[0]!.aliases).toEqual(['p'])
   })
 
+  it('目录只展示生效的别名，忽略坏快照、已删除的目标和升级后出现的原生指令', () => {
+    const snapshot: Snapshot = {
+      revision: 1,
+      plugins: {
+        alpha: { enabled: true, commandAliases: [
+          { alias: '测速', command: 'ping', args: '固定参数' },
+          { alias: '计时', command: 'removed' },
+          { alias: 'LIST 全部', command: 'ping' },
+          null as never,
+        ] },
+        mod: { enabled: true, commandAliases: [{ alias: '测速', command: 'removed' }] },
+      },
+    }
+    const read = (plugins: Parameters<typeof makeFactory>[0] = {}) => {
+      const { registry, factory } = makeFactory({ snapshot, ...plugins })
+      const svc = factory.for(registry.get('viewer')!).service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+      const list = svc.list()
+      expect(JSON.stringify(list)).not.toContain('固定参数')
+      return list.commands[0]!.aliases
+    }
+    expect(read()).toEqual(['p', '测速'])
+    const upgraded = definePlugin({ name: 'mod', commands: { 测速: () => 'ok' } })
+    expect(read({ plugins: [alpha, viewer, upgraded] })).toEqual(['p'])
+  })
+
   it('按停用状态、群 allow/deny、场景、三级权限与 safeMode 过滤', () => {
     const { registry, factory } = makeFactory({
       snapshot: {

@@ -10,6 +10,7 @@ import { validateToolValue, type PluginToolPolicy } from '@qqbot/sdk'
 import type { AdminDeps } from './admin.js'
 import { dependentsOf, knownManifests } from './adminManifest.js'
 import { issueBridge, type AuthResult } from './auth.js'
+import { aliasRows, checkAliases } from './commandAliases.js'
 import { validateConfig, withConfigDefaults } from './configSchema.js'
 import { maskSecrets, restoreSecrets } from './configSecrets.js'
 import { effectiveCommandPrefixes } from './dispatcher.js'
@@ -161,6 +162,7 @@ export async function handleStatus(scope: RequestScope, deps: AdminDeps): Promis
         enabled: state?.enabled ?? true,
         priority: state?.priority ?? 0,
         groups: state?.groups ?? null,
+        commandAliases: aliasRows(state?.commandAliases),
         // writeOnly 的值（密钥）不下发，换成占位符
         config: maskSecrets(p.manifest.configSchema, mergedConfig(deps.registry, scope.snapshot, p.manifest.name)) ?? null,
         // 面板拿它给字段做「恢复默认」；默认值里要是写了密钥，同样只给占位
@@ -245,6 +247,12 @@ export async function handlePatchPlugin(name: string, request: Request, scope: R
     return error('priority 格式错误：应为整数', 400)
   }
   const state: PluginState = { enabled: true, ...current.plugins[name] }
+  if ('commandAliases' in patch) {
+    const checked = checkAliases(deps.registry, current, name, patch.commandAliases)
+    if (checked.error) return error(checked.error, 400)
+    if (checked.aliases.length) state.commandAliases = checked.aliases
+    else delete state.commandAliases
+  }
   if (typeof patch.enabled === 'boolean') state.enabled = patch.enabled
   if ('config' in patch) state.config = patch.config
   if (typeof patch.priority === 'number') state.priority = patch.priority

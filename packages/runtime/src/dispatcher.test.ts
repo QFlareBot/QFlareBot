@@ -331,6 +331,58 @@ describe('按清单预筛：用不上的插件不加载', () => {
     return { deps, logged, prepared }
   }
 
+  it('自定义别名唤醒懒加载的原指令，保留预设参数、用户原文和插件自带别名', async () => {
+    const loads: string[] = []
+    const plugin = definePlugin({
+      name: 'gallery',
+      commands: {
+        pixiv: () => '主命令',
+        'pixiv random': {
+          aliases: ['draw'],
+          handler: ({ command, args, argText, session }) => JSON.stringify([command, args, argText, session.content]),
+        },
+      },
+    })
+    const { deps } = withPrepare([lazy(plugin, loads)], {
+      revision: 1,
+      plugins: { gallery: { enabled: true, commandAliases: [{ alias: '抽 卡', command: 'pixiv random', args: '猫  狗' }] } },
+    })
+    const content = '/抽  卡 一  二\n三'
+    const session = createMockSession({ content })
+    const report = await dispatch(session, deps)
+    expect(loads).toEqual(['gallery'])
+    expect(report.matched).toEqual([{ plugin: 'gallery', kind: 'command', name: 'pixiv random' }])
+    expect(session.replies).toEqual([JSON.stringify(['pixiv random', ['猫', '狗', '一', '二', '三'], '猫  狗 一  二\n三', content])])
+    const native = createMockSession({ content: '/DrAw 你好' })
+    await dispatch(native, deps)
+    expect(native.replies).toEqual([JSON.stringify(['DrAw', ['你好'], '你好', '/DrAw 你好'])])
+  })
+
+  it('自定义别名沿用群范围、前缀、场景与权限，不能通过预设参数转到其他子命令', async () => {
+    const loads: string[] = []
+    const plugin = definePlugin({
+      name: 'mod',
+      commands: {
+        ops: { permission: 'bot_admin', scenes: ['group'], handler: ({ argText }) => argText },
+        'ops log': () => '另一个指令',
+      },
+    })
+    const { deps } = withPrepare([lazy(plugin, loads)], {
+      revision: 1,
+      plugins: { mod: { enabled: true, groups: { mode: 'allow', ids: ['G1'] }, commandAliases: [{ alias: '日志', command: 'ops', args: 'log' }] } },
+    })
+    const input = { content: '/日志', targetId: 'G1', isBotAdmin: true, atMe: false }
+    for (const change of [{ targetId: 'G2' }, { scene: 'c2c' as const }, { content: '日志' }, { addressedToOthers: true }]) {
+      expect((await dispatch(createMockSession({ ...input, ...change }), deps)).matched).toEqual([])
+    }
+    expect(loads).toEqual([])
+    const denied = await dispatch(createMockSession({ ...input, isBotAdmin: false }), deps)
+    expect(denied.denied).toMatchObject([{ name: 'ops' }])
+    const admin = createMockSession(input)
+    await dispatch(admin, deps)
+    expect(admin.replies).toEqual(['log'])
+  })
+
   it('命令只加载词对得上的插件，没命中的连 onBoot 都不跑', async () => {
     const loads: string[] = []
     const { deps, prepared } = withPrepare([

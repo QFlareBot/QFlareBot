@@ -109,7 +109,9 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 - **卸载**：`DELETE /admin/manifest/plugins/:name[?purge=true][&build=false]`
   - `build=false` 只推迟构建，卸载钩子仍会执行。API 的 `purge=true` 和 CLI 的 `--purge` 都会立即清理数据，撤销卸载无法恢复。面板选择「仅暂存」时不允许同时清空数据。
 - **构建**：`POST /admin/builds`、`GET /admin/builds`
-- **配置与开关**：`PATCH /admin/plugins/:name`（支持 `enabled`、`config`、`priority`、`groups`）
+- **配置与开关**使用 `PATCH /admin/plugins/:name`，支持 `enabled`、`config`、`priority`、`groups`、`commandAliases`。
+  - 用 `{"commandAliases":[{"alias":"抽卡","command":"pixiv random","args":"猫"}]}` 替换本插件的自定义别名。目标必须是本插件声明的命令名，`args` 可省略。传 `[]` 或 `null` 清空，省略该字段则保留原值。
+  - `GET /admin/status` 的插件条目把自定义别名放在 `commandAliases`，`commands` 保留插件原始声明。
 
 ## 4. `qqbot-plugin` 远程 CLI
 

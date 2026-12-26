@@ -11,12 +11,13 @@ import {
   type SendResult,
   type Session,
 } from '@qqbot/sdk'
+import { aliasesFor } from './commandAliases.js'
 import type { ContextFactory } from './context.js'
 import { errorInfo } from './logger.js'
 import type { PluginRegistry, RegisteredPlugin } from './registry.js'
 import { providerFor } from './services.js'
 import { finishInteraction } from './session.js'
-import type { Snapshot } from './types.js'
+import type { CommandAlias, Snapshot } from './types.js'
 
 export interface DispatchDeps {
   registry: PluginRegistry
@@ -134,6 +135,22 @@ function matchedWords(command: ParsedCommand, name: string): number {
   return want.every((w, i) => have[i]!.toLowerCase() === w) ? want.length : 0
 }
 
+/** 自定义别名只指向选定的命令，预设参数不参与子命令匹配。 */
+function matchCommand(command: ParsedCommand, cmd: Manifest['commands'][number], aliases: readonly CommandAlias[]) {
+  let words = matchedWords(command, cmd.name)
+  for (const name of cmd.aliases ?? []) words = Math.max(words, matchedWords(command, name))
+  let alias: CommandAlias | undefined
+  for (const rule of aliases) {
+    if (rule.command !== cmd.name) continue
+    const n = matchedWords(command, rule.alias)
+    if (n > words) {
+      words = n
+      alias = rule
+    }
+  }
+  return { words, alias }
+}
+
 /** 跳过开头 n 个词之后的原文；参数里的换行与空白原样保留 */
 function textAfterWords(text: string, n: number): string {
   const re = /\S+/g
@@ -222,7 +239,7 @@ function commandOf(session: Session, deps: DispatchDeps): ParsedCommand | null {
  * 只允许多放、不能漏：清单缺字段（旧制品来源）、形状不对、正则编译失败，一律当作用得上，
  * 交给 collectForPlugin 照旧处理（包括照旧把错误记到这个插件头上）。
  */
-export function mayHandle(manifest: Manifest, session: Session, command: ParsedCommand | null): boolean {
+export function mayHandle(manifest: Manifest, session: Session, command: ParsedCommand | null, aliases: readonly CommandAlias[] = []): boolean {
   try {
     const { commands, regex, events, buttons, hasMiddleware } = manifest
     if (!Array.isArray(commands) || !Array.isArray(regex) || !Array.isArray(events) || !Array.isArray(buttons)) return true
@@ -232,7 +249,7 @@ export function mayHandle(manifest: Manifest, session: Session, command: ParsedC
       for (const cmd of commands) {
         if (command.bare && !cmd.bare && !session.atMe) continue
         if (!sceneAllowed(cmd.scenes, session)) continue
-        if ([cmd.name, ...(cmd.aliases ?? [])].some((c) => matchedWords(command, c) > 0)) return true
+        if (matchCommand(command, cmd, aliases).words) return true
       }
     }
     if (isMessageEvent(session.event) && !session.addressedToOthers) {
@@ -336,11 +353,12 @@ function collectForPlugin(
   const n = normalizedOf(def)
 
   if (command) {
+    const aliases = aliasesFor(deps.registry, deps.snapshot, name)
     for (const cmd of n.commands) {
       // 同 AstrBot：@ 机器人（含单聊）本身就是唤醒，无前缀也匹配所有命令；没 @ 时只有 bare 命令接得住。
       // 带前缀的消息对 bare 命令同样生效
       if (command.bare && !cmd.bare && !session.atMe) continue
-      const words = Math.max(...[cmd.name, ...(cmd.aliases ?? [])].map((c) => matchedWords(command, c)))
+      const { words, alias } = matchCommand(command, cmd, aliases)
       if (!words) continue
       if (!sceneAllowed(cmd.scenes, session)) continue
       // 和插件在处理器里调的 meetsPermission 是同一个判断；Bot 管理员身份由运行时建会话时按快照名单填好
@@ -349,6 +367,8 @@ function collectForPlugin(
         continue
       }
       const typed = [command.word, ...command.args]
+      const args = typed.slice(words)
+      const text = textAfterWords(command.text, words)
       candidates.push({
         plugin: name,
         kind: 'command',
@@ -364,9 +384,9 @@ function collectForPlugin(
             await cmd.handler({
               session,
               ctx,
-              command: typed.slice(0, words).join(' '),
-              args: typed.slice(words),
-              argText: textAfterWords(command.text, words),
+              command: alias ? cmd.name : typed.slice(0, words).join(' '),
+              args: alias?.args ? [...alias.args.split(/\s+/), ...args] : args,
+              argText: alias?.args ? `${alias.args} ${text}`.trimEnd() : text,
             }),
           ),
       })
@@ -452,7 +472,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
   const relevant = deps.registry
     .all()
     .filter((p) => isEnabled(deps.snapshot, p.manifest.name) && groupAllowed(deps.snapshot, p.manifest.name, session))
-    .filter((p) => mayHandle(p.manifest, session, command))
+    .filter((p) => mayHandle(p.manifest, session, command, aliasesFor(deps.registry, deps.snapshot, p.manifest.name)))
   const load = (list: RegisteredPlugin[]) =>
     Promise.all(list.map(async (registered) => ({ registered, def: await registered.load() }))).then((loaded) =>
       loaded.filter((p): p is { registered: RegisteredPlugin; def: PluginDefinition<unknown> } => !!p.def),

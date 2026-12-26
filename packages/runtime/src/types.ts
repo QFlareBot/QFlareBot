@@ -143,6 +143,14 @@ export interface PluginState {
   priority?: number
   /** 按群限定生效范围，不设即所有群都生效 */
   groups?: GroupScope
+  /** 面板配置的快捷命令，目标是本插件声明的主命令名。 */
+  commandAliases?: CommandAlias[]
+}
+
+export interface CommandAlias {
+  alias: string
+  command: string
+  args?: string
 }
 
 /**

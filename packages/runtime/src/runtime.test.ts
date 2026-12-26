@@ -477,6 +477,38 @@ describe('admin', () => {
     expect(await ok.json()).toMatchObject({ ok: true, revision: 1, state: { priority: -5 } })
   })
 
+  it('别名整组校验后保存，冲突时不写入，其他字段独立更新，清空后立即失效', async () => {
+    const { echo, calls } = makePlugins()
+    const other = definePlugin({ name: 'other', commands: { hi: () => 'hi' } })
+    const runtime = createRuntime({ plugins: [echo, other] })
+    const env = createEnv()
+    const request = (path: string, method: string, data?: unknown) => runtime.fetch!(
+      new Request(`${BASE}/admin/${path}`, {
+        method, headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' }, body: JSON.stringify(data),
+      }),
+      env, createExecutionContext(),
+    )
+    const patch = (commandAliases: unknown) => request('plugins/echo', 'PATCH', { commandAliases })
+    const rule = { alias: '说  话', command: 'echo', args: ' 你好 ' }
+    for (const bad of [false, [null], [{ ...rule, command: 'hi' }], [{ ...rule, args: 3 }],
+      ...[' ', '/说话', 'Echo', 'sAy', 'hi', 'HI more', '说 话'].map((alias) => [rule, { ...rule, alias }])]) {
+      expect((await patch(bad)).status).toBe(400)
+    }
+    const saved = [{ alias: '说 话', command: 'echo', args: '你好' }]
+    expect(await (await patch([rule])).json()).toMatchObject({ revision: 1, state: { commandAliases: saved } })
+    const conflict = await request('plugins/other', 'PATCH', { commandAliases: [{ alias: '说 话', command: 'hi' }] })
+    expect(conflict.status).toBe(400)
+    await request('plugins/echo', 'PATCH', { priority: 4 })
+    expect(await (await request('status', 'GET')).json()).toMatchObject({
+      plugins: [{ name: 'echo', commandAliases: saved, priority: 4 }, { name: 'other', commandAliases: [] }],
+    })
+    await request('test-event', 'POST', { content: '/说 话 世界' })
+    expect(calls).toContain('echo:你好 世界')
+    expect((await patch(null)).status).toBe(200)
+    const after = await request('test-event', 'POST', { content: '/说 话 世界' })
+    expect(await after.json()).toMatchObject({ matched: [] })
+  })
+
   describe('按群生效范围', () => {
     const headers = { authorization: 'Bearer admin-token', 'content-type': 'application/json' }
     const patch = (runtime: ReturnType<typeof createRuntime>, env: ReturnType<typeof createEnv>, groups: unknown) =>

@@ -11,6 +11,12 @@ export interface CommandSpec {
   panelOnlyAdmin?: boolean
 }
 
+export interface CommandAlias {
+  alias: string
+  command: string
+  args?: string
+}
+
 /** 插件在哪些群生效：allow 只在列出的群，deny 除了列出的群；只管群，单聊与频道不受影响 */
 export interface GroupScope {
   mode: 'allow' | 'deny'
@@ -26,6 +32,7 @@ export interface PluginInfo {
   priority: number
   /** null 即所有群都生效 */
   groups: GroupScope | null
+  commandAliases?: CommandAlias[]
   config: unknown
   /** 插件的 defaultConfig（密钥换成占位；未声明时为 null） */
   defaultConfig?: unknown
@@ -208,7 +215,7 @@ export interface CreateApiTokenResult {
 
 export interface Snapshot {
   revision: number
-  plugins: Record<string, { enabled: boolean; config?: unknown; priority?: number }>
+  plugins: Record<string, { enabled: boolean; config?: unknown; priority?: number; groups?: GroupScope; commandAliases?: CommandAlias[] }>
   commandPrefixes?: string[]
   safeMode?: boolean
   /** Bot 管理员（超级管理员）的用户 openid 名单 */

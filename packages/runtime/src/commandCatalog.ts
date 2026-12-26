@@ -10,6 +10,7 @@ import {
   type Scene,
   type ToolActor,
 } from '@qqbot/sdk'
+import { aliasesFor } from './commandAliases.js'
 import { effectiveCommandPrefixes, groupAllowed, isEnabled, sceneAllowed } from './dispatcher.js'
 import type { PluginRegistry } from './registry.js'
 import type { Snapshot } from './types.js'
@@ -58,6 +59,7 @@ export function createCommandCatalog(options: CommandCatalogOptions): CoreComman
 
         const displayName = manifest.displayName?.trim() || pluginName
         const pluginCommands: CommandCatalogEntry[] = []
+        const aliases = aliasesFor(options.registry, snapshot, pluginName)
 
         for (const cmd of manifestCommands) {
           if (!cmd || typeof cmd.name !== 'string' || !cmd.name.trim()) continue
@@ -72,7 +74,10 @@ export function createCommandCatalog(options: CommandCatalogOptions): CoreComman
             plugin: pluginName,
             pluginDisplayName: displayName,
             name: cmd.name,
-            aliases: Array.isArray(cmd.aliases) ? [...cmd.aliases] : [],
+            aliases: [
+              ...(Array.isArray(cmd.aliases) ? cmd.aliases : []),
+              ...aliases.filter((a) => a.command === cmd.name).map((a) => a.alias),
+            ],
             ...(cmd.description !== undefined ? { description: cmd.description } : {}),
             ...(cmd.usage !== undefined ? { usage: cmd.usage } : {}),
             bare: cmd.bare === true,

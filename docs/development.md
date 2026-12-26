@@ -20,6 +20,10 @@ pnpm dev                                             # 打开 http://localhost:8
 
 `.dev.vars` 里的 `BOT_APPID` / `BOT_SECRET` 可以不填，到面板「设置」里保存凭证也行。填了的话它们优先于面板保存的凭证，面板上就不能再切换或扫码新建机器人。线上同理：别把这两个配成 Worker Secret。
 
+## 市场插件兼容性测试
+
+使用 Node 22.13 或更新版本。在本地备好可信的插件仓库后，运行 `pnpm test:compat` 离线测试当前 Git 提交。用 `pnpm test:compat --base HEAD~1 --report compat.json` 逐份对比两个提交的构建、清单和运行结果。未提交的改动不会参与测试。获取缺失源码和更新固定样本的方法见[兼容性测试说明](https://github.com/QFlareBot/QFlareBot/blob/main/scripts/compat/README.md)。
+
 ## 目录
 
 | 目录 | 说明 |
