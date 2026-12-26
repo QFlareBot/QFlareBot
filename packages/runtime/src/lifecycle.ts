@@ -100,12 +100,18 @@ async function runHooks(
         await def.hooks.onInstall(
           await (prepareOptions ? contexts.prepare(plugin, prepareOptions) : contexts.prepare(plugin)),
         )
-        await env.KV.put(marker, version)
-        logger.info('插件初始化完成', { plugin: name, version, upgrade: Boolean(seen) })
       } catch (err) {
         error = `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`
         recordFailure(name, error)
         logger.error('插件 onInstall 失败', { plugin: name, ...errorInfo(err) })
+      }
+      if (!error) {
+        try {
+          await env.KV.put(marker, version)
+          logger.info('插件初始化完成', { plugin: name, version, upgrade: Boolean(seen) })
+        } catch (err) {
+          logger.warn('插件已初始化，版本标记写入失败，下次冷启动重试', { plugin: name, version, ...errorInfo(err) })
+        }
       }
     }
   }

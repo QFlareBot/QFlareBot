@@ -658,6 +658,30 @@ describe('scheduled', () => {
     }
   })
 
+  it('写版本标记失败不耽误定时任务，同一 isolate 不重复建表，下次冷启动补写', async () => {
+    const onInstall = vi.fn()
+    const run = vi.fn()
+    const plugin = definePlugin({
+      name: 'reminder', version: '1.1.0', hooks: { onInstall },
+      cron: { tick: { cron: '* * * * *', handler: run } },
+    })
+    const runtime = createRuntime({ plugins: [plugin] })
+    const env = createEnv()
+    const key = 'rt:installed:reminder'
+    await env.KV.put(key, '1.0.0')
+    const put = vi.spyOn(env.KV, 'put').mockRejectedValueOnce(new Error('KV unavailable'))
+    const tick = () => runtime.scheduled!({ scheduledTime: Date.now() } as ScheduledController, env, createExecutionContext())
+    await tick()
+    await tick()
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(onInstall).toHaveBeenCalledOnce()
+    expect(put).toHaveBeenCalledOnce()
+    resetLifecycle()
+    await tick()
+    expect(onInstall).toHaveBeenCalledTimes(2)
+    expect(await env.KV.get(key)).toBe('1.1.0')
+  })
+
   it('冷启动定时任务调 ctx.service() 会先跑服务提供者的 onInstall / onBoot', async () => {
     const order: string[] = []
     const provider = definePlugin({
