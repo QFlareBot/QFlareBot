@@ -32,7 +32,7 @@ export const GITHUB_BODY_MAX_BYTES = 2 * 1024 * 1024
 
 /**
  * 拉声明清单的结果。失败分两种：400 是来源本身的问题（不存在、不是合法清单），
- * 502 是 GitHub 那边没答上来（网络错误、5xx）——后者与用户填的 source 无关，别让人去改一个本来没错的来源。
+ * 502 是 GitHub 那边没答上来（网络错误、拒绝访问、限流、5xx），不能据此判断清单内容。
  */
 type DeclaredManifest = { ok: true; manifest: Manifest } | { ok: false; error: string; status: 400 | 502 }
 
@@ -52,7 +52,8 @@ export async function fetchDeclaredManifest(git: GitSource, fetchImpl: typeof fe
     }
     if (!res.ok) {
       await res.body?.cancel().catch(() => {})
-      return { ok: false, status: res.status >= 500 ? 502 : 400, error: `拉取声明清单失败：HTTP ${res.status} ${url}` }
+      const unavailable = res.status === 403 || res.status === 429 || res.status >= 500
+      return { ok: false, status: unavailable ? 502 : 400, error: `拉取声明清单失败：HTTP ${res.status} ${url}` }
     }
     let text: string
     try {

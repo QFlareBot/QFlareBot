@@ -1032,19 +1032,22 @@ describe('插件检查更新与一键更新', () => {
     const db = createManifestD1()
     await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: HELLO })
     const upstream = createFetchMock({ '/dist/manifest.json': declaredManifest({ durableObjects: ['Arena'] }) })
-    let unavailable = true
+    let unavailable = 0
     const runtime = createRuntime({
       plugins: [],
       fetchImpl: async (url, init) => {
-        if (unavailable && String(url).endsWith(`/${NEW_SHA}/manifest.json`)) return new Response(null, { status: 503 })
+        if (unavailable && String(url).endsWith(`/${NEW_SHA}/manifest.json`)) return new Response(null, { status: unavailable })
         return upstream(url, init)
       },
     })
     const env = createEnv({ DB: db })
     const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext())
     const check = () => post(call, '/admin/manifest/plugins/hello/check-update')
-    expect((await check()).status).toBe(502)
-    unavailable = false
+    for (const status of [403, 429, 503]) {
+      unavailable = status
+      expect((await check()).status).toBe(502)
+    }
+    unavailable = 0
     const data = await (await check()).json()
     expect(data).toMatchObject({ newDurableObjects: ['Arena'] })
     expect(data).not.toHaveProperty('diff')
