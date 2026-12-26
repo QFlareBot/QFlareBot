@@ -104,6 +104,8 @@ async function measure(ref, list, stage) {
   run(join(cwd, 'plugins/t2i'), process.execPath, [join(cwd, 'packages/plugin-cli/dist/cli.js'), 'build'])
   cpSync(join(cwd, 'plugins/t2i/dist'), join(src, 't2i-fixture'), { recursive: true })
   copyFileSync(join(here, 'cases.mjs'), join(src, 'market.compat.test.ts'))
+  // 两边用同一份等待逻辑，避免旧版桩漏掉嵌套 waitUntil，造成虚假的读写增量。
+  copyFileSync(join(root, 'packages/runtime/src/testing/executionContext.ts'), join(src, 'testing/executionContext.ts'))
   const probes = join(cwd, 'scripts/compat')
   mkdirSync(probes, { recursive: true })
   for (const name of ['quota.test.mjs', 'storage.mjs', 'report.mjs']) copyFileSync(join(here, name), join(probes, name))

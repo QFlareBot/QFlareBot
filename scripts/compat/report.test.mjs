@@ -54,8 +54,19 @@ it('按调用比较，第一次省下的查询不能抵消第二次增加的读�
   expect(compare(target).increases).toEqual([])
 })
 
-it('额度场景漏跑不能当成成本降为零', () => {
+it('同样失败的调用也比较读写，失败恢复时不误报', () => {
+  const prior = [{ ...row, checks: [failure] }]
+  const usage = { 'kv.put': 1, d1: 2, changes: 1 }
+  const diff = compare([{ ...row, checks: [{ ...failure, usage }] }], prior)
+  expect(diff.known).toEqual([row.key])
+  expect(diff.increases.map((entry) => entry.slice(1))).toEqual([['kv.put', 0, 1], ['d1', 0, 2], ['changes', 0, 1]])
+  expect(compare([{ ...row, checks: [{ ...check, usage }] }], prior).increases).toEqual([])
+})
+
+it('额度场景漏跑或漏配上限都不能静默通过', () => {
   expect(() => quotaIncreases({})).toThrow('缺少额度场景')
+  expect(() => quotaIncreases({ extra: {} })).toThrow('未设置额度上限的场景 extra')
+  expect(() => quotaIncreases({}, { extra: {} })).toThrow('未设置额度上限的场景 extra')
 })
 
 it('回复变化不遮住其他调用的增量，同次 scheduled 的用量按整轮报告', () => {

@@ -1,19 +1,37 @@
 // pnpm test 直接守住常见路径的上限。test:compat 把同一份探针放进两个提交，逐项比较实测值。
 import { writeFileSync } from 'node:fs'
+import { setImmediate as nextTurn } from 'node:timers/promises'
 import { expect, it, vi } from 'vitest'
 import { resetDedupeSchema } from '../../packages/runtime/src/dedupe.ts'
 import { resetEventsSchema, setLiveDebug } from '../../packages/runtime/src/events.ts'
 import { resetLifecycle } from '../../packages/runtime/src/lifecycle.ts'
+import { listManifestPlugins, resetManifestSchema } from '../../packages/runtime/src/manifestStore.ts'
 import { createRuntime } from '../../packages/runtime/src/runtime.ts'
 import { resetSnapshotCache } from '../../packages/runtime/src/store.ts'
+import { createExecutionContext } from '../../packages/runtime/src/testing/executionContext.ts'
 import {
-  createEnv, createExecutionContext, createQQFetch, groupMessagePayload, signedRequest,
+  createEnv, createQQFetch, groupMessagePayload, signedRequest,
 } from '../../packages/runtime/src/testing/mocks.ts'
 import { meterStorage } from './storage.mjs'
 import { quotaIncreases } from './report.mjs'
 
 // 早期 Node 22 没有内置 SQLite，仍可跑框架其余单测。
 const sqlite = process.getBuiltinModule?.('node:sqlite')
+
+it('flush 等到嵌套的后台任务结束，循环追加则明确失败', async () => {
+  const ctx = createExecutionContext()
+  let remaining = 2
+  async function task() {
+    await nextTurn()
+    if (--remaining) ctx.waitUntil(task())
+  }
+  ctx.waitUntil(task())
+  await ctx.flush()
+  expect(remaining).toBe(0)
+  remaining = 101
+  ctx.waitUntil(task())
+  await expect(ctx.flush()).rejects.toThrow('waitUntil')
+})
 
 it.runIf(sqlite)('额度探针本身不计入 SQL，batch 按子语句计，KV 操作分开计', async () => {
   const db = new sqlite.DatabaseSync(':memory:')
@@ -30,6 +48,9 @@ it.runIf(sqlite)('额度探针本身不计入 SQL，batch 按子语句计，KV �
     await env.KV.list()
     await env.KV.delete('test')
     expect(take()).toEqual({ d1: 2, changes: 1, 'kv.put': 1, 'kv.get': 1, 'kv.list': 1, 'kv.delete': 1 })
+    env.KV.store.set('hit', '1')
+    expect(await env.KV.get(['hit', 'miss'])).toEqual(new Map([['hit', '1'], ['miss', null]]))
+    expect(take()).toEqual({ 'kv.get': 2 })
   } finally {
     db.close()
   }
@@ -49,6 +70,10 @@ async function measureScene(scene, usage) {
     const plugin = { name: 'demo', commands: { ping: () => 'pong' } }
     const app = createRuntime({ plugins: [plugin], fetchImpl: qq.fetchImpl })
     if (scene === 'cron') {
+      // 已部署实例的冷启动。先完成各版自己的首次建库，再清空内存缓存和计数。
+      await listManifestPlugins(env.DB)
+      resetManifestSchema()
+      take()
       // 前两分钟无任务，第三分钟会顺带检查构建账本。
       for (const [i, label] of ['cold', 'warm', 'ledger'].entries()) {
         vi.setSystemTime(start + (i + 1) * 60_000)

@@ -62,12 +62,15 @@ export function compare(rows, baseline) {
         first ??= prev ?? c
         continue
       }
-      if (prev.ok === c.ok && prev.hash !== c.hash) first ??= prev
-      if (prev.ok && c.ok) {
-        const action = c.kind === 'scheduled' ? 'scheduled 整轮' : `${c.kind} ${c.label}`
-        const label = `${row.key} ${c.mode} #${i + 1} ${action}`
-        result.increases.push(...increasesFor(label, c.usage, prev.usage))
+      if (prev.ok !== c.ok) continue
+      if (prev.hash !== c.hash) {
+        first ??= prev
+        if (!c.ok) continue
       }
+      // 相同的失败路径也会读写存储。
+      const action = c.kind === 'scheduled' ? 'scheduled 整轮' : `${c.kind} ${c.label}`
+      const label = `${row.key} ${c.mode} #${i + 1} ${action}`
+      result.increases.push(...increasesFor(label, c.usage, prev.usage))
     }
     if (first && !added.length) result.changed.push([row.key, first.mode, first.kind, first.label])
   }
@@ -84,7 +87,7 @@ const budgets = {
   'kv-only-cold': { 'kv.get': 3, 'kv.put': 2 },
   'kv-only-warm': { 'kv.get': 1, 'kv.put': 1 },
   'kv-only-duplicate': { 'kv.get': 1 },
-  'cron-cold': { d1: 11 },
+  'cron-cold': { d1: 8 },
   'cron-warm': { d1: 1 },
   'cron-ledger': { d1: 2 },
 }
@@ -98,6 +101,9 @@ function increasesFor(label, usage, limit) {
 }
 
 export function quotaIncreases(usage, before = budgets) {
+  for (const label of Object.keys({ ...before, ...usage })) {
+    if (!Object.hasOwn(budgets, label)) throw new Error('未设置额度上限的场景 ' + label)
+  }
   return Object.keys(budgets).flatMap((label) => {
     if (!usage[label] || !before[label]) throw new Error('缺少额度场景 ' + label)
     return increasesFor(label, usage[label], before[label])

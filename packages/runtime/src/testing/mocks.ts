@@ -1,6 +1,7 @@
 /** 运行时单测用的最小绑定实现 */
 import { bytesToHex, getKeyPair } from '@qqbot/api'
 import type { RuntimeEnv } from '../types.js'
+export { createExecutionContext } from './executionContext.js'
 
 export function createKV(): KVNamespace & { readonly store: Map<string, string> } {
   const store = new Map<string, string>()
@@ -149,18 +150,6 @@ export function createD1(options: { legacySeen?: Array<{ id: string; ts: number 
     },
     dump: async () => new ArrayBuffer(0),
   } as unknown as D1Database & FakeD1Extras
-}
-
-export function createExecutionContext(): ExecutionContext & { flush(): Promise<void> } {
-  const pending: Promise<unknown>[] = []
-  return {
-    waitUntil: (p: Promise<unknown>) => void pending.push(p),
-    passThroughOnException() {},
-    props: {},
-    async flush() {
-      await Promise.all(pending.splice(0))
-    },
-  } as unknown as ExecutionContext & { flush(): Promise<void> }
 }
 
 /** rt_manifest_plugins 最初的五列；后加的列由 manifestStore 的迁移补上 */

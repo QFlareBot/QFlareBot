@@ -7,7 +7,8 @@ import { createRuntime } from './runtime.js'
 import { resetDedupeSchema } from './dedupe.js'
 import { lifecycleFailure, resetLifecycle } from './lifecycle.js'
 import { resetSnapshotCache } from './store.js'
-import { createEnv, createQQFetch, createExecutionContext } from './testing/mocks.js'
+import { createEnv, createQQFetch } from './testing/mocks.js'
+import { createExecutionContext } from './testing/executionContext.js'
 import { meterStorage } from '../../../scripts/compat/storage.mjs'
 
 const metas = Object.values(import.meta.glob('./market/*/info.json', { eager: true, import: 'default' }))

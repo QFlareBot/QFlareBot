@@ -5,7 +5,12 @@ export function meterStorage(env, sqlite) {
   for (const op of ['get', 'getWithMetadata', 'put', 'delete', 'list']) {
     const fn = env.KV[op]
     if (!fn) continue
-    env.KV[op] = function (...args) {
+    env.KV[op] = async function (...args) {
+      // 框架的 KV 桩只支持单键。批量读取也按键计，包括未命中。
+      if (op === 'get' && Array.isArray(args[0])) {
+        const [keys, type] = args
+        return new Map(await Promise.all(keys.map(async (key) => [key, await this.get(key, type?.type ?? type)])))
+      }
       count('kv.' + op)
       return fn.apply(this, args)
     }
@@ -26,6 +31,20 @@ export function meterStorage(env, sqlite) {
 }
 
 function memoryDB(sqlite, count, total) {
+  // 共用一条 SQLite 连接，事务中不能 await，否则并发的独立写入会跟着一起回滚。
+  const allSync = Symbol('allSync')
+  function transaction(fn) {
+    sqlite.exec('BEGIN')
+    try {
+      const result = fn()
+      sqlite.exec('COMMIT')
+      return result
+    } catch (err) {
+      if (sqlite.isTransaction !== false) sqlite.exec('ROLLBACK')
+      throw err
+    }
+  }
+
   return {
     prepare(sql) {
       // 延迟到执行时才编译，缺表等失败的尝试也计一次。
@@ -34,23 +53,28 @@ function memoryDB(sqlite, count, total) {
         return sqlite.prepare(sql)
       }
       let values = []
+      function queryAll() {
+        const before = total()
+        const results = execute().all(...values)
+        return { success: true, results, meta: { changes: total() - before } }
+      }
       return {
         bind(...args) {
           values = args
           return this
         },
         async run() {
-          const { changes, lastInsertRowid } = execute().run(...values)
-          return { success: true, results: [], meta: { changes, last_row_id: lastInsertRowid } }
+          const before = total()
+          const { lastInsertRowid } = execute().run(...values)
+          return { success: true, results: [], meta: { changes: total() - before, last_row_id: lastInsertRowid } }
         },
         async first(col) {
           const result = execute().get(...values)
           return (col ? result?.[col] : result) ?? null
         },
+        [allSync]: queryAll,
         async all() {
-          const before = total()
-          const results = execute().all(...values)
-          return { success: true, results, meta: { changes: total() - before } }
+          return queryAll()
         },
         async raw() {
           return execute().all(...values).map((r) => Object.values(r))
@@ -59,23 +83,16 @@ function memoryDB(sqlite, count, total) {
     },
     async exec(sql) {
       const statements = sql.split('\n').filter((s) => s.trim())
-      for (const statement of statements) {
-        count()
-        sqlite.exec(statement)
-      }
+      transaction(() => {
+        for (const statement of statements) {
+          count()
+          sqlite.exec(statement)
+        }
+      })
       return { count: statements.length, duration: 0 }
     },
     async batch(stmts) {
-      sqlite.exec('BEGIN')
-      try {
-        const results = []
-        for (const stmt of stmts) results.push(await stmt.all())
-        sqlite.exec('COMMIT')
-        return results
-      } catch (err) {
-        sqlite.exec('ROLLBACK')
-        throw err
-      }
+      return transaction(() => stmts.map((stmt) => stmt[allSync]()))
     },
   }
 }
