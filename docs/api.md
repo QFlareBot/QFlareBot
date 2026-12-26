@@ -108,6 +108,7 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
   - `source` 除精确提交 `git:<owner>/<repo>@<sha>[#<subdir>]` 外，还支持 `owner/repo[#subdir]`、`git:owner/repo@latest[#subdir]`、`git:owner/repo@<branch>[#subdir]` 以及公开 GitHub 仓库 / `/tree/<branch>/<subdir>` 链接——后端经 `commits.atom` 自动解析为 40 位 SHA。
   - `dryRun: true` 只预检不写库（`plugins:read` 即可调用）；`build: false` 只写清单不立即构建。
   - 按指定提交更新时可传 `expectedName`。上游清单名称不匹配时，预检和安装会返回 HTTP 409（`plugin_name_mismatch`）。按名称检查更新或更新时也会核对名称。
+  - 更新时还可传 `expectedSource`，值为检查更新返回的 `current`。写入时若旧记录已删除或来源变化，返回 HTTP 409（`plugin_source_changed`），不写清单、不触发构建。普通安装无需传入。
 - **对照线上状态：`GET /admin/manifest/plugins`**（`deployed` / `differs` / `not_deployed` / `removing` 与 `buildError`）
 - **检查更新 / 更新**：`POST /admin/manifest/plugins/:name/check-update`、`POST /admin/manifest/plugins/:name/update`
   - 检查到更新且新旧清单可比较时，`check-update` 的 `diff` 包含新增和移除的指令名（`addedCommands`、`removedCommands`）、新增必填项路径（`addedRequiredConfig`）和按当前运行规则将失效的别名（`invalidatedAliases`，每项只含 `plugin`、`alias`、`command`）。已是最新或无法比较时省略 `diff`。

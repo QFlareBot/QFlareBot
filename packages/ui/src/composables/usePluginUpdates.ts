@@ -2,7 +2,7 @@
  * 插件页的检查更新：可以一键查全部，勾选之后只构建一次。
  * 新版本新增了 Durable Object 类的不再拦截，但默认不自动勾选，让用户先看到风险提示再勾选或单独点更新。
  */
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 import { api, ApiError, describeBuild } from '../api/client.js'
 import type { CheckUpdateResult, PluginInfo } from '../api/types.js'
 import { writeBatch } from '../lib/batchInstall.js'
@@ -14,6 +14,7 @@ import { useStatus } from './useStatus.js'
 import { useToast } from './useToast.js'
 
 export interface AvailableUpdate {
+  current: string
   version: string | null
   sha: string
   source: string
@@ -42,7 +43,7 @@ export function usePluginUpdates(build: BuildState) {
   function canCheck(p: PluginInfo): boolean {
     if (!p.installed || p.removing) return false
     const m = build.managedOf(p)
-    return !m || m.state === 'deployed'
+    return !m || (m.state === 'deployed' && (!p.origin || p.origin.source === m.source))
   }
 
   const checkable = computed(() => plugins.value.filter(canCheck))
@@ -59,12 +60,25 @@ export function usePluginUpdates(build: BuildState) {
     selected.value.delete(name)
   }
 
-  // 检查时可能没拿到上游清单，直到写入才确定改名。只清除已确认失效的候选，网络错误仍可重试。
+  // 状态刷新后丢弃已卸载、已暂存或来源变化的候选，写入时再由 D1 核对一次。
+  const sources = computed(() => new Map(checkable.value.map((p) => [p.name, build.managedOf(p)?.source ?? p.origin?.source])))
+  function isCurrent(name: string, current: string) {
+    return sources.value.has(name) && (sources.value.get(name) ?? current) === current
+  }
+  watch(sources, (current, previous) => {
+    for (const [name, source] of previous) {
+      if (!current.has(name) || current.get(name) !== source) clearCheck(name)
+    }
+  }, { flush: 'sync' })
+
   const installUpdate: typeof api.installPlugin = async (source, opts) => {
+    const name = opts?.expectedName
+    const u = name && available.value[name]
+    if (!u || u.source !== source) throw new Error('更新已失效，请重新检查')
     try {
-      return await api.installPlugin(source, opts)
+      return await api.installPlugin(source, { ...opts, expectedSource: u.current })
     } catch (e) {
-      if (opts?.expectedName && e instanceof ApiError && e.code === 'plugin_name_mismatch') clearCheck(opts.expectedName)
+      if (e instanceof ApiError && (e.code === 'plugin_name_mismatch' || e.code === 'plugin_source_changed')) clearCheck(name)
       throw e
     }
   }
@@ -73,6 +87,7 @@ export function usePluginUpdates(build: BuildState) {
   async function applyCheck(p: PluginInfo, seq: number): Promise<boolean> {
     const res = await api.checkPluginUpdate(p.name)
     if (seq !== checkSeq || !canCheck(p)) return false
+    if (!isCurrent(p.name, res.current)) throw new Error('插件状态已变化，请刷新后重新检查')
     if (res.upToDate || !res.latestSource) {
       checkedLatest.value[p.name] = true
       delete available.value[p.name]
@@ -81,6 +96,7 @@ export function usePluginUpdates(build: BuildState) {
     }
     delete checkedLatest.value[p.name]
     const u: AvailableUpdate = {
+      current: res.current,
       version: res.latestVersion,
       sha: res.latestSha,
       source: res.latestSource,

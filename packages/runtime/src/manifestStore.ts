@@ -382,22 +382,31 @@ export async function getManifestPlugin(db: D1Database, name: string): Promise<M
 
 /**
  * 写入（或覆盖）一个插件条目。带上 `manifest` 就连声明清单一起存；
- * 构建错误总是清空——它只对旧 source 有效，新 source 还没构建过。
+ * 指定 expectedSource 时只更新仍匹配的记录，返回 false 表示它已被卸载或替换。
  */
 export async function upsertManifestPlugin(
   db: D1Database,
-  entry: ManifestPluginEntry & { manifest?: Manifest | null },
+  entry: ManifestPluginEntry & { manifest?: Manifest | null; expectedSource?: string | undefined },
   now = Date.now(),
-): Promise<void> {
+): Promise<boolean> {
   await ensureSchema(db)
+  const manifest = entry.manifest ? JSON.stringify(entry.manifest) : null
+  if (entry.expectedSource !== undefined) {
+    const { meta } = await db.prepare(
+      `UPDATE ${TABLE_PLUGINS} SET version = ?, source = ?, manifest = ?, updated_at = ?, build_error = NULL, build_error_at = NULL
+       WHERE name = ? AND source = ?`,
+    ).bind(entry.version, entry.source, manifest, now, entry.name, entry.expectedSource).run()
+    return meta.changes > 0
+  }
   const existing = await getPluginRow(db, entry.name)
   const addedAt = typeof existing?.added_at === 'number' ? existing.added_at : now
   await db
     .prepare(
       `INSERT OR REPLACE INTO ${TABLE_PLUGINS} (name, version, source, manifest, build_error, added_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?)`,
     )
-    .bind(entry.name, entry.version, entry.source, entry.manifest ? JSON.stringify(entry.manifest) : null, addedAt, now)
+    .bind(entry.name, entry.version, entry.source, manifest, addedAt, now)
     .run()
+  return true
 }
 
 export async function deleteManifestPlugin(db: D1Database, name: string): Promise<void> {

@@ -56,6 +56,7 @@ export { listManagedPlugins } from './managedPlugins.js'
  *
  * 可选参数，不传就是原来的行为：
  * - `expectedName`：按指定提交更新时校验插件名，避免把上游改名当成另一个插件安装
+ * - `expectedSource`：写入时核对更新前的来源，防止覆盖其他页面的暂存或卸载
  * - `dryRun: true`：只预检，不写 D1、不记账本、不构建；返回清单摘要、警告与 DO 提示，面板据此让人确认
  * - `batchPreview: true`：仅在 dryRun 时有效，返回 missingDependencies 供面板与同批实际提供的服务匹配
  * - `build: false`：只写 D1 不触发构建。批量更新时逐个写进去，最后调一次 `POST /admin/builds`
@@ -74,6 +75,7 @@ export async function installManifestPlugin(
   const body = await readJson<{
     source?: string
     expectedName?: string
+    expectedSource?: string
     acknowledgeDurableObjects?: boolean
     build?: boolean
     dryRun?: boolean
@@ -92,6 +94,10 @@ export async function installManifestPlugin(
   if (expectedName !== undefined && (typeof expectedName !== 'string' || !expectedName.trim())) {
     return error('expectedName 需为非空插件名', 400)
   }
+  const expectedSource = body?.expectedSource
+  if (expectedSource !== undefined && (typeof expectedSource !== 'string' || !expectedSource.trim())) {
+    return error('expectedSource 需为非空插件来源', 400)
+  }
 
   const resolved = await resolveInstallSource(rawSource, deps.options.fetchImpl)
   if (!resolved.ok) return error(resolved.error, resolved.status)
@@ -105,7 +111,7 @@ export async function installManifestPlugin(
   }
 
   // acknowledgeDurableObjects 已废弃：照旧把它读进来（老面板会传），但不再影响任何判断
-  const out = await installFromSource(source, scope, deps, expectedName)
+  const out = await installFromSource(source, scope, deps, expectedName, expectedSource)
   if (!out.ok) return error(out.error, out.status, out.code)
   if (resolved.notice) out.warnings.push(resolved.notice)
 
@@ -186,6 +192,7 @@ async function installFromSource(
   scope: RequestScope,
   deps: AdminDeps,
   expectedName?: string,
+  expectedSource?: string,
 ): Promise<InstallOutcome> {
   const inspected = await inspectSource(source, scope, deps)
   if (!inspected.ok) return inspected
@@ -199,7 +206,8 @@ async function installFromSource(
   // 自动产出声明式 exports，装 DO 插件不再需要人工介入（见 installChecks 的注释）。
   // 真走了老路径且缺项时，构建阶段会失败并把原因回报到面板。
   if (inspected.doNotice) warnings.unshift(inspected.doNotice)
-  await upsertManifestPlugin(db, { ...entry, manifest: declared })
+  const written = await upsertManifestPlugin(db, { ...entry, manifest: declared, expectedSource })
+  if (!written) return { ok: false, status: 409, code: 'plugin_source_changed', error: '插件已卸载或来源已变化，请重新检查更新' }
   // 卸载的后半段还没跑（旧部署还在）就又装回来：取消它，别让定时任务把新装的这份的数据清掉
   await removePendingCleanup(db, entry.name)
   const hash = await manifestHash(await listManifestPlugins(db))
@@ -550,7 +558,7 @@ export async function updatePlugin(name: string, scope: RequestScope, deps: Admi
   if (sameCommit(latestSha, git.sha)) return json({ ok: true, name, upToDate: true, current: existing.source })
 
   const latestSource = gitSourceAt(git, latestSha)
-  const outcome = await installFromSource(latestSource, scope, deps, name)
+  const outcome = await installFromSource(latestSource, scope, deps, name, existing.source)
   if (!outcome.ok) return error(outcome.error, outcome.status, outcome.code)
 
   // 就地触发构建：换钉子之后不构建，新版永远不会上线

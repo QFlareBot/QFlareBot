@@ -1063,6 +1063,19 @@ describe('插件检查更新与一键更新', () => {
     expect(data).not.toHaveProperty('diff')
   })
 
+  it('指定更新前的来源时不重装已卸载的插件，也不覆盖其他页面暂存的版本', async () => {
+    const { call } = setupWithNewVersion()
+    const source = `git:me/qqbot-plugin-hello@${NEW_SHA}`
+    const update = () => install(call, { source, expectedName: 'hello', expectedSource: HELLO, build: false })
+    expect(await update()).toMatchObject({ res: { status: 409 }, data: { code: 'plugin_source_changed' } })
+    expect((await managed(call)).plugins).toEqual([])
+    await install(call, { source: HELLO, build: false })
+    expect((await update()).res.status).toBe(200)
+    expect(await update()).toMatchObject({ res: { status: 409 }, data: { code: 'plugin_source_changed' } })
+    expect((await managed(call)).plugins).toMatchObject([{ name: 'hello', version: '2.0.0' }])
+    expect(await ledger(call)).toHaveLength(2)
+  })
+
   it('上游改名时拒绝检查更新、一键更新和指定原名的安装，保留旧清单且不触发构建', async () => {
     const { call } = setupWithNewVersion('renamed')
     await install(call, { source: HELLO, build: false })

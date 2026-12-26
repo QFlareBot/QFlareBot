@@ -156,10 +156,11 @@ export const api = {
   qqMenu: () => request<{ ok: boolean; status: number; data: unknown }>('GET', '/qq/menu'),
   saveQQMenu: (body: unknown) => request<{ ok: boolean; status: number; data: unknown }>('PUT', '/qq/menu', body),
   /** build: false 只写清单不构建（批量安装或更新时逐个写，最后调一次 triggerBuild） */
-  installPlugin: (source: string, opts: { build?: boolean; expectedName?: string } = {}) =>
+  installPlugin: (source: string, opts: { build?: boolean; expectedName?: string; expectedSource?: string } = {}) =>
     request<InstallPluginResult>('POST', '/manifest/plugins', {
       source,
-      ...(opts.expectedName !== undefined ? { expectedName: opts.expectedName } : {}),
+      expectedName: opts.expectedName,
+      expectedSource: opts.expectedSource,
       ...(opts.build === false ? { build: false } : {}),
     }),
   /** 只预检不写：清单摘要、权限、警告与 DO 提示 */

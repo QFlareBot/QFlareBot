@@ -1,7 +1,7 @@
 import { ref } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { api, ApiError } from '../api/client.js'
-import type { PluginInfo } from '../api/types.js'
+import type { ManagedPlugin, PluginInfo } from '../api/types.js'
 import type { BuildState } from './useBuildState.js'
 import { usePluginUpdates } from './usePluginUpdates.js'
 
@@ -114,7 +114,7 @@ describe('usePluginUpdates', () => {
 
     // 单个更新新增 DO 的插件：直接调用 installPlugin，不再拦截或跳转
     await updates.updateOne(game)
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`, { expectedName: 'game' })
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`, { expectedName: 'game', expectedSource: game.origin!.source })
     expect(updates.available.value['game']).toBeUndefined()
     expect(updates.selected.value.has('game')).toBe(false)
     expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('Durable Object'), 'warning')
@@ -126,8 +126,8 @@ describe('usePluginUpdates', () => {
 
     await updates.updateSelected()
     expect(installSpy).toHaveBeenCalledTimes(2)
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`, { build: false, expectedName: 'game' })
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false, expectedName: 'hello' })
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`, { build: false, expectedName: 'game', expectedSource: game.origin!.source })
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false, expectedName: 'hello', expectedSource: hello.origin!.source })
     expect(triggerSpy).toHaveBeenCalledTimes(1)
     expect(updates.available.value).toEqual({})
     expect(updates.selectedCount.value).toBe(0)
@@ -169,7 +169,7 @@ describe('usePluginUpdates', () => {
     const triggerSpy = vi.spyOn(api, 'triggerBuild').mockResolvedValue({ ok: true, buildUuid: 'b', branch: 'main', hash: 'h', install: {} as never })
 
     await updates.stageSelected()
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false, expectedName: 'hello' })
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false, expectedName: 'hello', expectedSource: hello.origin!.source })
     expect(triggerSpy).not.toHaveBeenCalled()
     expect(updates.available.value).toEqual({})
     expect(updates.selectedCount.value).toBe(0)
@@ -184,7 +184,7 @@ describe('usePluginUpdates', () => {
     const check = vi.spyOn(api, 'checkPluginUpdate')
     async function recheck(sha: string, classes: string[]) {
       check.mockResolvedValueOnce({
-        ok: true, name: 'game', current: 'git:me/game@a1b2c3d4', latestSha: sha, latestVersion: null,
+        ok: true, name: 'game', current: game.origin!.source, latestSha: sha, latestVersion: null,
         upToDate: false, latestSource: `git:me/game@${sha}`, newPermissions: [], newDurableObjects: classes,
       })
       await updates.checkAll()
@@ -203,7 +203,7 @@ describe('usePluginUpdates', () => {
     const hello = plugin('hello')
     pluginsRef.value = [hello]
     vi.spyOn(api, 'checkPluginUpdate').mockResolvedValueOnce({
-      ok: true, name: 'hello', current: 'git:me/hello@a1b2c3d4', latestSha: 'abcdef12', latestVersion: '1.1.0',
+      ok: true, name: 'hello', current: hello.origin!.source, latestSha: 'abcdef12', latestVersion: '1.1.0',
       upToDate: false, latestSource: 'git:me/hello@abcdef12', newPermissions: [], newDurableObjects: [],
     }).mockRejectedValue(new Error('插件名不一致'))
     const updates = usePluginUpdates(mockBuild())
@@ -217,16 +217,43 @@ describe('usePluginUpdates', () => {
     expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('插件名不一致'), 'warning')
   })
 
-  it.each(['单个', '批量'])('%s写入时才发现插件改名，清除失效候选并保留网络失败项', async (mode) => {
+  it.each(['卸载', '暂存', '换版'])('刷新后发现插件已%s，清除旧候选，单个和批量均不写入', async (change) => {
+    const hello = plugin('hello')
+    pluginsRef.value = [hello]
+    const build = mockBuild()
+    const managed = { state: 'deployed', source: hello.origin!.source } as ManagedPlugin
+    build.managedOf = () => managed
+    const updates = usePluginUpdates(build)
+    const install = vi.spyOn(api, 'installPlugin')
+    vi.spyOn(api, 'checkPluginUpdate').mockResolvedValue({
+      ok: true, name: 'hello', current: hello.origin!.source, latestSha: 'abcdef12', latestVersion: null,
+      upToDate: false, latestSource: 'git:me/qqbot-plugin-hello@abcdef12', newPermissions: [], newDurableObjects: [],
+    })
+    await updates.checkAll()
+    expect(updates.selectedCount.value).toBe(1)
+    if (change === '暂存') managed.state = 'differs'
+    if (change === '换版') hello.origin = { from: 'd1', source: 'git:me/qqbot-plugin-hello@01234567' }
+    pluginsRef.value = change === '卸载' ? [] : [{ ...hello }]
+    expect(updates.selectedCount.value).toBe(0)
+    expect(updates.available.value).toEqual({})
+    await updates.updateOne(hello)
+    await updates.stageSelected()
+    expect(install).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['单个', 'plugin_name_mismatch'], ['批量', 'plugin_name_mismatch'],
+    ['单个', 'plugin_source_changed'], ['批量', 'plugin_source_changed'],
+  ])('%s写入时返回 %s，清除失效候选并保留网络失败项', async (mode, code) => {
     const renamed = plugin('renamed')
     const offline = plugin('offline')
     pluginsRef.value = [renamed, offline]
     vi.spyOn(api, 'checkPluginUpdate').mockImplementation(async (name) => ({
-      ok: true, name, current: `git:me/${name}@a1b2c3d4`, latestSha: 'abcdef12', latestVersion: null,
+      ok: true, name, current: `git:me/qqbot-plugin-${name}@a1b2c3d4e5`, latestSha: 'abcdef12', latestVersion: null,
       upToDate: false, latestSource: `git:me/${name}@abcdef12`, newPermissions: [], newDurableObjects: [],
     }))
     const install = vi.spyOn(api, 'installPlugin').mockImplementation(async (_, opts) => {
-      if (opts?.expectedName === 'renamed') throw new ApiError(409, '插件名不一致', [], 'plugin_name_mismatch')
+      if (opts?.expectedName === 'renamed') throw new ApiError(409, '更新失效', [], code)
       throw new Error('网络不可用')
     })
     const trigger = vi.spyOn(api, 'triggerBuild').mockRejectedValue(new Error('不应构建'))
@@ -242,7 +269,7 @@ describe('usePluginUpdates', () => {
     expect(trigger).not.toHaveBeenCalled()
     expect(Object.keys(updates.available.value)).toEqual(['offline'])
     expect([...updates.selected.value]).toEqual(['offline'])
-    expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('插件名不一致'), 'error')
+    expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('更新失效'), 'error')
   })
 
   it('单个更新与批量更新互斥，不会并发重叠写入', async () => {

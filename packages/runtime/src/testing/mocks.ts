@@ -225,6 +225,13 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
           })
           return { meta: { changes: 1 } }
         }
+        if (sql.startsWith('UPDATE rt_manifest_plugins SET version = ?')) {
+          const [version, source, manifest, updated_at, name, expected] = params
+          const row = plugins.get(name as string)
+          if (!row || row.source !== expected) return { meta: { changes: 0 } }
+          Object.assign(row, { version, source, manifest, updated_at, build_error: null, build_error_at: null })
+          return { meta: { changes: 1 } }
+        }
         if (sql.startsWith('UPDATE rt_manifest_plugins SET build_error_at = ?')) {
           for (const row of plugins.values()) {
             if (row.build_error != null && row.build_error_at == null) row.build_error_at = params[0]
