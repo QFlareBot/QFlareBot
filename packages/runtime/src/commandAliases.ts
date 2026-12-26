@@ -1,6 +1,13 @@
 import { commandKey } from '@qqbot/sdk'
+import { effectiveCommandPrefixes, matchingPrefixes } from './commandPrefixes.js'
 import type { PluginRegistry } from './registry.js'
 import type { CommandAlias, Snapshot } from './types.js'
+
+interface AliasContext {
+  registry: PluginRegistry
+  snapshot: Snapshot
+  commandPrefixes: readonly string[]
+}
 
 /** 旧整包快照可能未经校验。面板保留已失效的规则，方便升级后改选目标或删除。 */
 export function aliasRows(value: unknown): CommandAlias[] {
@@ -10,7 +17,8 @@ export function aliasRows(value: unknown): CommandAlias[] {
 }
 
 /** 保存时报告冲突。运行时跳过失效项，插件升级新增的原生命令始终优先。 */
-export function checkAliases(registry: PluginRegistry, snapshot: Snapshot, owner: string, value: unknown) {
+export function checkAliases({ registry, snapshot, commandPrefixes }: AliasContext, owner: string, value: unknown) {
+  const prefixes = effectiveCommandPrefixes(snapshot, commandPrefixes)
   const rows = aliasRows(value)
   const aliases: CommandAlias[] = []
   const taken = new Set<string>()
@@ -39,6 +47,8 @@ export function checkAliases(registry: PluginRegistry, snapshot: Snapshot, owner
     const key = commandKey(alias)
     const args = row.args?.trim()
     if (!alias || alias.startsWith('/')) error ||= '请填写不带 / 的指令别名'
+    // 例如同时支持 ! 和 !x 时，! + xping 会被解析成 !x + ping。
+    else if (prefixes.some((p) => matchingPrefixes(p + alias, prefixes)[0] !== p)) error ||= `「${alias}」与命令前缀冲突`
     else if (!targets.has(row.command)) error ||= `找不到原指令「${row.command}」`
     // 例如「help 天气」也不能占用，否则最长匹配会截走原本传给 help 的参数。
     else if (taken.has(key) || native.some((name) => key === name || key.startsWith(name + ' '))) {
@@ -52,20 +62,21 @@ export function checkAliases(registry: PluginRegistry, snapshot: Snapshot, owner
 }
 
 // 按快照缓存，懒加载预筛、实际分发和帮助目录使用同一份结果。
-const cache = new WeakMap<Snapshot, { registry: PluginRegistry; byPlugin: Map<string, CommandAlias[]> }>()
+const cache = new WeakMap<Snapshot, { registry: PluginRegistry; defaults: readonly string[]; byPlugin: Map<string, CommandAlias[]> }>()
 const none: readonly CommandAlias[] = []
 
-export function aliasesFor(registry: PluginRegistry, snapshot: Snapshot, name: string): readonly CommandAlias[] {
+export function aliasesFor(context: AliasContext, name: string): readonly CommandAlias[] {
+  const { registry, snapshot, commandPrefixes: defaults } = context
   const value = snapshot.plugins[name]?.commandAliases
   if (!Array.isArray(value) || !value.length) return none
   let entry = cache.get(snapshot)
-  if (entry?.registry !== registry) {
-    entry = { registry, byPlugin: new Map() }
+  if (entry?.registry !== registry || entry.defaults !== defaults) {
+    entry = { registry, defaults, byPlugin: new Map() }
     cache.set(snapshot, entry)
   }
   let aliases = entry.byPlugin.get(name)
   if (!aliases) {
-    aliases = checkAliases(registry, snapshot, name, value).aliases
+    aliases = checkAliases(context, name, value).aliases
     entry.byPlugin.set(name, aliases)
   }
   return aliases

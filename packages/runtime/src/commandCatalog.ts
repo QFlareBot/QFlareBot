@@ -11,7 +11,8 @@ import {
   type ToolActor,
 } from '@qqbot/sdk'
 import { aliasesFor } from './commandAliases.js'
-import { effectiveCommandPrefixes, groupAllowed, isEnabled, sceneAllowed } from './dispatcher.js'
+import { effectiveCommandPrefixes } from './commandPrefixes.js'
+import { groupAllowed, isEnabled, sceneAllowed } from './dispatcher.js'
 import type { PluginRegistry } from './registry.js'
 import type { Snapshot } from './types.js'
 
@@ -38,7 +39,8 @@ export function createCommandCatalog(options: CommandCatalogOptions): CoreComman
       const snapshot = options.snapshot()
       const actor = options.actor()
       const includeUnpermitted = listOptions?.includeUnpermitted === true
-      const prefixes = effectiveCommandPrefixes(snapshot, options.commandPrefixes())
+      const context = { registry: options.registry, snapshot, commandPrefixes: options.commandPrefixes() }
+      const prefixes = effectiveCommandPrefixes(snapshot, context.commandPrefixes)
 
       // 安全模式下 dispatcher 会跳过全部插件，目录须保持一致返回空列表
       if (snapshot.safeMode) {
@@ -59,7 +61,7 @@ export function createCommandCatalog(options: CommandCatalogOptions): CoreComman
 
         const displayName = manifest.displayName?.trim() || pluginName
         const pluginCommands: CommandCatalogEntry[] = []
-        const aliases = aliasesFor(options.registry, snapshot, pluginName)
+        const aliases = aliasesFor(context, pluginName)
 
         for (const cmd of manifestCommands) {
           if (!cmd || typeof cmd.name !== 'string' || !cmd.name.trim()) continue

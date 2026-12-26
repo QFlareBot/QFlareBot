@@ -11,9 +11,9 @@ import type { AdminDeps } from './admin.js'
 import { dependentsOf, knownManifests } from './adminManifest.js'
 import { issueBridge, type AuthResult } from './auth.js'
 import { aliasRows, checkAliases } from './commandAliases.js'
+import { effectiveCommandPrefixes } from './commandPrefixes.js'
 import { validateConfig, withConfigDefaults } from './configSchema.js'
 import { maskSecrets, restoreSecrets } from './configSecrets.js'
-import { effectiveCommandPrefixes } from './dispatcher.js'
 import { error, isPlainObject, json, readJson } from './http.js'
 import { dispatchStats } from './logs.js'
 import { listManifestPluginRecords, type ManifestPluginRecord } from './manifestStore.js'
@@ -248,7 +248,8 @@ export async function handlePatchPlugin(name: string, request: Request, scope: R
   }
   const state: PluginState = { enabled: true, ...current.plugins[name] }
   if ('commandAliases' in patch) {
-    const checked = checkAliases(deps.registry, current, name, patch.commandAliases)
+    const context = { registry: deps.registry, snapshot: current, commandPrefixes: deps.options.commandPrefixes }
+    const checked = checkAliases(context, name, patch.commandAliases)
     if (checked.error) return error(checked.error, 400)
     if (checked.aliases.length) state.commandAliases = checked.aliases
     else delete state.commandAliases

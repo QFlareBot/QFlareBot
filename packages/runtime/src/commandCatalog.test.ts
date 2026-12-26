@@ -201,6 +201,47 @@ describe('core.commands 命令目录服务', () => {
     expect(empty.factory.for(empty.registry.get('viewer')!).service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list().prefixes).toEqual([])
   })
 
+  it('保存别名时检查有效前缀，修改前缀会同步暂停或恢复目录和分发中的别名', async () => {
+    const runtime = createRuntime({ plugins: [alpha, viewer], commandPrefixes: ['!', '!!'] })
+    const env = createEnv()
+    const patch = (path: string, data: unknown) => runtime.fetch!(
+      new Request(`${BASE}/admin/${path}`, { method: 'PATCH', headers: adminHeaders, body: JSON.stringify(data) }),
+      env, createExecutionContext(),
+    )
+    const aliases = async () => {
+      const res = await runtime.fetch!(new Request(`${BASE}/p/viewer/catalog`), env, createExecutionContext())
+      return ((await res.json()) as CommandCatalogSnapshot).commands[1]!.aliases
+    }
+    const send = async (content: string) => {
+      const res = await runtime.fetch!(
+        new Request(`${BASE}/admin/test-event`, { method: 'POST', headers: adminHeaders, body: JSON.stringify({ content }) }),
+        env, createExecutionContext(),
+      )
+      return ((await res.json()) as { matched: { name: string }[] }).matched.map((m) => m.name)
+    }
+    const save = (alias: string) => patch('plugins/alpha', { commandAliases: [{ alias, command: 'sign' }] })
+    expect((await save('!ping')).status).toBe(400)
+    expect((await save('xping')).status).toBe(200)
+    expect(await aliases()).toEqual(['xping'])
+    expect(await send('!xping')).toEqual(['sign'])
+    await patch('snapshot', { commandPrefixes: ['!', '!x'] })
+    expect(await aliases()).toEqual([])
+    expect(await send('!xping')).toEqual(['ping'])
+    expect(await send('xping')).toEqual([])
+    expect((await save('xping')).status).toBe(400)
+    await patch('snapshot', { commandPrefixes: ['', '!', '!X'] })
+    expect(await aliases()).toEqual(['xping'])
+    expect(await send('xping')).toEqual(['sign'])
+    expect(await send('!xPING')).toEqual(['sign'])
+    expect(await send('!Xping')).toEqual(['ping'])
+    await patch('snapshot', { commandPrefixes: ['!'] })
+    expect((await save('!ping')).status).toBe(200)
+    expect(await send('!!ping')).toEqual(['sign'])
+    await patch('snapshot', { commandPrefixes: ['!', '!!'] })
+    expect(await aliases()).toEqual([])
+    expect(await send('!!ping')).toEqual(['ping'])
+  })
+
   it('旧快照混入非字符串时，命令目录保留合法前缀及其顺序', () => {
     const commandPrefixes = [null, '!', 2, ''] as unknown as string[]
     const { factory, registry } = makeFactory({ snapshot: { revision: 1, plugins: {}, commandPrefixes } })

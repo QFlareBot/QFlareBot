@@ -12,6 +12,7 @@ import {
   type Session,
 } from '@qqbot/sdk'
 import { aliasesFor } from './commandAliases.js'
+import { effectiveCommandPrefixes, matchingPrefixes } from './commandPrefixes.js'
 import type { ContextFactory } from './context.js'
 import { errorInfo } from './logger.js'
 import type { PluginRegistry, RegisteredPlugin } from './registry.js'
@@ -105,8 +106,7 @@ export interface ParsedCommand {
 
 /** 解析命令：返回命中的前缀之后的命令词与参数 */
 export function parseCommand(content: string, prefixes: string[]): ParsedCommand | null {
-  for (const prefix of [...prefixes].sort((a, b) => b.length - a.length)) {
-    if (!content.startsWith(prefix)) continue
+  for (const prefix of matchingPrefixes(content, prefixes)) {
     const rest = content.slice(prefix.length).trim()
     if (!rest) continue
     const [word = '', ...args] = rest.split(/\s+/)
@@ -185,13 +185,6 @@ function priorityOf(snapshot: Snapshot, name: string, declared: number | undefin
 
 export function sceneAllowed(scenes: string[] | undefined, session: Pick<Session, 'scene'>): boolean {
   return !scenes || scenes.includes(session.scene)
-}
-
-/** 当前生效的命令前缀：快照覆盖优先，形状不对或未设置时回落到运行时默认值 */
-export function effectiveCommandPrefixes(snapshot: Snapshot, defaults: readonly string[]): string[] {
-  const prefixes = Array.isArray(snapshot.commandPrefixes) ? snapshot.commandPrefixes : defaults
-  // 旧整包快照没有逐项校验，忽略非字符串，保留显式空前缀。
-  return prefixes.filter((p) => typeof p === 'string')
 }
 
 /** 权限不足但其余条件（命令词/正则/场景）都命中的匹配器，供统一回复兜底判断 */
@@ -353,7 +346,7 @@ function collectForPlugin(
   const n = normalizedOf(def)
 
   if (command) {
-    const aliases = aliasesFor(deps.registry, deps.snapshot, name)
+    const aliases = aliasesFor(deps, name)
     for (const cmd of n.commands) {
       // 同 AstrBot：@ 机器人（含单聊）本身就是唤醒，无前缀也匹配所有命令；没 @ 时只有 bare 命令接得住。
       // 带前缀的消息对 bare 命令同样生效
@@ -472,7 +465,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
   const relevant = deps.registry
     .all()
     .filter((p) => isEnabled(deps.snapshot, p.manifest.name) && groupAllowed(deps.snapshot, p.manifest.name, session))
-    .filter((p) => mayHandle(p.manifest, session, command, aliasesFor(deps.registry, deps.snapshot, p.manifest.name)))
+    .filter((p) => mayHandle(p.manifest, session, command, aliasesFor(deps, p.manifest.name)))
   const load = (list: RegisteredPlugin[]) =>
     Promise.all(list.map(async (registered) => ({ registered, def: await registered.load() }))).then((loaded) =>
       loaded.filter((p): p is { registered: RegisteredPlugin; def: PluginDefinition<unknown> } => !!p.def),
