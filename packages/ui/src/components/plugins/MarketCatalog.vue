@@ -36,16 +36,15 @@ let loadSeq = 0
 let disposed = false
 
 async function refreshManaged() {
+  const previous = managed.value
   if (props.build) {
     await props.build.refreshManaged()
-    return
-  }
-  try {
-    const m = await api.managedPlugins()
+  } else {
+    const m = await api.managedPlugins().catch(() => null)
     if (!disposed) localManaged.value = m
-  } catch {
-    if (!disposed) localManaged.value = null
   }
+  // 构建轮询也会拉清单。请求被更新的请求取代时，不能拿刷新前的缓存当作确认依据。
+  return !disposed && managed.value !== null && managed.value !== previous
 }
 
 /** 已装的（线上在跑的，加上写进清单、还没上线的）：name → 来源 */
@@ -71,6 +70,7 @@ watch(installed, (map) => {
 const install = useCatalogInstall({
   catalog: () => catalog.value,
   isInstalled: (name) => installed.value.has(name),
+  refreshManaged,
   onMutated(done) {
     for (const name of done) selected.value.delete(name)
     void refreshManaged()

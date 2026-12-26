@@ -25,6 +25,7 @@ export interface PreviewRow {
 export interface UseCatalogInstallOptions {
   catalog?: () => CatalogPlugin[]
   isInstalled?: (name: string) => boolean
+  refreshManaged?: () => Promise<boolean>
   /** 写入清单后（暂存或安装成功）回调，传入成功写入的插件名与目录项名，用于刷新已装状态与待构建清单 */
   onMutated?: (done: string[]) => void
 }
@@ -121,7 +122,18 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
 
   function removeProvider(row: PreviewRow) {
     if (!previews.value || !row.providerFor || installing.value || adding.value) return
-    previews.value = previews.value.filter((r) => r !== row)
+    const remaining = previews.value.filter((r) => r !== row)
+    // 从手动勾选的插件出发，Set 遍历也会检查新加入的提供者，保留其他插件仍需要的间接依赖。
+    const keep = new Set(remaining.filter((r) => !r.providerFor))
+    for (const consumer of keep) {
+      const missing = consumer.preview?.missingDependencies
+      if (!missing?.length) continue
+      for (const r of remaining) {
+        const services = r.preview?.manifest.services ?? r.providerFor
+        if (services?.some((s) => missing.includes(s))) keep.add(r)
+      }
+    }
+    previews.value = remaining.filter((r) => keep.has(r))
   }
 
   function cancel() {
@@ -133,14 +145,19 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
   async function confirm(opts: { build?: boolean } = {}): Promise<void> {
     const list = installableRows.value
     if (!list.length || installing.value || adding.value) return
-    if (list.some((r) => r.providerFor && options.isInstalled?.(r.plugin.name))) {
-      cancel()
-      push('依赖插件已在别处安装或暂存，请重新预检', 'warning')
-      return
-    }
     const deferBuild = opts.build === false
     submittingMode.value = deferBuild ? 'stage' : 'build'
     try {
+      const providers = list.filter((r) => r.providerFor)
+      if (providers.length && options.refreshManaged && !(await options.refreshManaged())) {
+        push('无法确认待构建清单，请重试或手动勾选依赖插件', 'warning')
+        return
+      }
+      if (providers.some((r) => options.isInstalled?.(r.plugin.name))) {
+        cancel()
+        push('依赖插件已在别处安装或暂存，请重新预检', 'warning')
+        return
+      }
       const { done, failed, warnings, build } = await writeBatch(
         list.map((row) => ({ name: row.preview!.plugin.name, source: row.source! })),
         api,
