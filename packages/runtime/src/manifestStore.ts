@@ -8,8 +8,8 @@ const TABLE_CLEANUPS = 'rt_pending_cleanups'
 const TABLE_RETIRED_DO = 'rt_retired_do_classes'
 const IN_FLIGHT = "status IN ('pending', 'building')"
 // 本地判超时的行保留了 Cloudflare 的进行阶段（或尚未拿到状态），没有收到平台终态。
-const UNCONFIRMED = `status = 'failed' AND build_uuid IS NOT NULL AND error IS NOT NULL
-  AND (cf_status IS NULL OR cf_status IN ('not_found', 'queued', 'initializing', 'running', 'stopped'))`
+const UNCONFIRMED = "status = 'failed' AND build_uuid IS NOT NULL AND error IS NOT NULL " +
+  "AND (cf_status IS NULL OR cf_status IN ('not_found', 'queued', 'initializing', 'running', 'stopped'))"
 export const BUILD_NOT_FOUND =
   'Cloudflare 构建列表中找不到该构建：可能已超出 Builds API 的返回范围（构建太多），' +
   '也可能是配置了 CF_WORKER_TAG 但填成了 worker 名字（应填 workers/scripts 返回的 tag）'
@@ -104,6 +104,11 @@ const schema = createSchemaEnsurer(async (db) => {
   await migratePluginColumns(db)
 })
 
+// 只有面板复核超时才需要这个部分索引，普通请求和 Cron 冷启动不额外建索引。
+const retryIndex = createSchemaEnsurer(async (db) => {
+  await db.exec(`CREATE INDEX IF NOT EXISTS rt_installs_retry_ts ON ${TABLE_INSTALLS}(ts DESC) WHERE ${UNCONFIRMED}`)
+})
+
 async function ensureSchema(db: D1Database): Promise<void> {
   await schema.ensure(db)
 }
@@ -111,6 +116,7 @@ async function ensureSchema(db: D1Database): Promise<void> {
 /** 测试用：清掉建表状态 */
 export function resetManifestSchema(): void {
   schema.reset()
+  retryIndex.reset()
 }
 
 /** D1 里记录的插件条目：构建机据此拉源码编译 */
@@ -595,8 +601,14 @@ export async function listInstalls(db: D1Database, limit = 50): Promise<InstallR
 /** 构建决策只看在途记录，面板主动刷新时还可复核近期的本地超时。 */
 export async function listInFlightInstalls(db: D1Database, retryTimeoutsSince?: number): Promise<InstallRecord[]> {
   await ensureSchema(db)
-  const retry = retryTimeoutsSince === undefined ? '' : ` OR (${UNCONFIRMED} AND ts >= ?)`
-  const query = db.prepare(`SELECT ${INSTALL_FIELDS} FROM ${TABLE_INSTALLS} WHERE ${IN_FLIGHT}${retry} ORDER BY ts DESC`)
+  // 在途与失败互斥。分开查让 SQLite 分别使用对应的部分索引，OR 会扫描整个账本。
+  const select = `SELECT ${INSTALL_FIELDS} FROM ${TABLE_INSTALLS} WHERE`
+  let sql = `${select} ${IN_FLIGHT}`
+  if (retryTimeoutsSince !== undefined) {
+    await retryIndex.ensure(db)
+    sql += ` UNION ALL ${select} ${UNCONFIRMED} AND ts >= ?`
+  }
+  const query = db.prepare(`${sql} ORDER BY ts DESC`)
   const { results } = await (retryTimeoutsSince === undefined ? query : query.bind(retryTimeoutsSince)).all<Record<string, unknown>>()
   return results.map(rowToInstall)
 }
