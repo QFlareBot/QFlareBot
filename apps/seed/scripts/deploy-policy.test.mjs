@@ -7,6 +7,7 @@ import {
   compareDeclaredManifest,
   envFromRemoteConfig,
   findDisallowedPmFiles,
+  frameworkBuild,
   healthFailures,
   isPathWithin,
   isTransientBuildError,
@@ -22,6 +23,15 @@ import {
   unresolvedBindings,
 } from './deploy-policy.mjs'
 import { PLUGIN_WORK_DIR_PREFIX, createPluginWorkDir, installPluginDependencies, stripAncestorPmFiles } from './plugin-build.mjs'
+
+it('构建信息只带提交和仓库名，缺少 Git 元数据时仍能构建', () => {
+  const commit = 'a'.repeat(40)
+  for (const remote of ['https://builder:example@github.com/user/bot-test.git', 'git@github.com:user/bot-test.git']) {
+    expect(frameworkBuild(commit, remote, 123)).toEqual({ builtAt: 123, commit, repository: 'user/bot-test' })
+  }
+  expect(frameworkBuild(commit, 'https://example.org/user/bot', 123)).toEqual({ builtAt: 123, commit })
+  expect(frameworkBuild('HEAD', undefined, 123)).toEqual({ builtAt: 123 })
+})
 
 describe('planDependencyInstall', () => {
   const files = (...names) => new Set(['package.json', 'src', ...names])

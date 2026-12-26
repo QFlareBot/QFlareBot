@@ -37,6 +37,7 @@ import {
   describeTransientFailures,
   describeUnresolvedBindings,
   envFromRemoteConfig,
+  frameworkBuild,
   healthFailures,
   isPathWithin,
   isTransientBuildError,
@@ -58,6 +59,14 @@ const appDir = path.resolve(scriptDir, '..')
 const RESOLVED_MANIFEST = path.join(appDir, 'manifest.resolved.json')
 /** Workers Builds 注入的本次构建 id：拉清单与回报失败时带上，Worker 据此精确对上账本里那条构建记录 */
 const BUILD_UUID = process.env.WORKERS_CI_BUILD_UUID?.trim() || null
+
+function git(...args) {
+  try {
+    return execFileSync('git', args, { cwd: appDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+  } catch {
+    return '' // 源码压缩包或无 Git 的构建环境
+  }
+}
 
 const GIT_SOURCE = /^git:([A-Za-z0-9][A-Za-z0-9._-]*)\/([A-Za-z0-9._-]+)@([0-9a-f]{7,40})(?:#([^#\s]+))?$/
 
@@ -415,8 +424,11 @@ async function prepare() {
     // （「新版本不导出某个类，而它的命名空间还在」）。
     // 拉不到清单的老路径（no-d1 / forced-fallback）没有这份数据，退化成空——那种部署本来也没有 D1 记录。
     const retiredDoClasses = Array.isArray(remote.retiredDoClasses) ? remote.retiredDoClasses : []
+    const commit = git('rev-parse', 'HEAD') || process.env.WORKERS_CI_COMMIT_SHA || process.env.GITHUB_SHA
+    const originUrl = git('config', '--get', 'remote.origin.url')
+      || (process.env.GITHUB_REPOSITORY && `https://github.com/${process.env.GITHUB_REPOSITORY}`)
     const resolved = {
-      core: base.core,
+      core: { ...base.core, build: frameworkBuild(commit, originUrl, Date.now()) },
       ...(base.ui ? { ui: base.ui } : {}),
       plugins,
       ...(retiredDoClasses.length ? { retiredDoClasses } : {}),

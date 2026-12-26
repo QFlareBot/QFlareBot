@@ -74,6 +74,35 @@ afterEach(() => {
   document.body.innerHTML = ''
 })
 
+describe('OverviewPage 框架版本', () => {
+  it('链接到实际构建仓库，复制完整提交和投影，不带机器人信息', async () => {
+    const frameworkBuild = { commit: 'abc1234'.padEnd(40, '0'), repository: 'user/bot-test', builtAt: 123 }
+    vi.spyOn(api, 'status').mockResolvedValue({ ...STATUS_FIXTURE, frameworkBuild, projection: 'sha256-abc' })
+    vi.spyOn(api, 'logs').mockResolvedValue(LOGS_FIXTURE())
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    try {
+      const page = await mountOverview()
+      const link = page.get('a[href*="/commit/"]')
+      expect(link.attributes('href')).toBe(`https://github.com/user/bot-test/commit/${frameworkBuild.commit}`)
+      expect(link.text()).toBe('abc1234')
+      await page.get('button[title="复制版本信息"]').trigger('click')
+      expect(writeText).toHaveBeenCalledWith(`QFlareBot v0.9.0\nuser/bot-test\n${frameworkBuild.commit}\n1970-01-01T00:00:00.123Z\nsha256-abc`)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('兼容没有构建信息的旧版状态接口', async () => {
+    vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
+    vi.spyOn(api, 'logs').mockResolvedValue(LOGS_FIXTURE())
+    const page = await mountOverview()
+    expect(page.text()).toContain(STATUS_FIXTURE.runtime)
+    expect(page.text()).not.toContain('构建时间')
+    expect(page.find('a[href*="/commit/"]').exists()).toBe(false)
+  })
+})
+
 describe('OverviewPage 实时调试与日志轮询竞态', () => {
   it('loadLive() 在途时停止或切到后台，迟到响应不会启动后台轮询', async () => {
     vi.useFakeTimers()

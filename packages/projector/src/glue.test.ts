@@ -52,6 +52,9 @@ describe('generateGlue', () => {
     const { computeProjectionHash } = await import('./hash.js')
     const plain = makeDeployManifest()
     const tagged = makeDeployManifest()
+    tagged.core.build = { builtAt: 123, commit: 'a'.repeat(40) }
+    expect(generateGlue({ manifest: tagged, hash: HASH })).toContain(`frameworkBuild: ${JSON.stringify(tagged.core.build)}`)
+    expect(generateGlue({ manifest: plain, hash: HASH })).not.toContain('frameworkBuild')
     tagged.plugins = tagged.plugins.map((p) => ({ ...p, origin: { from: 'repo' as const, source: p.source } }))
     expect(await computeProjectionHash(tagged)).toBe(await computeProjectionHash(plain))
   })

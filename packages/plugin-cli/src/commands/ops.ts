@@ -163,6 +163,8 @@ const statusCommand: RemoteCommandDef = {
     }
 
     ctx.log(`运行时：v${status.runtime}  安全模式：${status.snapshot?.safeMode ? '开' : '关'}`)
+    const build = status.frameworkBuild
+    if (build) ctx.log(`框架构建：${[build.repository, build.commit?.slice(0, 7), new Date(build.builtAt).toLocaleString('zh-CN')].filter(Boolean).join(' · ')}`)
     ctx.log(`机器人：${status.bot ? `${status.bot.name || status.bot.appId} (${status.bot.appId})` : '未配置'}`)
     ctx.log(`已加载插件（${plugins.length}）：`)
     for (const p of plugins) {

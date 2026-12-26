@@ -21,6 +21,7 @@ function resolveOptions(options: RuntimeOptions): ResolvedOptions {
   return {
     plugins: options.plugins,
     projection: options.projection,
+    frameworkBuild: options.frameworkBuild,
     ui: options.ui,
     webhookPath: options.webhookPath ?? '/webhook',
     adminPath: options.adminPath ?? '/admin',

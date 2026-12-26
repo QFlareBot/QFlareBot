@@ -44,6 +44,8 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 插件自身的 **KV / D1 / R2 存储读写**、**Durable Object 内部 `this.plugin.api`** 以及 **`ctx.email` / `ctx.ai` / `ctx.browser` / `ctx.images`** 仍会真实执行或消耗账户额度。测试带 DO 或邮件能力的插件时，请使用测试 `targetId` / `userId`（勿传入真实群聊或用户 ID）。
 :::
 
+`GET /admin/status` 的可选字段 `frameworkBuild` 记录框架构建时间 `builtAt`（毫秒时间戳），以及构建机能确认的 `commit` 和 `repository`。可以通过 `qqbot-plugin status --compact --json` 查看。公开的 `/healthz` 不返回仓库信息。
+
 ### 模拟事件：`POST /admin/test-event`
 
 请求体常用字段（均可选）：

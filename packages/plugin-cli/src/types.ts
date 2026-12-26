@@ -134,6 +134,7 @@ export interface StatusPluginInfo {
 export interface StatusResponse {
   ok: true
   runtime: string
+  frameworkBuild?: { builtAt: number; commit?: string; repository?: string }
   projection?: string | null
   snapshot: { revision?: number; safeMode?: boolean; [key: string]: unknown }
   bot: { appId?: string; name?: string } | null

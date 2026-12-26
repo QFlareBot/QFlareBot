@@ -419,7 +419,8 @@ describe('交互与扩展能力（干跑）', () => {
 describe('admin', () => {
   it('PATCH 插件状态写入快照并递增 revision', async () => {
     const { echo } = makePlugins()
-    const runtime = createRuntime({ plugins: [echo], projection: 'sha256-abc', commandPrefixes: ['!'] })
+    const frameworkBuild = { builtAt: 123, commit: 'a'.repeat(40), repository: 'user/bot' }
+    const runtime = createRuntime({ plugins: [echo], projection: 'sha256-abc', commandPrefixes: ['!'], frameworkBuild })
     const env = createEnv()
     const res = await runtime.fetch!(
       new Request(`${BASE}/admin/plugins/echo`, {
@@ -439,6 +440,7 @@ describe('admin', () => {
     )
     expect(await status.json()).toMatchObject({
       projection: 'sha256-abc',
+      frameworkBuild,
       snapshot: { commandPrefixes: ['!'] },
       // installed=false：仓库内置插件，面板不显示卸载入口（改 qqbot.manifest.json 重新构建才下架）
       plugins: [{ name: 'echo', enabled: false, installed: false, commands: [{ name: 'echo', aliases: ['say'] }] }],

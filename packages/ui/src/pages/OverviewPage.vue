@@ -297,6 +297,15 @@ const ago = computed(() => {
 
 /** 复制后按钮就地变成「已复制」，1.6 秒后复原 */
 const { copied, copy } = useCopy()
+const build = computed(() => status.value?.frameworkBuild)
+const { copied: versionCopied, copy: copyVersion } = useCopy()
+const versionInfo = computed(() => [
+  `QFlareBot v${status.value?.runtime}`,
+  build.value?.repository,
+  build.value?.commit,
+  build.value && new Date(build.value.builtAt).toISOString(),
+  status.value?.projection,
+].filter(Boolean).join('\n'))
 </script>
 
 <template>
@@ -349,11 +358,27 @@ const { copied, copy } = useCopy()
           <span aria-live="polite">{{ copied ? '已复制' : '复制' }}</span>
         </QButton>
       </div>
-      <dl class="mt-3 grid grid-cols-2 gap-x-6 gap-y-1 text-xs md:grid-cols-4">
-        <div><dt class="text-fg-muted">运行时</dt><dd class="font-mono text-fg">{{ status?.runtime ?? '—' }}</dd></div>
+      <dl class="mt-3 grid grid-cols-2 gap-x-6 gap-y-1 text-xs" :class="build ? 'md:grid-cols-3 lg:grid-cols-5' : 'md:grid-cols-4'">
+        <div>
+          <dt class="text-fg-muted">运行时</dt>
+          <dd class="flex flex-wrap items-center gap-x-1.5 font-mono text-fg">
+            {{ status?.runtime ?? '—' }}
+            <a v-if="build?.commit && build.repository" :href="`https://github.com/${build.repository}/commit/${build.commit}`"
+              :title="build.commit" target="_blank" rel="noopener noreferrer" class="text-accent hover:underline">{{ build.commit.slice(0, 7) }}</a>
+            <span v-else-if="build?.commit" :title="build.commit">{{ build.commit.slice(0, 7) }}</span>
+            <button v-if="build" type="button" class="text-fg-muted hover:text-fg" title="复制版本信息"
+              :aria-label="versionCopied ? '已复制版本信息' : '复制版本信息'" @click="copyVersion(versionInfo)">
+              <Check v-if="versionCopied" class="qb-pop size-3.5 text-success" /><Copy v-else class="size-3.5" />
+            </button>
+          </dd>
+        </div>
         <div><dt class="text-fg-muted">投影</dt><dd class="truncate font-mono text-fg" :title="status?.projection ?? ''">{{ status?.projection?.slice(7, 19) ?? '静态入口' }}</dd></div>
         <div><dt class="text-fg-muted">快照版本</dt><dd class="font-mono text-fg">{{ status?.snapshot.revision ?? '—' }}</dd></div>
         <div><dt class="text-fg-muted">安全模式</dt><dd class="text-fg">{{ status?.snapshot.safeMode ? '开（插件全部跳过）' : '关' }}</dd></div>
+        <div v-if="build" class="col-span-2 md:col-span-1">
+          <dt class="text-fg-muted">构建时间</dt>
+          <dd class="tabular-nums text-fg">{{ new Date(build.builtAt).toLocaleString('zh-CN', { dateStyle: 'short', timeStyle: 'short', hour12: false }) }}</dd>
+        </div>
       </dl>
     </QCard>
 

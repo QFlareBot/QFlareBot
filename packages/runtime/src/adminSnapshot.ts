@@ -133,6 +133,7 @@ export async function handleStatus(scope: RequestScope, deps: AdminDeps): Promis
   return json({
     ok: true,
     runtime: deps.runtimeVersion,
+    frameworkBuild: deps.options.frameworkBuild,
     projection: deps.options.projection ?? null,
     bot: scope.bot
       ? {

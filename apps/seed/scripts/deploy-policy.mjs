@@ -7,6 +7,13 @@
  */
 import path from 'node:path'
 
+/** 只保留 GitHub 仓库名。构建机的 remote 可能带凭证，不能直接写进部署产物。 */
+export function frameworkBuild(commit, remote, builtAt) {
+  if (!/^[0-9a-f]{40}$/i.test(commit)) return { builtAt }
+  const repo = /^(?:https:\/\/(?:[^/]*@)?github\.com\/|git@github\.com:)([\w-]+\/[\w.-]+?)(?:\.git)?\/?$/i.exec(remote)?.[1]
+  return { builtAt, commit, ...(repo ? { repository: repo } : {}) }
+}
+
 /** 插件名格式：与 packages/projector/src/glue.ts 保持一致，避免拼进解包目录或临时文件时发生路径穿越 */
 export const PLUGIN_NAME = /^[a-z0-9][a-z0-9-_]{0,63}$/
 

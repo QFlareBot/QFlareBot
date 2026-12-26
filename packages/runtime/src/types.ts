@@ -1,4 +1,5 @@
 import type { AnyPluginDefinition, Manifest, PluginToolPolicy } from '@qqbot/sdk'
+import type { DeployManifest } from '@qqbot/projector'
 import type { AssetBundle } from './assets.js'
 
 /** Worker 绑定：种子的 wrangler.jsonc 与投影器生成的元数据都遵循这些名字 */
@@ -77,6 +78,8 @@ export interface RuntimeOptions {
   plugins: PluginEntry[]
   /** 投影哈希，用于健康检查与自愈对比 */
   projection?: string
+  /** 仅随管理面板状态返回，不写入快照。 */
+  frameworkBuild?: DeployManifest['core']['build']
   /** 管理面板的静态资源或懒加载器；不传则没有面板，只有 JSON 管理 API */
   ui?: AssetBundle | UiLoader
   /** 默认 /webhook */
@@ -95,8 +98,9 @@ export interface RuntimeOptions {
   fetchImpl?: typeof fetch
 }
 
-export type ResolvedOptions = Required<Omit<RuntimeOptions, 'projection' | 'fetchImpl' | 'ui'>> & {
+export type ResolvedOptions = Required<Omit<RuntimeOptions, 'projection' | 'frameworkBuild' | 'fetchImpl' | 'ui'>> & {
   projection: string | undefined
+  frameworkBuild: RuntimeOptions['frameworkBuild']
   ui: AssetBundle | UiLoader | undefined
   fetchImpl: typeof fetch
 }

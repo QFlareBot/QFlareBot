@@ -90,6 +90,8 @@ export function generateGlue(opts: { manifest: DeployManifest; hash: string }): 
   const runtimeArgs = opts.manifest.ui
     ? `plugins, projection: PROJECTION, ui: () => import('./${UI_MODULE}')`
     : 'plugins, projection: PROJECTION'
-  lines.push(']', '', `export default createRuntime({ ${runtimeArgs} })`, '')
+  const build = opts.manifest.core.build
+  const info = build ? `, frameworkBuild: ${JSON.stringify(build)}` : ''
+  lines.push(']', '', `export default createRuntime({ ${runtimeArgs}${info} })`, '')
   return lines.join('\n')
 }

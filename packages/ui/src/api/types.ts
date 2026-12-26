@@ -89,6 +89,7 @@ export interface Status {
   ok: true
   runtime: string
   projection: string | null
+  frameworkBuild?: { builtAt: number; commit?: string; repository?: string }
   /** name 是保存凭证时拉到的机器人昵称；没拉到时为空 / 缺省 */
   bot: { appId: string; source: 'secret' | 'kv'; name?: string } | null
   webhookPath: string

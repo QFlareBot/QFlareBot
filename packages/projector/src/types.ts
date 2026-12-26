@@ -3,7 +3,12 @@ import type { Manifest } from '@qqbot/sdk'
 /** 部署清单：真相存于 D1，是投影的唯一输入 */
 export interface DeployManifest {
   /** @qqbot/runtime 的版本；source 缺省为 `npm:@qqbot/runtime` */
-  core: { version: string; source?: string }
+  core: {
+    version: string
+    source?: string
+    /** 构建机附带的出处，与插件 origin 一样不参与投影哈希。 */
+    build?: { builtAt: number; commit?: string; repository?: string }
+  }
   /** 管理面板 @qqbot/ui 的版本；缺省则不带面板（headless）；source 缺省为 `npm:@qqbot/ui` */
   ui?: { version: string; source?: string }
   plugins: InstalledPlugin[]
