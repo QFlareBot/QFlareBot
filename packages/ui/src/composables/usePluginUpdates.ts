@@ -62,12 +62,13 @@ export function usePluginUpdates(build: BuildState) {
 
   // 状态刷新后丢弃已卸载、已暂存或来源变化的候选，写入时再由 D1 核对一次。
   const sources = computed(() => new Map(checkable.value.map((p) => [p.name, build.managedOf(p)?.source ?? p.origin?.source])))
-  function isCurrent(name: string, current: string) {
+  function isCurrent(name: string, current: string | undefined) {
     return sources.value.has(name) && (sources.value.get(name) ?? current) === current
   }
-  watch(sources, (current, previous) => {
+  watch(sources, (_, previous) => {
     for (const [name, source] of previous) {
-      if (!current.has(name) || current.get(name) !== source) clearCheck(name)
+      // 老部署可能没有 origin，以检查时返回的来源为准。
+      if (!isCurrent(name, available.value[name]?.current ?? source)) clearCheck(name)
     }
   }, { flush: 'sync' })
 

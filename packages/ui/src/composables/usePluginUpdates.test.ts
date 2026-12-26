@@ -217,6 +217,26 @@ describe('usePluginUpdates', () => {
     expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('插件名不一致'), 'warning')
   })
 
+  it('旧部署缺少 origin 时，清单迟到或暂时不可用仍保留勾选，确认换版才清除', async () => {
+    pluginsRef.value = [plugin('hello', { origin: null })]
+    const current = 'git:me/hello@a1b2c3d4'
+    const managed = ref<ManagedPlugin>()
+    const updates = usePluginUpdates({ ...mockBuild(), managedOf: () => managed.value })
+    vi.spyOn(api, 'checkPluginUpdate').mockResolvedValue({
+      ok: true, name: 'hello', current, latestSha: 'abcdef12', latestVersion: null,
+      upToDate: false, latestSource: 'git:me/hello@abcdef12', newPermissions: [], newDurableObjects: [],
+    })
+    await updates.checkAll()
+    expect(updates.selectedCount.value).toBe(1)
+    managed.value = { state: 'deployed', source: current } as ManagedPlugin
+    expect(updates.selectedCount.value).toBe(1)
+    managed.value = undefined
+    expect(updates.selectedCount.value).toBe(1)
+    managed.value = { state: 'deployed', source: 'git:me/hello@01234567' } as ManagedPlugin
+    expect(updates.selectedCount.value).toBe(0)
+    expect(updates.available.value).toEqual({})
+  })
+
   it.each(['卸载', '暂存', '换版'])('刷新后发现插件已%s，清除旧候选，单个和批量均不写入', async (change) => {
     const hello = plugin('hello')
     pluginsRef.value = [hello]
