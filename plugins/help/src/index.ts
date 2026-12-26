@@ -3,6 +3,7 @@ import {
   commandKey,
   definePlugin,
   type CommandCatalogEntry,
+  type CommandCatalogSnapshot,
   type CoreCommandsService,
   type OutgoingMessage,
   type PermissionTier,
@@ -146,41 +147,23 @@ export default definePlugin({
 
         if (!query) return renderOverview(catalog.plugins, 1, prefix, md)
 
-        const { text, queryPrefix } = stripLeadingPrefix(query, catalog.prefixes)
-        const plugin = !queryPrefix && findPlugin(catalog.plugins, query)
-        const commands = findCommands(catalog.commands, text)
-        if (plugin) {
+        const target = resolveQuery(catalog, query)
+        if (target.kind === 'overview') return renderOverview(catalog.plugins, target.page, prefix, md, query)
+        if (target.kind === 'command') return renderCommandDetails(target.commands, prefix, md)
+        if (target.kind === 'plugin') {
+          const { plugin, commands, term, page } = target
           const others = commands.filter((c) => c.plugin !== plugin.plugin)
-          return renderPluginDetail(plugin, 1, prefix, md, others, query)
-        }
-        if (commands.length > 0) return renderCommandDetails(commands, prefix, md)
-
-        // 未命中任何插件或指令时，再按页码翻页，避免遮挡数字命名的插件或指令
-        const page = queryPrefix ? null : parsePositivePage(query)
-        if (page !== null) return renderOverview(catalog.plugins, page, prefix, md, query)
-
-        const normalized = singleLine(text)
-        const paged = parsePageQuery(normalized)
-        const pagedPlugin = paged && !queryPrefix && findPlugin(catalog.plugins, paged.term)
-        if (paged && pagedPlugin) {
-          const others = findCommands(catalog.commands, paged.term)
-            .filter((c) => c.plugin !== pagedPlugin.plugin)
-          return renderPluginDetail(pagedPlugin, paged.page, prefix, md, others, paged.term, query)
+          return renderPluginDetail(plugin, page, prefix, md, others, term, query)
         }
 
-        let search = searchCommands(catalog.commands, paged?.term ?? normalized, paged?.page)
-        // 页码不存在时仍可查找「模型 4」这样的完整短语。
-        if (search.hasKeywords && search.page > search.total) {
-          const phrase = searchCommands(catalog.commands, normalized)
-          if (phrase.hasKeywords) search = phrase
+        let search = searchCommands(catalog.commands, target.term, target.page)
+        // 数字页不存在时，再用完整短语查找关键词或拼写建议。
+        if (target.phrase && search.page > search.total) {
+          const phrase = searchCommands(catalog.commands, target.phrase)
+          if (phrase.hits.length) search = phrase
         }
         return renderSearch(search, {
-          pageCmd: (p) => {
-            // 「图片 2」也可能是旧指令。保留精确匹配，页脚改用「图片 第2页」。
-            const target = `${search.term} ${p}`
-            const taken = findCommands(catalog.commands, target).length || (!queryPrefix && findPlugin(catalog.plugins, target))
-            return `${prefix}helps ${queryPrefix}${search.term} ${taken ? `第${p}页` : p}`
-          },
+          pageCmd: (p) => `${prefix}helps ${searchPageQuery(catalog, target.queryPrefix, search.term, p)}`,
           rawQuery: query,
           prefix,
           md,
@@ -196,8 +179,48 @@ const parsePositivePage = (text: string): number | null =>
 function parsePageQuery(query: string): { term: string; page: number } | null {
   const split = query.lastIndexOf(' ')
   if (split < 0) return null
-  const page = parsePositivePage(query.slice(split + 1).replace(/^第(\d+)页$/, '$1'))
+  const page = parsePositivePage(query.slice(split + 1).replace(/^第0*([1-9]\d*)页$/, '$1'))
   return page === null ? null : { term: query.slice(0, split), page }
+}
+
+function resolveQuery(catalog: CommandCatalogSnapshot, query: string) {
+  const { text, queryPrefix } = stripLeadingPrefix(query, catalog.prefixes)
+  const plugin = !queryPrefix && findPlugin(catalog.plugins, query)
+  const commands = findCommands(catalog.commands, text)
+  if (plugin) return { kind: 'plugin', plugin, commands, term: query, page: 1 } as const
+  if (commands.length) return { kind: 'command', commands } as const
+
+  // 所有页码语法都让位于已有的完整插件名、指令和别名。
+  const page = queryPrefix ? null : parsePositivePage(query)
+  if (page !== null) return { kind: 'overview', page } as const
+  const normalized = singleLine(text)
+  const paged = parsePageQuery(normalized)
+  const owner = paged && !queryPrefix && findPlugin(catalog.plugins, paged.term)
+  if (paged && owner) {
+    return { kind: 'plugin', plugin: owner, commands: findCommands(catalog.commands, paged.term), ...paged } as const
+  }
+
+  return {
+    kind: 'search', queryPrefix, term: paged?.term ?? normalized, page: paged?.page ?? 1,
+    phrase: paged ? normalized : '',
+  } as const
+}
+
+function searchPageQuery(catalog: CommandCatalogSnapshot, queryPrefix: string, term: string, page: number) {
+  let keyword = queryPrefix + term
+  // 「/ 2」会把字面量 / 吃成前缀。用最长前缀和空格隔开，避免 ! 与 !x 等前缀互相遮挡。
+  if (stripLeadingPrefix(`${keyword} ${page}`, catalog.prefixes).text !== `${term} ${page}`) {
+    const longest = catalog.prefixes.reduce((a, b) => a.length >= b.length ? a : b, '')
+    keyword = `${longest} ${term}`
+  }
+  // 复用实际解析结果避开老指令和别名，连「第2页」都重名时仍可用「第02页」。
+  let query = `${keyword} ${page}`
+  for (let digits = String(page); query.length <= MAX_FOOTER_BYTES; digits = '0' + digits) {
+    const target = resolveQuery(catalog, query)
+    if (target.kind === 'search' && target.term === term && target.page === page) break
+    query = `${keyword} 第${digits}页`
+  }
+  return query
 }
 
 function findPlugin(
@@ -215,8 +238,9 @@ function findPlugin(
 function stripLeadingPrefix(query: string, prefixes: readonly string[]) {
   for (const prefix of prefixes.filter(Boolean).sort((a, b) => b.length - a.length)) {
     if (!query.startsWith(prefix)) continue
-    const rest = query.slice(prefix.length).trim()
-    if (rest) return { text: rest, queryPrefix: prefix }
+    const rest = query.slice(prefix.length)
+    const text = rest.trimStart()
+    if (text) return { text, queryPrefix: text === rest ? prefix : `${prefix} ` }
   }
   return { text: query, queryPrefix: '' }
 }
@@ -444,10 +468,9 @@ function buildPageNav(page: number, total: number, opts: PageNavOpts): string {
   return opts.footerExtra ? `${nav}\n${opts.footerExtra}` : nav
 }
 
-function sampleFooterReserve(opts: PageNavOpts): { footerReserve: number; useFullFooter: boolean } {
+function sampleFooterReserve(opts: PageNavOpts): number {
   const sampleBytes = byteLength(buildPageNav(1, 2, opts)) + 16
-  const useFullFooter = sampleBytes <= MAX_FOOTER_BYTES
-  return { useFullFooter, footerReserve: useFullFooter ? sampleBytes : 32 }
+  return sampleBytes <= MAX_FOOTER_BYTES ? sampleBytes : 32
 }
 
 function chunkLinesWithHeading(
@@ -488,7 +511,7 @@ function paginateBlocks(
     if (byteLength(single) <= MAX_MESSAGE_BYTES) return [single]
   }
 
-  const { footerReserve } = sampleFooterReserve(opts)
+  const footerReserve = sampleFooterReserve(opts)
 
   const pages: string[][] = []
   let current: string[] = []
@@ -538,9 +561,11 @@ function renderPage(
     return reply(byteLength(full) <= MAX_MESSAGE_BYTES ? full : short, opts.md)
   }
   if (total === 1) return reply(bodyFor(MAX_MESSAGE_BYTES), opts.md)
-  const { footerReserve, useFullFooter } = sampleFooterReserve(opts)
+  const nav = buildPageNav(page, total, opts)
+  const navBytes = byteLength(nav)
+  const footerReserve = navBytes <= MAX_FOOTER_BYTES ? navBytes : 32
   const body = bodyFor(MAX_MESSAGE_BYTES - footerReserve - 2)
-  const full = useFullFooter ? joinParts([body, buildPageNav(page, total, opts)]) : ''
+  const full = navBytes <= MAX_FOOTER_BYTES ? joinParts([body, nav]) : ''
   if (full && byteLength(full) <= MAX_MESSAGE_BYTES) return reply(full, opts.md)
   const short = joinParts([body, `（第 ${page}/${total} 页）`])
   return reply(byteLength(short) <= MAX_MESSAGE_BYTES ? short : body, opts.md)
@@ -585,7 +610,7 @@ function renderOverview(
     return renderPagedBlocks(unsplit, page, pageOpts)
   }
 
-  const { footerReserve } = sampleFooterReserve(pageOpts)
+  const footerReserve = sampleFooterReserve(pageOpts)
   const bodyBudget = MAX_MESSAGE_BYTES - byteLength(header) - footerReserve - (header ? 4 : 2)
   const blocks: PageBlock[] = sections.flatMap(({ plugin, heading, lines, whole }) => {
     if (lines.length === 0) return heading ? [heading] : []
@@ -623,7 +648,7 @@ function renderPluginDetail(
     md,
   }
 
-  const { footerReserve } = sampleFooterReserve(pageOpts)
+  const footerReserve = sampleFooterReserve(pageOpts)
   const maxHeaderBytes = Math.max(byteLength(firstHeader), byteLength(contHeader))
   const blockBudget =
     plugin.commands.length + (otherCommands.length > 0 ? 1 : 0) <= 1

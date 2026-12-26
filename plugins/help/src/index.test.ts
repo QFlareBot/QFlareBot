@@ -219,6 +219,55 @@ describe('help 内置插件', () => {
     expect(second).toContain('!helps !!编辑 图片 1')
   })
 
+  it.each([
+    { query: '图', prefixes: ['/'], term: '图', aliases: ['图 第2页'] },
+    { query: '! x图', prefixes: ['!', '!x'], term: 'x图', aliases: [] },
+    { query: '/', prefixes: ['/'], term: '/', aliases: [] },
+    { query: '!x', prefixes: ['!', '!x'], term: 'x', aliases: [] },
+    { query: '图', prefixes: ['#'], term: '图', aliases: ['图 第2页', '图 第02页', '2 图'] },
+  ])('直接发送搜索页脚可翻页并返回首页（$prefixes，$query）', async ({ query, prefixes, term, aliases }) => {
+    const snapshot = buildSnapshot([{
+      plugin: 'pics', displayName: '图库',
+      commands: [
+        ...Array.from({ length: 6 }, (_, i) => cmd('pics', '图库', `处理${i}`, { description: term })),
+        cmd('pics', '图库', '图 2', { aliases }),
+      ],
+    }, {
+      plugin: 'other', displayName: '#2 图',
+      commands: [cmd('other', '#2 图', '查看')],
+    }], prefixes)
+    const follow = (reply: string) => {
+      const target = /发送 `(.+?)` (?:查看下一页|返回首页)/.exec(reply)?.[1]
+      const start = `${prefixes[0]}helps `
+      expect(target?.startsWith(start)).toBe(true)
+      return runHelp(snapshot, target!.slice(start.length))
+    }
+    const first = await runHelp(snapshot, query)
+    const second = await follow(first)
+    expect(second).toContain('第 2/2 页')
+    expect(second).toContain('处理5')
+    expect(await follow(second)).toBe(first)
+    for (const exact of ['图 2', ...aliases]) {
+      expect(await runHelp(snapshot, exact)).toContain('所属插件：图库')
+    }
+    if (prefixes[0] === '#') {
+      expect(await runHelp(snapshot, '#2 图')).toContain('所属插件：图库')
+    } else {
+      expect(await runHelp(snapshot, '#2 图')).toContain('（other）')
+    }
+  })
+
+  it('数字页不存在时保留完整短语的拼写建议，有该页时优先翻页', async () => {
+    const model = cmd('ai', '助手', 'gpt4')
+    const snapshot = buildSnapshot([{ plugin: 'ai', displayName: '助手', commands: [model] }])
+    expect(await runHelp(snapshot, 'gpt 4')).toMatch(/你可能想找.*\/gpt4/s)
+    const many = buildSnapshot([{
+      plugin: 'ai', displayName: '助手',
+      commands: [model, ...Array.from({ length: 15 }, (_, i) => cmd('ai', '助手', `gpt-v${i}`))],
+    }])
+    expect(await runHelp(many, 'gpt 4')).toMatch(/相关指令.*\/gpt-v14.*第 4\/4 页/s)
+  })
+
   it('优先翻到存在的页，页码越界时仍可查找以数字结尾的完整短语', async () => {
     const models = buildSnapshot([{
       plugin: 'ai', displayName: '助手',
