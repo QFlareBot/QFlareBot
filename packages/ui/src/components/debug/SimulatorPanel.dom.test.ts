@@ -12,7 +12,7 @@ function mountSimulator(
   commandPrefixes?: string[],
   streams: TestEventResult['streams'] = [],
   outbox: TestEventResult['outbox'] = [],
-  logs: TestEventResult['logs'] = [],
+  diagnostics: Pick<TestEventResult, 'logs' | 'denied'> = {},
 ) {
   vi.spyOn(api, 'status').mockResolvedValue({
     ok: true, runtime: '0.9.2', projection: null, bot: null, webhookPath: '/webhook', stats: null,
@@ -26,7 +26,7 @@ function mountSimulator(
     }],
   })
   const send = vi.spyOn(api, 'testEvent').mockResolvedValue({
-    ok: true, matched: [], errors: [], outbox, acks: [], recalls: [], streams, logs,
+    ok: true, matched: [], errors: [], outbox, acks: [], recalls: [], streams, ...diagnostics,
     session: { event: 'qq.c2c.message', scene: 'c2c', userId: 'U', content: '', canReply: true, interaction: null },
   })
   wrapper = mount(SimulatorPanel)
@@ -74,10 +74,10 @@ it('重叠前缀下仅给歧义命令加空格，预填、提示、快捷发送�
 })
 
 it('只把运行时诊断作为未命中提示，插件日志保留在详情中', async () => {
-  mountSimulator(undefined, [], [], [
+  mountSimulator(undefined, [], [], { logs: [
     { ts: 1, level: 'debug', scope: 'plugin:demo', message: '插件自己的提示' },
     { ts: 2, level: 'debug', scope: 'runtime:command', message: 'sid / sid 不支持当前场景。' },
-  ])
+  ] })
   await flushPromises()
   await wrapper.get('form').trigger('submit')
   await flushPromises()
@@ -86,6 +86,35 @@ it('只把运行时诊断作为未命中提示，插件日志保留在详情中'
   expect(wrapper.text()).not.toContain('静默处理')
   await wrapper.findAll('button').find((b) => b.text().includes('处理器命中'))!.trigger('click')
   expect(wrapper.get('pre code').text()).toContain('插件自己的提示')
+})
+
+const regexDenied = { plugin: 'guard', kind: 'regex', name: '^/' } as const
+const commandDenied = { plugin: 'sid', kind: 'command', name: 'sid' } as const
+
+it.each([
+  { denied: [regexDenied], label: '正则' },
+  { denied: [commandDenied], label: '命令' },
+  { denied: [regexDenied, commandDenied], label: '命令和正则' },
+])('权限不足提示区分$label', async ({ denied, label }) => {
+  mountSimulator(undefined, [], [], { denied })
+  await flushPromises()
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.text()).toContain(`命中${label}但权限不足`)
+  expect(wrapper.text()).not.toContain('静默处理')
+})
+
+it('正则权限拒绝不遮住指令被禁用的诊断', async () => {
+  mountSimulator(undefined, [], [], {
+    denied: [regexDenied],
+    logs: [{ ts: 1, level: 'debug', scope: 'runtime:command', message: 'sid / sid 所属插件已禁用。' }],
+  })
+  await flushPromises()
+  await wrapper.get('form').trigger('submit')
+  await flushPromises()
+  expect(wrapper.text()).toContain('sid / sid 所属插件已禁用。')
+  expect(wrapper.text()).not.toContain('命中命令但权限不足')
+  expect(wrapper.text()).toContain('1 个权限拒绝')
 })
 
 it.each([

@@ -346,6 +346,43 @@ describe('按清单预筛：用不上的插件不加载', () => {
     return { deps, logged, prepared }
   }
 
+  it.each([false, true])('未命中只解释最长的命令和同长别名，不额外加载插件（反转注册顺序 %s）', async (reverse) => {
+    const loads: string[] = []
+    const entries = [
+      lazy(definePlugin({ name: 'base', commands: { show: () => 'base' } }), loads),
+      lazy(definePlugin({ name: 'detail', commands: { 'show list': { scenes: ['c2c'], handler: () => 'detail' } } }), loads),
+      lazy(definePlugin({ name: 'other', commands: { list: { aliases: ['show list'], handler: () => 'other' } } }), loads),
+    ]
+    const { deps, prepared } = withPrepare(reverse ? entries.reverse() : entries, {
+      revision: 1,
+      plugins: { base: { enabled: false }, other: { enabled: false } },
+    })
+    const messages: string[] = []
+    deps.explainCommand = (message) => void messages.push(message)
+    const report = await dispatch(createMockSession({ scene: 'group', content: '/ShOw  LIST 42' }), deps)
+
+    expect(report).toEqual({ matched: [], denied: [], errors: [] })
+    expect(loads).toEqual([])
+    expect(prepared).toEqual([])
+    expect(messages).toEqual(['detail / show list 不支持当前场景（group），仅支持 c2c。 other / list 所属插件已禁用。'])
+  })
+
+  it('拒绝正则时仍诊断被禁用的命令，干跑与正常分发结果一致', async () => {
+    const loads: string[] = []
+    const { deps } = withPrepare([
+      lazy(definePlugin({ name: 'sid', commands: { sid: () => 'sid' } }), loads),
+      lazy(definePlugin({ name: 'guard', regex: [{ pattern: '^/', permission: 'bot_admin', handler: () => 'guard' }] }), loads),
+    ], { revision: 1, plugins: { sid: { enabled: false } } })
+    const send = () => dispatch(createMockSession({ content: '/sid' }), deps)
+    const normal = await send()
+    const messages: string[] = []
+    deps.explainCommand = (message) => void messages.push(message)
+    expect(await send()).toEqual(normal)
+    expect(normal.denied).toEqual([{ plugin: 'guard', kind: 'regex', name: '^/' }])
+    expect(messages).toEqual(['sid / sid 所属插件已禁用。'])
+    expect(loads).toEqual(['guard'])
+  })
+
   it('自定义别名唤醒懒加载的原指令，保留预设参数、用户原文和插件自带别名', async () => {
     const loads: string[] = []
     const plugin = definePlugin({

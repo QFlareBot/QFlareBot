@@ -106,24 +106,24 @@ export interface ParsedCommand {
   bare: boolean
 }
 
+function splitCommand(text: string, bare: boolean): ParsedCommand {
+  const [word = '', ...args] = text.split(/\s+/)
+  return { word, args, argText: text.slice(word.length).trim(), text, bare }
+}
+
 /** 解析命令：返回命中的前缀之后的命令词与参数 */
 export function parseCommand(content: string, prefixes: string[]): ParsedCommand | null {
   for (const prefix of matchingPrefixes(content, prefixes)) {
-    const rest = content.slice(prefix.length).trim()
-    if (!rest) continue
-    const [word = '', ...args] = rest.split(/\s+/)
-    return { word, args, argText: rest.slice(word.length).trim(), text: rest, bare: false }
+    const text = content.slice(prefix.length).trim()
+    if (text) return splitCommand(text, false)
   }
   return null
 }
 
 /** 无前缀解析：首词即命令词。仅当消息不以前缀开头时兜底，@ 了机器人或命令声明了 bare 才用得上 */
 export function parseBareCommand(content: string): ParsedCommand | null {
-  const rest = content.trim()
-  if (!rest) return null
-  const [word = '', ...args] = rest.split(/\s+/)
-  if (!word) return null
-  return { word, args, argText: rest.slice(word.length).trim(), text: rest, bare: true }
+  const text = content.trim()
+  return text ? splitCommand(text, true) : null
 }
 
 /**
@@ -132,9 +132,11 @@ export function parseBareCommand(content: string): ParsedCommand | null {
  */
 function matchedWords(command: ParsedCommand, name: string): number {
   const want = name.trim().toLowerCase().split(/\s+/)
-  const have = [command.word, ...command.args]
-  if (!want[0] || want.length > have.length) return 0
-  return want.every((w, i) => have[i]!.toLowerCase() === w) ? want.length : 0
+  if (!want[0] || want.length > command.args.length + 1 || want[0] !== command.word.toLowerCase()) return 0
+  for (let i = 1; i < want.length; i++) {
+    if (want[i] !== command.args[i - 1]!.toLowerCase()) return 0
+  }
+  return want.length
 }
 
 /** 自定义别名只指向选定的命令，预设参数不参与子命令匹配。 */
@@ -226,24 +228,32 @@ function needsPrefix(command: ParsedCommand, cmd: Manifest['commands'][number], 
 function explainMissingCommand(session: Session, command: ParsedCommand, deps: DispatchDeps, fallback: boolean) {
   const prefixes = effectiveCommandPrefixes(deps.snapshot, deps.commandPrefixes).filter(Boolean)
   const list = prefixes.map((p) => `「${p}」`).join('、')
+  let longest = 0
+  const reasons: string[] = []
   for (const { manifest, error } of deps.registry.all()) {
     const { name, commands } = manifest
     if (!Array.isArray(commands)) continue
     try {
       const aliases = aliasesFor(deps, name)
       for (const cmd of commands) {
-        if (!matchCommand(command, cmd, aliases).words) continue
+        const { words } = matchCommand(command, cmd, aliases)
+        if (!words || words < longest) continue
+        if (words > longest) {
+          longest = words
+          reasons.length = 0
+        }
         const label = `${name} / ${cmd.name}`
-        if (!isEnabled(deps.snapshot, name)) return `${label} 所属插件已禁用。`
-        if (!groupAllowed(deps.snapshot, name, session)) return `${label} 的群过滤规则排除了当前群。`
-        if (needsPrefix(command, cmd, session)) return `${label} 缺少指令前缀，请 @ 机器人${list ? `或使用前缀${list}` : ''}。`
-        if (!sceneAllowed(cmd.scenes, session)) return `${label} 不支持当前场景（${session.scene}）${cmd.scenes?.length ? `，仅支持 ${cmd.scenes.join('、')}` : ''}。`
-        if (error) return `${label} 所属插件加载失败。`
+        if (!isEnabled(deps.snapshot, name)) reasons.push(`${label} 所属插件已禁用。`)
+        else if (!groupAllowed(deps.snapshot, name, session)) reasons.push(`${label} 的群过滤规则排除了当前群。`)
+        else if (needsPrefix(command, cmd, session)) reasons.push(`${label} 缺少指令前缀，请 @ 机器人${list ? `或使用前缀${list}` : ''}。`)
+        else if (!sceneAllowed(cmd.scenes, session)) reasons.push(`${label} 不支持当前场景（${session.scene}）${cmd.scenes?.length ? `，仅支持 ${cmd.scenes.join('、')}` : ''}。`)
+        else if (error) reasons.push(`${label} 所属插件加载失败。`)
       }
     } catch {
       // 与清单预筛一样，旧清单的异常不能打断分发。
     }
   }
+  if (reasons.length) return reasons.sort().join(' ')
   if (fallback) return `没有匹配的指令或别名。${command.bare && list ? `未识别到前缀，当前前缀为${list}。` : ''}`
 }
 
@@ -398,7 +408,7 @@ function collectForPlugin(
       }
       const typed = [command.word, ...command.args]
       const args = typed.slice(words)
-      const text = textAfterWords(command.text, words)
+      const text = words === 1 ? command.argText : textAfterWords(command.text, words)
       candidates.push({
         plugin: name,
         kind: 'command',
