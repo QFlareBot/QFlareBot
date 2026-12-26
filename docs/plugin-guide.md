@@ -89,6 +89,8 @@ npm test                 # @qqbot/sdk/testing 提供 runCommand / createMockSess
 2. Node 无法直接加载 `cloudflare:workers`。没有 Vitest 配置时复制[模板配置](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/vitest.config.ts)，已有配置只需合并缺少的 `resolve.alias`。先构建 `@qqbot/plugin-cli`，确保别名指向的桩文件存在。
 3. 采用 [CI 工作流](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/.github/workflows/ci.yml) 时，框架检出目录要与插件 `package.json` 的 `file:` 路径一致。模板使用 `../QFlareBot`，如果本地用的是 `../qqbot-workers`，同步调整工作流中的框架目录。
 
+如果还没有 `test` 脚本，确保已安装 Vitest，并在 `package.json` 的 `scripts` 里加上 `"test": "vitest run"`。运行 `npm test`，确认 `compat.test.ts` 和原有业务测试都执行了。
+
 以上面的 `remember` 为例，把下面的用例放进 `src/index.test.ts` 就能同时检查回复和存储结果。
 
 ```ts

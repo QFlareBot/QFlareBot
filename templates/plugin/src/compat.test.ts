@@ -1,12 +1,13 @@
 import { expect, it } from 'vitest'
-import { validateManifest, type Manifest } from '@qqbot/sdk'
+import { validateManifest, type AnyPluginDefinition, type Manifest } from '@qqbot/sdk'
 import declared from '../manifest.json'
-import plugin from './index.js'
+import source from './index.js'
 
 // 用服务名检查，旧 SDK 可能还没有导出对应常量。
 const minimumApi: Record<string, number> = { 'core.tools': 5, 'core.commands': 7 }
 
 it('声明清单通过当前 SDK 校验，最低契约覆盖显式依赖', () => {
+  const plugin: AnyPluginDefinition = source
   const manifest = declared as Manifest
   expect(validateManifest(manifest)).toEqual([])
   expect(manifest.depends ?? {}, '请运行 npm run sync 更新依赖').toEqual(plugin.depends ?? {})
