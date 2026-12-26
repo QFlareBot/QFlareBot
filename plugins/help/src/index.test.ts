@@ -341,6 +341,29 @@ describe('help 内置插件', () => {
     }
   })
 
+  it('展示名过长或被子命令、前缀截走时用插件 ID 翻页', async () => {
+    for (const displayName of ['QQ群管', '演'.repeat(84)]) {
+      const plugin = {
+        plugin: 'qqadmin', displayName,
+        commands: Array.from({ length: 8 }, (_, i) => cmd('qqadmin', displayName, `群管${i}`, { description: '管'.repeat(60) })),
+      }
+      const hidden = [cmd('other', '其他', 'helps QQ群管', { permitted: false })]
+      const snapshot = buildSnapshot([plugin])
+      expect(await runHelp(snapshot, displayName, { command: '指令', hidden })).toContain('发送 `/helps qqadmin 2` 查看下一页')
+      expect(await runHelp(snapshot, 'qqadmin 2')).toContain('发送 `/helps qqadmin 1` 返回首页')
+      expect(await runHelp(buildSnapshot([plugin], ['/', displayName]), displayName)).toContain('/helps qqadmin 2')
+    }
+  })
+
+  it.each(['图库', 'pics'])('其他插件有同名指令 %s 时保留原查询，避免翻页增减内容', async (name) => {
+    const snapshot = buildSnapshot([{
+      plugin: 'pics', displayName: '图库',
+      commands: Array.from({ length: 8 }, (_, i) => cmd('pics', '图库', `图片${i}`, { description: '图'.repeat(60) })),
+    }, { plugin: 'other', displayName: '其他', commands: [cmd('other', '其他', name)] }])
+    expect(await runHelp(snapshot, '图库')).toContain('/helps 图库 2')
+    expect((await runHelp(snapshot, '图库 2')).includes('其他插件中的同名指令')).toBe(name === '图库')
+  })
+
   it('更短的子命令会截走整段参数时只显示页码，越界时也不提示误触发的指令', async () => {
     const snapshot = buildSnapshot([{
       plugin: 'pics', displayName: '图库',

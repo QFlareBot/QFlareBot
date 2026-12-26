@@ -174,8 +174,8 @@ export default definePlugin({
         const { text, queryPrefix } = stripLeadingPrefix(query, prefixes)
         const plugins = queryPrefix ? [] : catalog.plugins
         const plugin = findPlugin(plugins, query)
+        if (plugin) return renderPluginDetail(plugin, 1, opts, catalog.commands, query)
         const commands = findCommands(catalog.commands, text)
-        if (plugin) return renderPluginDetail(plugin, 1, opts, commands, query)
         if (commands.length) return renderCommandDetails(commands, opts)
 
         const normalized = singleLine(text)
@@ -183,7 +183,7 @@ export default definePlugin({
         if (paged && !paged.term) return renderOverview(catalog.plugins, paged.page, opts)
         const term = paged?.term ?? normalized
         const owner = paged && findPlugin(plugins, term)
-        if (paged && owner) return renderPluginDetail(owner, paged.page, opts, findCommands(catalog.commands, term), term)
+        if (paged && owner) return renderPluginDetail(owner, paged.page, opts, catalog.commands, term)
 
         let search = searchCommands(catalog.commands, term, paged?.page)
         // 裸数字可能属于「gpt 4」这样的短语。显式「第4页」不能被相似拼写截走。
@@ -644,7 +644,12 @@ function renderPluginDetail(
   query: string,
 ): OutgoingMessage {
   const { md } = opts
-  const otherCommands = commands.filter((c) => c.plugin !== plugin.plugin)
+  const term = singleLine(query)
+  const id = singleLine(plugin.plugin)
+  const otherMatches = (name: string) => findCommands(commands, name).filter((c) => c.plugin !== plugin.plugin)
+  const otherCommands = otherMatches(term)
+  // 优先用 ID 翻页，除非换名会增减其他插件的同名指令。
+  const useId = id !== term && !otherCommands.length && !otherMatches(id).length
   const heading = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true })
   const contHeader = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true, continuation: true })
   const rawDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
@@ -654,7 +659,7 @@ function renderPluginDetail(
     firstHeader,
     contHeader,
     ...opts,
-    pageCmd: (p: number) => opts.pageCmd(p, singleLine(query)),
+    pageCmd: (p: number) => (useId && opts.pageCmd(p, id)) || opts.pageCmd(p, term),
   }
 
   const maxHeaderBytes = Math.max(byteLength(firstHeader), byteLength(contHeader))
