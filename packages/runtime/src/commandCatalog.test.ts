@@ -104,6 +104,18 @@ describe('core.commands 命令目录服务', () => {
     expect(second.commands[0]!.aliases).toEqual(['p'])
   })
 
+  it('旧插件的非字符串命令说明不进入搜索目录，仍保留原指令', () => {
+    const legacy = definePlugin({
+      name: 'legacy', apiVersion: 1,
+      commands: { old: { description: { zh: '说明' } as unknown as string, handler: () => 'ok' } },
+    })
+    const { registry, factory } = makeFactory({ plugins: [legacy, alpha, viewer] })
+    const { commands } = factory.for(registry.get('viewer')!).service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list()
+    expect(commands[0]!.name).toBe('old')
+    expect(commands[0]).not.toHaveProperty('description')
+    expect(commands[1]!.description).toBe('连通性检查')
+  })
+
   it('目录只展示生效的别名，忽略坏快照、已删除的目标和升级后出现的原生指令', () => {
     const snapshot: Snapshot = {
       revision: 1,

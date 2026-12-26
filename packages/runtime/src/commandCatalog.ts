@@ -78,7 +78,7 @@ export function createCommandCatalog(options: CommandCatalogOptions): CoreComman
               ...(Array.isArray(cmd.aliases) ? cmd.aliases : []),
               ...aliases.filter((a) => a.command === cmd.name).map((a) => a.alias),
             ],
-            ...(cmd.description !== undefined ? { description: cmd.description } : {}),
+            ...(typeof cmd.description === 'string' ? { description: cmd.description } : {}),
             ...(cmd.usage !== undefined ? { usage: cmd.usage } : {}),
             bare: cmd.bare === true,
             permission,
