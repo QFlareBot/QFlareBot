@@ -21,8 +21,12 @@ export function eventOutput(b, code, lifecycleError) {
     api: b.apiCalls?.map((a) => [a.method, a.args]),
     errors: b.errors,
   }
+  if (b.recalls?.length) result.recalls = b.recalls
+  if (b.typing?.length) result.typing = b.typing.map((t) => [t.userOpenid, t.seconds, t.options?.msgSeq])
   if (code === 200 && !b.errors?.length && !lifecycleError) return result
-  const logs = b.logs?.filter((l) => l.level === 'error').map((l) => [l.scope, l.message, l.data?.message])
+  // waitUntil 已独立计入 errors，日志截断不应改变同一错误的摘要。
+  const logs = b.logs?.filter((l) => l.level === 'error' && l.scope !== 'waitUntil')
+    .map((l) => [l.scope, l.message, l.data?.message])
   return [code, b.error, lifecycleError, logs, result]
 }
 

@@ -27,6 +27,12 @@ export async function replayRequest(app, request, env) {
   const create = dryRun.createDryRunHarness
   const spy = vi.spyOn(dryRun, 'createDryRunHarness').mockImplementation((scope) => {
     const harness = create(scope)
+    // 干跑超出等待上限后会把剩余任务交给外层。仅在离线回放中等它们结束，再让路由序列化响应。
+    const flush = harness.flush
+    harness.flush = async () => {
+      await flush()
+      await ctx.flush()
+    }
     const wait = harness.execCtx.waitUntil.bind(harness.execCtx)
     harness.execCtx.waitUntil = (task) => {
       const promise = Promise.resolve(task)

@@ -6,23 +6,45 @@ import { compare, eventOutput, quotaIncreases, summarize } from './report.mjs'
 
 const check = { mode: 'manifest', kind: 'command', label: '/llm', ok: true, hash: 'a', sample: 'ok', usage: {} }
 const row = { key: 'llm-32d283d4', hash: 'built', fields: [], checks: [check] }
-function failedCommand(outbox = []) {
+function failedCommand(extra = {}) {
   const message = '插件 llm 没有在 depends 中声明服务 llm'
   const sample = JSON.stringify(eventOutput({
-    outbox, matched: [{ plugin: 'llm', kind: 'command', name: 'llm' }],
+    outbox: [], matched: [{ plugin: 'llm', kind: 'command', name: 'llm' }],
     denied: [], acks: [], streams: [], apiCalls: [],
     errors: [{ plugin: 'llm', stage: 'command:llm', message }],
     logs: [{ level: 'error', scope: 'runtime', message: '插件执行出错', data: { message } }],
+    ...extra,
   }, 200))
   return { ...check, ok: false, hash: createHash('sha256').update(sample).digest('hex'), sample: sample.slice(0, 210) }
 }
 const failure = failedCommand()
 
-it('已知错误前多发了一条消息，默认检查和基线对照均报告回归', () => {
-  const extra = failedCommand([{ target: { scene: 'group', id: 'G1' }, message: '意外回复' }])
+it.each([
+  { outbox: [{ target: { scene: 'group', id: 'G1' }, message: '意外回复' }] },
+  { recalls: ['dry-run-1'] },
+  { typing: [{ userOpenid: 'U1', seconds: 5, options: { msgSeq: 1 } }] },
+])('已知错误前新增动作 %j，默认检查和基线对照均报告回归', (action) => {
+  const extra = failedCommand(action)
   for (const base of [undefined, [{ ...row, checks: [failure] }]]) {
     expect(compare([{ ...row, checks: [extra] }], base).regressions).toHaveLength(1)
   }
+})
+
+it('成功时保留撤回对象和输入状态的目标、时长、序号，忽略随机消息 ID', () => {
+  const typing = [{ userOpenid: 'U1', seconds: 5, options: { messageId: 'random', msgSeq: 2 } }]
+  expect(eventOutput({ recalls: ['m1'], typing }, 200)).toMatchObject({
+    recalls: ['m1'], typing: [['U1', 5, 2]],
+  })
+})
+
+it('后台错误日志被截断不改变失败摘要，也不掩盖新增写入', () => {
+  const errors = [{ stage: 'waitUntil', message: '后台错误' }]
+  const logs = [{ level: 'error', scope: 'waitUntil', message: '后台任务执行失败' }]
+  const before = failedCommand({ errors, logs })
+  const after = failedCommand({ errors, logs: [] })
+  const diff = compare([{ ...row, checks: [{ ...after, usage: { 'kv.put': 1 } }] }], [{ ...row, checks: [before] }])
+  expect(diff.regressions).toEqual([])
+  expect(diff.increases).toEqual([[expect.any(String), 'kv.put', 0, 1]])
 })
 
 it('仅固定样本的已知错误可以通过，新样本或新原因仍报告回归', () => {

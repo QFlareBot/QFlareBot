@@ -129,6 +129,8 @@ async function exercise(m, mode, level) {
     const label = input.buttonId || input.content
     const [code, b] = await req('/admin/test-event', {
       scene: n === 'broadcast' ? 'c2c' : 'group',
+      // 插件可能直接撤回收到的消息，给每条输入一个可重复的 ID。
+      messageId: input.buttonId ? undefined : `ROBOT-TEST-${checks.length}`,
       asBotAdmin: !deny,
       ...input,
     })
@@ -218,6 +220,8 @@ async function exercise(m, mode, level) {
         check('effect', 'removed', jobsCount === 0, jobsCount)
       }
       const [status, debug] = await req('/admin/debug/cron', { plugin: n, all: true, scheduledAt: now })
+      const output = [status, debug.jobs?.map((j) => [j.name, j.ok]), debug.errors, debug.error]
+      if (debug.outbox?.length || debug.apiCalls?.length) output.push(eventOutput(debug, status))
       check(
         'debug',
         n,
@@ -226,7 +230,7 @@ async function exercise(m, mode, level) {
           !debug.errors?.length &&
           debug.jobs?.length === m.declared.cron.length &&
           debug.jobs.every((j) => j.ok),
-        [status, debug.jobs?.map((j) => [j.name, j.ok]), debug.errors, debug.error],
+        output,
       )
     }
   } catch (e) {

@@ -45,13 +45,17 @@ it('flush 等待其余写入完成后再报首错，下一轮不重复报错', a
   await ctx.flush()
 })
 
-it.each([[0, 1], [200, 1], [0, 6]])('干跑在 %i 条日志、%i 轮任务后仍只记录一次后台失败', async (count, rounds) => {
+it.each([[0, 1], [200, 1], [0, 6]])('干跑在 %i 条日志、%i 轮任务后保留全部动作和一次后台失败', async (count, rounds) => {
   const env = createEnv()
-  function ping({ ctx }) {
+  function ping({ ctx, session }) {
     for (let i = 0; i < count; i++) ctx.logger.info('filler')
     async function task(n) {
       await nextTurn()
       if (n > 1) return ctx.waitUntil(task(n - 1))
+      await session.typing(5)
+      await session.reply('追加回复')
+      await session.recall()
+      await ctx.api.me()
       await ctx.kv.put('done', '1')
       throw new Error('写入后失败')
     }
@@ -60,9 +64,12 @@ it.each([[0, 1], [200, 1], [0, 6]])('干跑在 %i 条日志、%i 轮任务后仍
   }
   const app = createRuntime({ plugins: [{ name: 'background', commands: { ping } }] })
   const [, body] = await replayRequest(app, new Request('https://local.test/admin/test-event', {
-    method: 'POST', headers: { authorization: 'Bearer admin-token' }, body: JSON.stringify({ content: '/ping' }),
+    method: 'POST', headers: { authorization: 'Bearer admin-token' }, body: JSON.stringify({ content: '/ping', scene: 'c2c' }),
   }), env)
-  expect(body.outbox[0].message).toBe('pong')
+  expect(body.outbox.map((o) => o.message)).toEqual(['pong', '追加回复'])
+  expect(body.apiCalls.map((a) => a.method)).toEqual(['me'])
+  expect(body.recalls).toEqual(['dry-run-2'])
+  expect(body.typing).toMatchObject([{ userOpenid: 'test-user', seconds: 5, options: { msgSeq: 2 } }])
   expect(body.errors).toEqual([{ stage: 'waitUntil', message: '写入后失败' }])
   expect(env.KV.store.get('p:background:done')).toBe('1')
 })
