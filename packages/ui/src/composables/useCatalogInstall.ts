@@ -14,6 +14,8 @@ import { useToast } from './useToast.js'
 
 export interface PreviewRow {
   plugin: CatalogPlugin
+  /** 从缺失服务推荐中追加的插件，允许从本批移除。 */
+  providerFor?: string[]
   source: string | null
   preview: InstallPreview | null
   /** 装不了的原因；有它就不装 */
@@ -21,6 +23,8 @@ export interface PreviewRow {
 }
 
 export interface UseCatalogInstallOptions {
+  catalog?: () => CatalogPlugin[]
+  isInstalled?: (name: string) => boolean
   /** 写入清单后（暂存或安装成功）回调，传入成功写入的插件名与目录项名，用于刷新已装状态与待构建清单 */
   onMutated?: (done: string[]) => void
 }
@@ -32,6 +36,7 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
 
   const previews = ref<PreviewRow[] | null>(null)
   const previewing = ref(false)
+  const adding = ref('')
   const submittingMode = ref<'build' | 'stage' | null>(null)
   const installing = computed(() => submittingMode.value !== null)
   const plan = computed(() => {
@@ -54,36 +59,85 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
     ),
   )
 
-  async function startPreview(picked: CatalogPlugin[]) {
-    if (!picked.length || previewing.value || installing.value) return
-    previewing.value = true
-    const out: PreviewRow[] = picked.map((plugin) => ({
-      plugin,
-      source: null,
-      preview: null,
-      error: null,
-    }))
-    await eachLimit(out, 4, async (row) => {
-      try {
-        const preview = await api.previewInstall(installUrlOf(row.plugin), { batchPreview: true })
-        row.preview = preview
-        row.source = preview.plugin.source
-      } catch (e) {
-        row.error = (e as Error).message
-      }
+  // 缺什么只看服务端预检。旧索引没有 services 时，同名项也只作为候选。
+  const suggestions = computed(() => {
+    const missing = new Set([...blocked.value.values()].flat())
+    if (!missing.size) return []
+    const seen = new Set<string>()
+    for (const row of previews.value ?? []) {
+      seen.add(row.plugin.name)
+      if (!row.preview || row.error) continue
+      seen.add(row.preview.plugin.name)
+      for (const service of row.preview.manifest.services) missing.delete(service)
+    }
+    return (options.catalog?.() ?? []).flatMap((plugin) => {
+      if (plugin.status === 'error' || seen.has(plugin.name) || options.isInstalled?.(plugin.name)) return []
+      const services = plugin.services ?? [plugin.name]
+      const matches = Array.isArray(services) ? services.filter((s) => missing.has(s)) : []
+      if (!matches.length) return []
+      seen.add(plugin.name)
+      return [{ plugin, services: matches }]
     })
+  })
+
+  async function inspect(row: PreviewRow) {
+    try {
+      const preview = await api.previewInstall(installUrlOf(row.plugin), { batchPreview: true })
+      if (row.providerFor) {
+        if (preview.plugin.name !== row.plugin.name) throw new Error(`目录与清单名称不一致，实际为 ${preview.plugin.name}`)
+        if (preview.previous || options.isInstalled?.(row.plugin.name)) throw new Error('已安装或已暂存，请重新预检')
+        if (!row.providerFor.some((s) => preview.manifest.services.includes(s))) {
+          throw new Error(`当前版本未提供所需服务 ${row.providerFor.join('、')}`)
+        }
+      }
+      row.preview = preview
+      row.source = preview.plugin.source
+    } catch (e) {
+      row.error = (e as Error).message
+    }
+  }
+
+  async function startPreview(picked: CatalogPlugin[]) {
+    if (!picked.length || previewing.value || installing.value || adding.value) return
+    previewing.value = true
+    const out: PreviewRow[] = picked.map((plugin) => ({ plugin, source: null, preview: null, error: null }))
+    await eachLimit(out, 4, inspect)
     previews.value = out
     previewing.value = false
   }
 
+  async function addProvider(name: string) {
+    const list = previews.value
+    const item = suggestions.value.find((p) => p.plugin.name === name)
+    if (!list || !item || adding.value || installing.value) return
+    adding.value = name
+    const row: PreviewRow = { plugin: item.plugin, providerFor: item.services, preview: null, source: null, error: null }
+    await inspect(row)
+    // 只追加到发起请求时的预检，取消后迟到的回包不会重开弹窗。
+    if (previews.value !== list) return
+    list.push(row)
+    adding.value = ''
+  }
+
+  function removeProvider(row: PreviewRow) {
+    if (!previews.value || !row.providerFor || installing.value || adding.value) return
+    previews.value = previews.value.filter((r) => r !== row)
+  }
+
   function cancel() {
     previews.value = null
+    adding.value = ''
   }
 
   /** 只写可按顺序满足依赖的插件；build !== false 时合并为一次构建并跳插件页，build === false 仅暂存 */
   async function confirm(opts: { build?: boolean } = {}): Promise<void> {
     const list = installableRows.value
-    if (!list.length || installing.value) return
+    if (!list.length || installing.value || adding.value) return
+    if (list.some((r) => r.providerFor && options.isInstalled?.(r.plugin.name))) {
+      cancel()
+      push('依赖插件已在别处安装或暂存，请重新预检', 'warning')
+      return
+    }
     const deferBuild = opts.build === false
     submittingMode.value = deferBuild ? 'stage' : 'build'
     try {
@@ -116,5 +170,8 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
 
   const stage = () => confirm({ build: false })
 
-  return { rows, previewing, installing, submittingMode, installableRows, blocked, startPreview, cancel, confirm, stage }
+  return {
+    rows, previewing, installing, submittingMode, installableRows, blocked, startPreview, cancel, confirm, stage,
+    suggestions, adding, addProvider, removeProvider,
+  }
 }

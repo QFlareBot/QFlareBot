@@ -48,6 +48,89 @@ afterEach(() => {
 })
 
 describe('插件市场批量预检', () => {
+  it('只推荐缺失的必需服务，选择后追加预检，沿用原提交和 DO 提示，确认才一起构建', async () => {
+    const agent = preview('agent', ['llm'])
+    agent.manifest.depends = ['llm', 'memory']
+    const llm = preview('llm', ['engine'], ['llm'])
+    llm.durableObjects = { required: false, message: '模型将使用 DO' }
+    const { install, preflight, write, build } = setup({
+      'https://github.com/me/agent': agent,
+      'https://github.com/me/llm': llm,
+      'https://github.com/me/ai': preview('ai', [], ['engine']),
+    }, {
+      catalog: () => [
+        catalog('llm'), catalog('other', { services: ['llm'] }), catalog('ai', { services: ['engine'] }),
+        catalog('memory'), catalog('outdated', { services: ['llm'], status: 'error' }), catalog('installed', { services: ['llm'] }),
+      ],
+      isInstalled: (name) => name === 'installed',
+    })
+    const offered = () => install.suggestions.value.map((s) => s.plugin.name)
+    await install.startPreview([catalog('agent')])
+    expect(offered()).toEqual(['llm', 'other'])
+    await install.addProvider('llm')
+    expect(offered()).toEqual(['ai'])
+    await install.addProvider('ai')
+    expect(offered()).toEqual([])
+    expect(preflight).toHaveBeenCalledTimes(3)
+    expect(install.rows.value![1]!.preview?.durableObjects).toEqual(llm.durableObjects)
+    expect(write).not.toHaveBeenCalled()
+    await install.confirm()
+    expect(write.mock.calls.map(([source]) => source)).toEqual(['ai', 'llm', 'agent'].map(pinnedSource))
+    expect(build).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    preview('agent', [], ['render']),
+    preview('kit', [], ['unrelated']),
+    { ...preview('kit', [], ['render']), previous: { source: pinnedSource('kit'), version: '1' } },
+    new Error('读取失败'),
+  ])('目录失效、重名或已暂存的推荐不写入，移除后可重选 %#', async (provider) => {
+    const { install, write } = setup({
+      'https://github.com/me/agent': preview('agent', ['render']),
+      'https://github.com/me/kit': provider,
+    }, { catalog: () => [catalog('kit', { services: ['render'] })] })
+    await install.startPreview([catalog('agent')])
+    await install.addProvider('kit')
+    const row = install.rows.value!.find((r) => r.plugin.name === 'kit')!
+    expect(row.error).toBeTruthy()
+    expect(install.suggestions.value).toEqual([])
+    await install.stage()
+    expect(write).not.toHaveBeenCalled()
+    install.removeProvider(row)
+    expect(install.suggestions.value).toHaveLength(1)
+  })
+
+  it('追加预检时禁止重复添加和提交，取消后忽略迟到的回包', async () => {
+    const { install, preflight, write } = setup({
+      'https://github.com/me/agent': preview('agent', ['llm']),
+      'https://github.com/me/solo': preview('solo'),
+      'https://github.com/me/llm': preview('llm', [], ['llm']),
+    }, { catalog: () => [catalog('llm')] })
+    await install.startPreview([catalog('agent'), catalog('solo')])
+    const adding = install.addProvider('llm')
+    const duplicate = install.addProvider('llm')
+    const stage = install.stage()
+    install.cancel()
+    await Promise.all([adding, duplicate, stage])
+    expect(preflight).toHaveBeenCalledTimes(3)
+    expect(write).not.toHaveBeenCalled()
+    expect(install.rows.value).toBeNull()
+  })
+
+  it('追加后若其他页面已安装提供者，确认时要求重新预检', async () => {
+    const installed = new Set<string>()
+    const { install, write } = setup({
+      'https://github.com/me/agent': preview('agent', ['llm']),
+      'https://github.com/me/llm': preview('llm', [], ['llm']),
+    }, { catalog: () => [catalog('llm')], isInstalled: (name) => installed.has(name) })
+    await install.startPreview([catalog('agent')])
+    await install.addProvider('llm')
+    installed.add('llm')
+    await install.confirm()
+    expect(write).not.toHaveBeenCalled()
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('重新预检'), 'warning')
+  })
+
   it('直接把原始 GitHub 链接交给后端预检，再把服务端钉死的 commit source 按依赖顺序写入并只构建一次', async () => {
     const agent = preview('agent', ['llm'])
     agent.manifest.depends = ['llm', 'optional-memory', 'core.tools']

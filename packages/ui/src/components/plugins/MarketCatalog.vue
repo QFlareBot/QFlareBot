@@ -69,6 +69,8 @@ watch(installed, (map) => {
 })
 
 const install = useCatalogInstall({
+  catalog: () => catalog.value,
+  isInstalled: (name) => installed.value.has(name),
   onMutated(done) {
     for (const name of done) selected.value.delete(name)
     void refreshManaged()
@@ -229,10 +231,14 @@ onMounted(() => void loadCatalog())
     <CatalogPreviewDialog
       :rows="install.rows.value"
       :installing="install.installing.value"
+      :suggestions="install.suggestions.value"
+      :adding="install.adding.value"
       :submitting-mode="install.submittingMode.value"
       :installable-count="install.installableRows.value.length"
       :blocked="install.blocked.value"
       :pending-count="pendingCount"
+      @add="install.addProvider"
+      @remove="install.removeProvider"
       @cancel="install.cancel"
       @stage="install.stage()"
       @confirm="install.confirm()"
