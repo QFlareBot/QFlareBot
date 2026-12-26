@@ -118,15 +118,8 @@ export function dependentsOf(name: string, manifests: ReadonlyMap<string, Manife
 }
 
 /** 这个插件此前已经有过的 DO 类：线上部署里的，加上 D1 里的期望版本。 */
-export function knownDurableObjects(name: string, records: readonly ManifestPluginRecord[], registry: PluginRegistry): Set<string> {
-  const known = new Set<string>(registry.get(name)?.manifest.durableObjects ?? [])
-  for (const c of records.find((r) => r.name === name)?.manifest?.durableObjects ?? []) known.add(c)
-  return known
-}
-
-/** 同一插件上一版的清单：D1 里存的优先，其次线上的 */
-export function previousManifest(name: string, records: readonly ManifestPluginRecord[], registry: PluginRegistry): Manifest | null {
-  return records.find((r) => r.name === name)?.manifest ?? registry.get(name)?.manifest ?? null
+export function knownDurableObjects(live: Manifest | undefined, stored: Manifest | null | undefined): Set<string> {
+  return new Set([...(live?.durableObjects ?? []), ...(stored?.durableObjects ?? [])])
 }
 
 function commandKeys(m: Manifest): Set<string> {
@@ -223,16 +216,18 @@ export async function inspectSource(source: string, scope: RequestScope, deps: A
   if (problems.length > 0) return { ok: false, error: `声明清单非法：${problems.join('；')}`, status: 400 }
 
   const records = await listManifestPluginRecords(db)
+  const existing = records.find((p) => p.name === declared.name)
+  const live = deps.registry.get(declared.name)?.manifest
   return {
     ok: true,
     git,
     declared,
     entry: { name: declared.name, version: declared.version, source },
     records,
-    existing: records.find((p) => p.name === declared.name),
+    existing,
     known: knownManifests(records, deps.registry),
     knownNames: await knownPluginNames(scope.env, deps.registry),
-    doNotice: durableObjectsNotice(declared, knownDurableObjects(declared.name, records, deps.registry)),
+    doNotice: durableObjectsNotice(declared, knownDurableObjects(live, existing?.manifest)),
   }
 }
 
@@ -303,7 +298,7 @@ export function installWarnings(inspected: Inspected, registry: PluginRegistry):
   }
 
   // permissions 只是知情同意，但升级新增的那几项得让人看见
-  const previous = previousManifest(name, records, registry)
+  const previous = known.get(name)
   if (previous) {
     const added = (declared.permissions ?? []).filter((p) => !(previous.permissions ?? []).includes(p))
     if (added.length > 0) warnings.push(`新版本新增权限：${added.join('、')}`)

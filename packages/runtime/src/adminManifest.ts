@@ -12,14 +12,13 @@ import {
   inspectSource,
   installWarnings,
   knownDurableObjects,
-  previousManifest,
   summarizeManifest,
   type Failure,
 } from './installChecks.js'
 import {
   getManifestPlugin,
+  getManifestPluginRecord,
   insertInstall,
-  listManifestPluginRecords,
   listManifestPlugins,
   manifestHash,
   parseGitSource,
@@ -483,7 +482,7 @@ function sameCommit(latestSha: string, installedSha: string): boolean {
 export async function checkPluginUpdate(name: string, scope: RequestScope, deps: AdminDeps): Promise<Response> {
   const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无法检查更新', 503)
-  const existing = await getManifestPlugin(db, name)
+  const existing = await getManifestPluginRecord(db, name)
   if (!existing) return error(`未安装或为仓库内置插件（内置插件请改仓库后重新构建）：${name}`, 404)
   const git = parseGitSource(existing.source)
   if (!git) return error(`来源不是 git 形式，无法自动检查更新：${existing.source}`, 400)
@@ -510,11 +509,11 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
       const mismatch = pluginNameMismatch(name, declared.name)
       if (mismatch) return error(mismatch.error, mismatch.status, mismatch.code)
       latestVersion = declared.version
-      const records = await listManifestPluginRecords(db)
-      const previous = previousManifest(name, records, deps.registry)
+      const live = deps.registry.get(name)?.manifest
+      const previous = existing.manifest ?? live ?? null
       diff = pluginUpdateDiff(previous, declared, scope.snapshot, deps)
       newPermissions = (declared.permissions ?? []).filter((p) => !(previous?.permissions ?? []).includes(p))
-      const knownDo = knownDurableObjects(name, records, deps.registry)
+      const knownDo = knownDurableObjects(live, existing.manifest)
       newDurableObjects = (declared.durableObjects ?? []).filter((c) => !knownDo.has(c))
     }
   }

@@ -891,12 +891,15 @@ describe('插件检查更新与一键更新', () => {
     return { call, env }
   }
 
-  it('check-update：解析 commits.atom，返回上游版本且 upToDate=false', async () => {
-    const { call } = setupWithNewVersion()
+  it('check-update：按名读一次 D1 即可返回上游版本和差异', async () => {
+    const { call, env } = setupWithNewVersion()
     await post(call, '/admin/manifest/plugins', { source: 'git:me/qqbot-plugin-hello@a1b2c3d4e5' })
 
+    const queries = vi.spyOn(env.DB, 'prepare')
     const res = await post(call, '/admin/manifest/plugins/hello/check-update')
     expect(res.status).toBe(200)
+    expect(queries.mock.calls.map(([sql]) => sql).filter((sql) => sql.includes('FROM rt_manifest_plugins')))
+      .toEqual([expect.stringMatching(/SELECT .*\bmanifest\b.* FROM rt_manifest_plugins WHERE name = \?/)])
     const data = (await res.json()) as { upToDate: boolean; latestSha: string; latestVersion: string | null; latestSource: string }
     expect(data.upToDate).toBe(false)
     expect(data.latestSha).toBe(NEW_SHA)

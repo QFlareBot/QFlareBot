@@ -17,6 +17,7 @@ export const BUILD_STALE = '构建状态超过 24h 未同步，已按失败处�
 // 只替换框架自己的超时提示，保留构建机回报的具体错误。
 const MERGE_ERROR = 'COALESCE(NULLIF(NULLIF(error, ?), ?), ?)'
 const INSTALL_FIELDS = 'id, action, name, source, manifest_hash, build_uuid, cf_status, status, commit_hash, error, ts'
+const PLUGIN_FIELDS = 'name, version, source, manifest, build_error, added_at, updated_at'
 
 const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS ${TABLE_PLUGINS} (
@@ -346,9 +347,18 @@ export async function listManifestPlugins(db: D1Database): Promise<ManifestPlugi
 export async function listManifestPluginRecords(db: D1Database): Promise<ManifestPluginRecord[]> {
   await ensureSchema(db)
   const { results } = await db
-    .prepare(`SELECT name, version, source, manifest, build_error, added_at, updated_at FROM ${TABLE_PLUGINS} ORDER BY name`)
+    .prepare(`SELECT ${PLUGIN_FIELDS} FROM ${TABLE_PLUGINS} ORDER BY name`)
     .all<Record<string, unknown>>()
   return results.map(rowToRecord)
+}
+
+/** 检查单个插件更新时，来源和声明清单取自同一条记录。 */
+export async function getManifestPluginRecord(db: D1Database, name: string): Promise<ManifestPluginRecord | null> {
+  await ensureSchema(db)
+  const row = await db.prepare(`SELECT ${PLUGIN_FIELDS} FROM ${TABLE_PLUGINS} WHERE name = ?`)
+    .bind(name)
+    .first<Record<string, unknown>>()
+  return row ? rowToRecord(row) : null
 }
 
 async function getPluginRow(db: D1Database, name: string): Promise<Record<string, unknown> | null> {
