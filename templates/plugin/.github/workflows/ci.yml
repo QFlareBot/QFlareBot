@@ -5,6 +5,7 @@ on:
     branches: [main]
     tags: ['v*']
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -15,6 +16,10 @@ concurrency:
 
 jobs:
   check:
+    strategy:
+      fail-fast: false
+      matrix:
+        framework: [stable, main]
     runs-on: ubuntu-latest
     defaults:
       run:
@@ -27,9 +32,20 @@ jobs:
           path: plugin
           persist-credentials: false
 
+      - name: 解析框架最新正式版
+        if: matrix.framework == 'stable'
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh api repos/QFlareBot/QFlareBot/releases/latest --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo '无法确定框架正式版标签' >&2; exit 1; }
+          echo "ref=refs/tags/$tag" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: QFlareBot/QFlareBot
+          ref: ${{ steps.release.outputs.ref || 'refs/heads/main' }}
           path: QFlareBot
           persist-credentials: false
 
@@ -67,49 +83,21 @@ jobs:
             npm install
           fi
 
+      # 老 SDK 可能还没有插件已做降级处理的可选字段。两版都实际构建并运行同一组测试。
       - run: npm run typecheck
+        if: matrix.framework == 'main'
 
       - name: 构建并校验声明清单与源码一致
         run: |
           npm run build
           node --input-type=module <<'EOF'
           import fs from 'node:fs'
+          import { compareDeclaredManifest } from '../QFlareBot/apps/seed/scripts/deploy-policy.mjs'
 
           const built = JSON.parse(fs.readFileSync('dist/manifest.json', 'utf8'))
           const declared = JSON.parse(fs.readFileSync('manifest.json', 'utf8'))
-
-          const stable = (v) => {
-            if (v === undefined) return 'undefined'
-            if (v === null || typeof v !== 'object') return JSON.stringify(v)
-            if (Array.isArray(v)) return '[' + v.map(stable).join(',') + ']'
-            return '{' + Object.keys(v).sort().map((k) => JSON.stringify(k) + ':' + stable(v[k])).join(',') + '}'
-          }
-
-          // 与框架自部署 compareDeclaredManifest 一致：顶层容忍框架新增的空默认值，apiVersion 向下兼容
-          const isEmptyDefault = (v) => {
-            if (v === undefined || v === false) return true
-            if (Array.isArray(v)) return v.length === 0
-            if (v !== null && typeof v === 'object') return Object.keys(v).length === 0
-            return false
-          }
-
-          const fields = []
-          const keys = [...new Set([...Object.keys(declared ?? {}), ...Object.keys(built ?? {})])].sort()
-          for (const key of keys) {
-            const a = declared?.[key]
-            const b = built?.[key]
-            if (stable(a) === stable(b)) continue
-            if (key === 'apiVersion') {
-              if (!(typeof a === 'number' && typeof b === 'number' && a < b)) {
-                console.warn(`::warning::声明清单的 apiVersion 是 ${a ?? '（没写）'}，当前构建结果是 ${b ?? '（没写）'}`)
-              }
-              continue
-            }
-            if (a === undefined && isEmptyDefault(b)) continue
-            if (b === undefined && isEmptyDefault(a)) continue
-            fields.push(key)
-          }
-
+          const { fields, warnings } = compareDeclaredManifest(declared, built)
+          for (const warning of warnings) console.warn(`::warning::${warning}`)
           if (fields.length > 0) {
             console.error(`manifest.json（声明清单）与 dist/manifest.json 以下字段不一致：${fields.join('、')}`)
             console.error('请运行 npm run sync 后提交新的 manifest.json')

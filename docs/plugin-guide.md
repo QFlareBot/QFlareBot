@@ -81,6 +81,26 @@ npm test                 # @qqbot/sdk/testing 提供 runCommand / createMockSess
 
 面板插件页的「添加插件 → 插件市场」列出[插件目录](./market.md)里的插件，勾选几个一起装：逐个预检，按依赖顺序写进清单，最后只构建一次。写好了想让别人用：见[发布插件](./publish.md)，向插件目录提一个 PR。
 
+### 在插件仓库里测兼容性
+
+按模板布局开发的老插件可以按需复制 [CI 工作流](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/.github/workflows/ci.yml) 和 [契约测试](https://github.com/QFlareBot/QFlareBot/blob/main/templates/plugin/src/compat.test.ts)，保留自己的业务测试。安装插件不要求这些文件。以上面的 `remember` 为例，把下面的用例放进 `src/index.test.ts` 就能同时检查回复和存储结果。
+
+```ts
+import { expect, it } from 'vitest'
+import { runCommand } from '@qqbot/sdk/testing'
+import plugin from './index.js'
+
+it('remember 按发消息的人保存内容', async () => {
+  const session = await runCommand(plugin, 'remember', '买牛奶')
+  expect(session.replies).toEqual(['记住了'])
+  expect(session.ctx.kv.data.get(`note:${session.userId}`)).toBe('买牛奶')
+})
+```
+
+插件仓库收到 PR、向 `main` 推送或推送 `v*` 标签时，CI 分别用框架最新正式版和 `main` 构建、比对清单并运行 `npm test`。也可以在 Actions → CI 手动触发。类型检查只用 `main`，旧 SDK 可能还没有插件已做降级处理的可选字段。
+
+契约测试用每一版的 SDK 校验声明清单，还检查 `apiVersion` 能否覆盖源码显式声明的最低版本，以及必需的 `core.tools` 和 `core.commands`。两版通过不能保证兼容所有历史版本。可选依赖要补测服务缺失时的行为，处理器里用到的 SDK 函数仍要按第 2 节核对引入版本。`runCommand` 直接调用处理器，路由、权限和真实 QQ 投递需要另测。
+
 ## 2. 规则
 
 - **框架能力从 `ctx` / `session` 获取**：插件可导入 `@qqbot/sdk` 的类型和辅助函数，不引用其他 `@qqbot/*` 框架包。`cloudflare:workers` 需在处理器内部 `import()`。
