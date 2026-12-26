@@ -51,6 +51,12 @@ export function usePluginUpdates(build: BuildState) {
     return u.version && u.version !== p.version ? `${u.version} · ${sha}` : `新提交 ${sha}（版本号未变）`
   }
 
+  function clearCheck(name: string) {
+    delete checkedLatest.value[name]
+    delete available.value[name]
+    selected.value.delete(name)
+  }
+
   /** 查一个插件；有更新返回 true。新增了 DO 类的不默认勾上；回包过期或状态已变时丢弃结果 */
   async function applyCheck(p: PluginInfo, seq: number): Promise<boolean> {
     const res = await api.checkPluginUpdate(p.name)
@@ -85,7 +91,7 @@ export function usePluginUpdates(build: BuildState) {
       push(found && u ? `${p.displayName} 有更新：${updateLabel(p, u)}` : `${p.displayName} 已是最新`, 'success')
     } catch (e) {
       if (seq !== checkSeq) return
-      delete checkedLatest.value[p.name]
+      clearCheck(p.name)
       push((e as Error).message, 'error')
     } finally {
       checking.value = ''
@@ -105,7 +111,9 @@ export function usePluginUpdates(build: BuildState) {
         try {
           if (await applyCheck(p, seq)) found += 1
         } catch (e) {
-          if (seq === checkSeq) errors.push(`${p.name}：${(e as Error).message}`)
+          if (seq !== checkSeq) return
+          clearCheck(p.name)
+          errors.push(`${p.name}：${(e as Error).message}`)
         }
       })
     } finally {
@@ -113,7 +121,8 @@ export function usePluginUpdates(build: BuildState) {
     }
     if (seq !== checkSeq) return
     if (errors.length) push(`有 ${errors.length} 个检查失败：${errors.join('；')}`, 'warning')
-    push(found ? `${found} 个插件有更新，勾选后可「暂存选中」或直接更新构建` : '全部已是最新', 'success')
+    if (found) push(`${found} 个插件有更新，勾选后可「暂存选中」或直接更新构建`, 'success')
+    else if (!errors.length && targets.every(canCheck)) push('全部已是最新', 'success')
   }
 
   function toggleSelected(name: string, on: boolean) {
@@ -142,6 +151,7 @@ export function usePluginUpdates(build: BuildState) {
       const ordered = installOrder(
         names.map((name) => ({
           name,
+          expectedName: name,
           depends: live.get(name)?.depends ?? [],
           provides: [name, ...(live.get(name)?.services ?? [])],
           source: available.value[name]!.source,
@@ -179,7 +189,7 @@ export function usePluginUpdates(build: BuildState) {
     checkSeq += 1
     updating.value = p.name
     try {
-      const res = await api.installPlugin(u.source)
+      const res = await api.installPlugin(u.source, { expectedName: p.name })
       const { text, level } = describeBuild(`${p.displayName} 已更新到 ${res.plugin.version}`, res.build)
       push('buildUuid' in res.build ? `${text}，上线后版本号会变化` : text, level)
       if (res.warnings?.length) push(`提醒：${res.warnings.join('；')}`, 'warning')

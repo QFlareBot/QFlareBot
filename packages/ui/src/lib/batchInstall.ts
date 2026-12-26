@@ -7,13 +7,15 @@ import { ApiError, DEPENDENCIES_MISSING } from '../api/client.js'
 
 export interface BatchEntry {
   name: string
+  /** 更新已有插件时指定；普通安装沿用来源声明的名字 */
+  expectedName?: string
   /** git:owner/repo@sha[#子目录] */
   source: string
 }
 
 /** 用到的那两个管理 API；面板里直接传 api，测试里传假的 */
 export interface BatchApi {
-  installPlugin(source: string, opts: { build: false }): Promise<{ warnings?: string[] }>
+  installPlugin(source: string, opts: { build: false; expectedName?: string }): Promise<{ warnings?: string[] }>
   triggerBuild(): Promise<unknown>
 }
 
@@ -57,7 +59,10 @@ export async function writeBatch(
     let progressed = false
     for (const entry of pending) {
       try {
-        const res = await api.installPlugin(entry.source, { build: false })
+        const res = await api.installPlugin(entry.source, {
+          build: false,
+          ...(entry.expectedName !== undefined ? { expectedName: entry.expectedName } : {}),
+        })
         done.push(entry.name)
         progressed = true
         for (const w of res.warnings ?? []) warnings.push(`${entry.name}：${w}`)

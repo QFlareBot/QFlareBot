@@ -26,6 +26,17 @@ function buildToInstallState(build: BuildRecord): { status: InstallRecord['statu
   return { status: 'building', cfStatus: build.status ?? null }
 }
 
+/** 合并构建从触发时算超时，不能从每项暂存时起算。旧账本缺 build 行时取同 UUID 最新的一行（查询按 ts 倒序）。 */
+function oneRowPerBuild(rows: readonly InstallRecord[]): InstallRecord[] {
+  const builds = new Map<string, InstallRecord>()
+  for (const row of rows) {
+    if (!row.buildUuid) continue
+    const current = builds.get(row.buildUuid)
+    if (!current || (current.action !== 'build' && row.action === 'build')) builds.set(row.buildUuid, row)
+  }
+  return rows.filter((row) => !row.buildUuid || builds.get(row.buildUuid) === row)
+}
+
 /**
  * 把账本里还在进行中的记录与 Cloudflare 的构建状态对齐，并收敛卡死的记录。
  *
@@ -70,14 +81,12 @@ async function syncBuildLedger(
     }
   }
 
+  const groups = oneRowPerBuild(rows)
   if (byUuid) {
     const succeededUuids = new Set<string>()
     // 按 build_uuid 去重：这次构建并进来的安装、升级、卸载与构建本身共用一个 uuid，一条 UPDATE 就全改了。
-    // 以前逐行各发一次、内存里其余行还是旧状态，于是每行都再发一次——批量装 10 个插件时每次状态变化写一百来行
-    const seen = new Set<string>()
-    for (const row of rows) {
-      if (!row.buildUuid || !inFlight(row) || seen.has(row.buildUuid)) continue
-      seen.add(row.buildUuid)
+    for (const row of groups) {
+      if (!row.buildUuid || !inFlight(row)) continue
       const build = byUuid.get(row.buildUuid)
       if (!build) continue
       const { status: next, cfStatus } = buildToInstallState(build)
@@ -100,7 +109,7 @@ async function syncBuildLedger(
     }
     // 构建列表里找不到的 in-flight 记录：超过 30 分钟仍不出现即收敛（同一个 uuid 只改一次，patchBuildRows 把同伴一起改成终态）
     const NOT_FOUND_MS = 30 * 60 * 1000
-    for (const row of rows) {
+    for (const row of groups) {
       if (!row.buildUuid || !inFlight(row)) continue
       if (!byUuid.has(row.buildUuid) && Date.now() - row.ts > NOT_FOUND_MS) {
         const message =
@@ -116,7 +125,7 @@ async function syncBuildLedger(
     }
   }
 
-  await settleStaleRecords(db, rows)
+  await settleStaleRecords(db, rows, groups)
   return syncError
 }
 
@@ -171,11 +180,11 @@ async function patchBuildRows(
 }
 
 /** 卡死收敛：超过 24h 仍是非终态的记录按失败处理，避免账本永远"构建中"或"待构建"。纯 D1，不联网 */
-async function settleStaleRecords(db: D1Database, rows: InstallRecord[]): Promise<void> {
+async function settleStaleRecords(db: D1Database, rows: InstallRecord[], groups = oneRowPerBuild(rows)): Promise<void> {
   const STALE_MS = 24 * 60 * 60 * 1000
   const buildingStaleMessage = '构建状态超过 24h 未同步，已按失败处理（实际结果未知）'
   const stagedStaleMessage = '暂存超过 24h 未触发构建，可点重新构建或撤销'
-  for (const row of rows) {
+  for (const row of groups) {
     if (!inFlight(row) || Date.now() - row.ts <= STALE_MS) continue
     if (row.buildUuid) {
       await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', error: buildingStaleMessage })

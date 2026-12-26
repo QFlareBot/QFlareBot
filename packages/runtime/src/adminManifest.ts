@@ -55,6 +55,7 @@ export { listManagedPlugins } from './managedPlugins.js'
  * POST /admin/manifest/plugins  { source: "git:owner/repo@sha[#subdir]" | "owner/repo" | "https://github.com/..." }
  *
  * 可选参数，不传就是原来的行为：
+ * - `expectedName`：按指定提交更新时校验插件名，避免把上游改名当成另一个插件安装
  * - `dryRun: true`：只预检，不写 D1、不记账本、不构建；返回清单摘要、警告与 DO 提示，面板据此让人确认
  * - `batchPreview: true`：仅在 dryRun 时有效，返回 missingDependencies 供面板与同批实际提供的服务匹配
  * - `build: false`：只写 D1 不触发构建。批量更新时逐个写进去，最后调一次 `POST /admin/builds`
@@ -70,7 +71,14 @@ export async function installManifestPlugin(
   const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无法安装插件', 503)
 
-  const body = await readJson<{ source?: string; acknowledgeDurableObjects?: boolean; build?: boolean; dryRun?: boolean; batchPreview?: boolean }>(request)
+  const body = await readJson<{
+    source?: string
+    expectedName?: string
+    acknowledgeDurableObjects?: boolean
+    build?: boolean
+    dryRun?: boolean
+    batchPreview?: boolean
+  }>(request)
   if (auth && !auth.admin && !hasAnyScope(auth.apiToken, ['plugins:write']) && body?.dryRun !== true) {
     return insufficientScopeResponse(
       ['plugins:write'],
@@ -80,20 +88,24 @@ export async function installManifestPlugin(
 
   const rawSource = body?.source?.trim()
   if (!rawSource) return error('需要 source，例如 git:owner/repo@a1b2c3d4e5 或 owner/repo', 400)
+  const expectedName = body?.expectedName
+  if (expectedName !== undefined && (typeof expectedName !== 'string' || !expectedName.trim())) {
+    return error('expectedName 需为非空插件名', 400)
+  }
 
   const resolved = await resolveInstallSource(rawSource, deps.options.fetchImpl)
   if (!resolved.ok) return error(resolved.error, resolved.status)
   const source = resolved.source
 
   if (body?.dryRun === true) {
-    const preview = await previewInstall(source, scope, deps, body.batchPreview === true)
+    const preview = await previewInstall(source, scope, deps, body.batchPreview === true, expectedName)
     if (!preview.ok) return error(preview.error, preview.status, preview.code)
     if (resolved.notice) preview.preview.warnings.push(resolved.notice)
     return json({ ok: true, dryRun: true, ...preview.preview })
   }
 
   // acknowledgeDurableObjects 已废弃：照旧把它读进来（老面板会传），但不再影响任何判断
-  const out = await installFromSource(source, scope, deps)
+  const out = await installFromSource(source, scope, deps, expectedName)
   if (!out.ok) return error(out.error, out.status, out.code)
   if (resolved.notice) out.warnings.push(resolved.notice)
 
@@ -125,15 +137,28 @@ type InstallOutcome =
     }
   | Failure
 
+function pluginNameMismatch(expected: string | undefined, actual: string): Failure | null {
+  if (expected === undefined || expected === actual) return null
+  return {
+    ok: false,
+    status: 409,
+    code: 'plugin_name_mismatch',
+    error: `插件名不一致：预期 ${expected}，上游清单声明的是 ${actual}。无法直接更新，请先确认插件改名及数据迁移方式。`,
+  }
+}
+
 /** dryRun：跑完全部校验，但什么都不写 */
 async function previewInstall(
   source: string,
   scope: RequestScope,
   deps: AdminDeps,
   batchPreview: boolean,
+  expectedName?: string,
 ): Promise<{ ok: true; preview: Record<string, unknown> & { warnings: string[] } } | Failure> {
   const inspected = await inspectSource(source, scope, deps)
   if (!inspected.ok) return inspected
+  const mismatch = pluginNameMismatch(expectedName, inspected.entry.name)
+  if (mismatch) return mismatch
   const blocked = blockingProblem(inspected, deps)
   if (blocked && !(batchPreview && blocked.missingDependencies)) return blocked
   const { entry, existing, declared, doNotice } = inspected
@@ -160,10 +185,11 @@ async function installFromSource(
   source: string,
   scope: RequestScope,
   deps: AdminDeps,
+  expectedName?: string,
 ): Promise<InstallOutcome> {
   const inspected = await inspectSource(source, scope, deps)
   if (!inspected.ok) return inspected
-  const blocked = blockingProblem(inspected, deps)
+  const blocked = pluginNameMismatch(expectedName, inspected.entry.name) ?? blockingProblem(inspected, deps)
   if (blocked) return blocked
 
   const db = scope.env.DB!
@@ -477,6 +503,8 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
     const fetched = await fetchDeclaredManifest({ ...git, sha: latestSha }, deps.options.fetchImpl)
     if (fetched.ok) {
       const declared = fetched.manifest
+      const mismatch = pluginNameMismatch(name, declared.name)
+      if (mismatch) return error(mismatch.error, mismatch.status, mismatch.code)
       latestVersion = declared.version
       const records = await listManifestPluginRecords(db)
       const previous = previousManifest(name, records, deps.registry)
@@ -517,7 +545,7 @@ export async function updatePlugin(name: string, scope: RequestScope, deps: Admi
   if (sameCommit(latestSha, git.sha)) return json({ ok: true, name, upToDate: true, current: existing.source })
 
   const latestSource = gitSourceAt(git, latestSha)
-  const outcome = await installFromSource(latestSource, scope, deps)
+  const outcome = await installFromSource(latestSource, scope, deps, name)
   if (!outcome.ok) return error(outcome.error, outcome.status, outcome.code)
 
   // 就地触发构建：换钉子之后不构建，新版永远不会上线

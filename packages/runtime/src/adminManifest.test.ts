@@ -835,6 +835,29 @@ describe('构建状态同步的真实形状', () => {
     const { builds } = (await res.json()) as { builds: Array<{ status: string }> }
     expect(builds[0]).toMatchObject({ status: 'building' })
   })
+
+  it.each([
+    { minutes: 31, running: false },
+    { minutes: 24 * 60 + 1, running: true },
+  ])('暂存 $minutes 分钟后触发构建：超时从触发时算，后续仍能同步成功', async ({ minutes, running }) => {
+    const builds: Array<Record<string, unknown>> = running ? [{ build_uuid: 'build-9', status: 'running' }] : []
+    const fetchImpl = createFetchMock({}, builds)
+    const runtime = createRuntime({ plugins: [], fetchImpl })
+    const env = createEnv({
+      DB: createManifestD1(),
+      CF_ACCOUNT_ID: 'acc',
+      CF_BUILDS_TOKEN: 'tok',
+      CF_WORKER_TAG: 'tag',
+      CF_TRIGGER_UUID: 'trig-1',
+    })
+    const db = env.DB!
+    await insertInstall(db, { action: 'install', name: 'hello', source: HELLO, manifestHash: 'h', status: 'pending' }, Date.now() - minutes * 60_000)
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext())
+    expect((await call('/admin/builds', { method: 'POST', headers: jsonHeaders })).status).toBe(200)
+    expect((await ledger(call)).map((r) => r.status)).toEqual(['building', 'building'])
+    builds[0] = { build_uuid: 'build-9', status: 'stopped', build_outcome: 'success' }
+    expect((await ledger(call)).map((r) => r.status)).toEqual(['ok', 'ok'])
+  })
 })
 
 describe('插件检查更新与一键更新', () => {
@@ -846,11 +869,11 @@ describe('插件检查更新与一键更新', () => {
       ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
     })
 
-  function setupWithNewVersion() {
+  function setupWithNewVersion(name = 'hello') {
     const fetchImpl = createFetchMock({
       'raw.githubusercontent.com/me/qqbot-plugin-hello/a1b2c3d4e5/manifest.json': declaredManifest(),
       'raw.githubusercontent.com/me/qqbot-plugin-hello/f6a7b8c9d0/manifest.json': declaredManifest({ version: '2.0.0' }),
-      [`raw.githubusercontent.com/me/qqbot-plugin-hello/${NEW_SHA}/manifest.json`]: declaredManifest({ version: '2.0.0' }),
+      [`raw.githubusercontent.com/me/qqbot-plugin-hello/${NEW_SHA}/manifest.json`]: declaredManifest({ name, version: '2.0.0' }),
     })
     const runtime = createRuntime({ plugins: [], fetchImpl })
     const env = createEnv({
@@ -885,6 +908,25 @@ describe('插件检查更新与一键更新', () => {
     const data = (await res.json()) as { upToDate: boolean; latestVersion: string | null }
     expect(data.upToDate).toBe(true)
     expect(data.latestVersion).toBeNull()
+  })
+
+  it('上游改名时拒绝检查更新、一键更新和指定原名的安装，保留旧清单且不触发构建', async () => {
+    const { call } = setupWithNewVersion('renamed')
+    await install(call, { source: HELLO, build: false })
+    const source = `git:me/qqbot-plugin-hello@${NEW_SHA}`
+    for (const res of [
+      await post(call, '/admin/manifest/plugins/hello/check-update'),
+      await post(call, '/admin/manifest/plugins/hello/update'),
+      await post(call, '/admin/manifest/plugins', { source, expectedName: 'hello', dryRun: true }),
+      await post(call, '/admin/manifest/plugins', { source, expectedName: 'hello', build: false }),
+    ]) {
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ code: 'plugin_name_mismatch' })
+    }
+    expect((await managed(call)).plugins).toMatchObject([{ name: 'hello', version: '1.0.0' }])
+    expect(await ledger(call)).toMatchObject([{ action: 'install', status: 'pending' }])
+    // 老脚本和普通安装仍然可以按新名字安装。
+    expect((await install(call, { source, build: false })).data.plugin.name).toBe('renamed')
   })
 
   it('update：换钉子到最新 commit、写 upgrade 账本并自动触发构建', async () => {

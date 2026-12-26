@@ -114,7 +114,7 @@ describe('usePluginUpdates', () => {
 
     // 单个更新新增 DO 的插件：直接调用 installPlugin，不再拦截或跳转
     await updates.updateOne(game)
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`)
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`, { expectedName: 'game' })
     expect(updates.available.value['game']).toBeUndefined()
     expect(updates.selected.value.has('game')).toBe(false)
     expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('Durable Object'), 'warning')
@@ -126,8 +126,8 @@ describe('usePluginUpdates', () => {
 
     await updates.updateSelected()
     expect(installSpy).toHaveBeenCalledTimes(2)
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`, { build: false })
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false })
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-game@${gameSha}`, { build: false, expectedName: 'game' })
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false, expectedName: 'hello' })
     expect(triggerSpy).toHaveBeenCalledTimes(1)
     expect(updates.available.value).toEqual({})
     expect(updates.selectedCount.value).toBe(0)
@@ -169,12 +169,30 @@ describe('usePluginUpdates', () => {
     const triggerSpy = vi.spyOn(api, 'triggerBuild').mockResolvedValue({ ok: true, buildUuid: 'b', branch: 'main', hash: 'h', install: {} as never })
 
     await updates.stageSelected()
-    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false })
+    expect(installSpy).toHaveBeenCalledWith(`git:me/qqbot-plugin-hello@${helloSha}`, { build: false, expectedName: 'hello' })
     expect(triggerSpy).not.toHaveBeenCalled()
     expect(updates.available.value).toEqual({})
     expect(updates.selectedCount.value).toBe(0)
     expect(build.refreshAll).toHaveBeenCalled()
     expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('已暂存 1 个插件更新到待构建清单'), 'success')
+  })
+
+  it('检查失败时清掉过期的勾选，不再同时提示全部已是最新', async () => {
+    const hello = plugin('hello')
+    pluginsRef.value = [hello]
+    vi.spyOn(api, 'checkPluginUpdate').mockResolvedValueOnce({
+      ok: true, name: 'hello', current: 'git:me/hello@a1b2c3d4', latestSha: 'abcdef12', latestVersion: '1.1.0',
+      upToDate: false, latestSource: 'git:me/hello@abcdef12', newPermissions: [], newDurableObjects: [],
+    }).mockRejectedValue(new Error('插件名不一致'))
+    const updates = usePluginUpdates(mockBuild())
+    await updates.checkOne(hello)
+    expect(updates.selectedCount.value).toBe(1)
+    pushSpy.mockClear()
+    await updates.checkAll()
+    expect(updates.selectedCount.value).toBe(0)
+    expect(updates.available.value.hello).toBeUndefined()
+    expect(pushSpy).toHaveBeenCalledTimes(1)
+    expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('插件名不一致'), 'warning')
   })
 
   it('单个更新与批量更新互斥，不会并发重叠写入', async () => {
