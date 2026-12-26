@@ -17,8 +17,11 @@ const utf8Bytes = (text: string) => new TextEncoder().encode(text).length
 const hasLoneSurrogate = (text: string) =>
   /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(text)
 
-function makeService(snapshot: CommandCatalogSnapshot): CoreCommandsService {
-  return { contractVersion: COMMAND_CATALOG_CONTRACT_VERSION, list: () => snapshot }
+function makeService(snapshot: CommandCatalogSnapshot, hidden: CommandCatalogEntry[] = []): CoreCommandsService {
+  return {
+    contractVersion: COMMAND_CATALOG_CONTRACT_VERSION,
+    list: (opts) => opts?.includeUnpermitted ? { ...snapshot, commands: [...snapshot.commands, ...hidden] } : snapshot,
+  }
 }
 
 function buildSnapshot(plugins: PluginCommandCatalog[], prefixes: string[] = ['/']): CommandCatalogSnapshot {
@@ -46,12 +49,12 @@ function cmd(
 async function runHelp(
   snapshot: CommandCatalogSnapshot,
   query = '',
-  opts: { command?: string; scene?: 'group' | 'c2c' | 'guild' | 'guild_dm' } = {},
+  opts: { command?: string; scene?: 'group' | 'c2c' | 'guild' | 'guild_dm'; hidden?: CommandCatalogEntry[] } = {},
 ): Promise<string> {
   const scene = opts.scene ?? 'group'
   const session = await runCommand(help, opts.command ?? 'helps', query, {
     session: { scene, targetId: scene === 'guild' || scene === 'guild_dm' ? 'CH1' : 'T1' },
-    ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snapshot) } },
+    ctx: { services: { [CORE_COMMANDS_SERVICE]: makeService(snapshot, opts.hidden) } },
   })
   const reply: OutgoingMessage | undefined = session.replies[0]
   if (scene === 'guild' || scene === 'guild_dm') {
@@ -315,6 +318,36 @@ describe('help 内置插件', () => {
     }
     for (const alias of aliases) expect(await runHelp(snapshot, alias)).toContain('所属插件：第2页')
     expect(await runHelp(snapshot, '第2页')).toContain('**第2页**（other）')
+  })
+
+  it('翻页和返回首页都避开其他插件的 helps 子命令，详情沿用已命中的展示名', async () => {
+    const snapshot = buildSnapshot([{
+      plugin: 'qqadmin', displayName: 'QQ群管',
+      commands: Array.from({ length: 8 }, (_, i) => cmd('qqadmin', 'QQ群管', `群管${i}`, { description: '管'.repeat(60) })),
+    }, {
+      plugin: 'other', displayName: '其他',
+      commands: [cmd('other', '其他', 'helps 第2页', { aliases: ['2', 'HELPS  1', 'helps QQ群管 2', 'helps /群管 2'] })],
+    }], ['/', 'q'])
+    expect(await runHelp(snapshot)).toContain('发送 `/helps 第02页` 查看下一页')
+    expect(await runHelp(snapshot, '第02页')).toContain('发送 `/helps 第1页` 返回首页')
+    expect(await runHelp(snapshot, '2')).toContain('所属插件：其他')
+    const hidden = [cmd('admin', '管理', 'helps 第02页', { permitted: false, description: '管理员专用' })]
+    const member = await runHelp(snapshot, '', { hidden })
+    expect(member).toContain('发送 `/helps 第002页` 查看下一页')
+    expect(member).not.toContain('管理员专用')
+    for (const term of ['QQ群管', '/群管']) {
+      expect(await runHelp(snapshot, term)).toContain(`发送 \`/helps ${term} 第2页\` 查看下一页`)
+      expect(await runHelp(snapshot, `${term} 第2页`)).toContain(`发送 \`/helps ${term} 1\` 返回首页`)
+    }
+  })
+
+  it('更短的子命令会截走整段参数时只显示页码，越界时也不提示误触发的指令', async () => {
+    const snapshot = buildSnapshot([{
+      plugin: 'pics', displayName: '图库',
+      commands: [cmd('pics', '图库', 'helps 编辑'), ...Array.from({ length: 6 }, (_, i) => cmd('pics', '图库', `编辑 图片${i}`))],
+    }])
+    expect(await runHelp(snapshot, '编辑 图片', { command: '指令' })).toContain('（第 1/2 页）')
+    expect(await runHelp(snapshot, '编辑 图片 第3页', { command: '指令' })).toBe('页码 3 超出范围（共 2 页）。')
   })
 
   it('数字页不存在时保留完整短语的拼写建议，有该页时优先翻页', async () => {

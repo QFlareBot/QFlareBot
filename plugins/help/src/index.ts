@@ -138,7 +138,8 @@ export default definePlugin({
       description: '查看当前可用指令列表或指令详情',
       usage: '/helps [插件名、指令名或关键词] [页码]',
       handler({ session, ctx, argText }) {
-        const catalog = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list()
+        const service = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE)
+        const catalog = service.list()
         // 保留首选前缀，解析时按最长匹配。消息开头的空白会被运行时去掉。
         const prefixes = catalog.prefixes.filter((p) => p === p.trimStart())
         const prefix = prefixes[0] ?? ''
@@ -146,10 +147,22 @@ export default definePlugin({
         const command = (text: string) => withPrefix(text, prefixes, prefix)
         const helps = (args = '') => command(args ? `helps ${args}` : 'helps')
         // 只有分页才需要检查重名。预估页脚和实际输出共用同一份集合。
-        let taken: Set<string> | undefined
-        const pageCmd = (page: number, term = '') => {
-          taken ??= pageNames(catalog.commands, catalog.plugins)
-          return helps(pageQuery(term, page, taken))
+        let names: ReturnType<typeof pageNames> | undefined
+        const pageCmd = (page: number, term = '', innerPrefix?: string) => {
+          // 无权使用的子命令也参与最长匹配。只用于避让，不加入展示目录。
+          names ??= pageNames(service.list({ includeUnpermitted: true }).commands, innerPrefix ? [] : catalog.plugins)
+          const start = term ? `${term} ` : ''
+          // 每次换一个不同的页码写法，同时避开帮助参数和分派器优先匹配的完整子命令。
+          for (let i = 0; i <= names.taken.size; i++) {
+            const text = start + (i ? `第${'0'.repeat(i - 1)}${page}页` : page)
+            const args = innerPrefix === undefined ? text : withPrefix(text, prefixes, innerPrefix)
+            const full = commandKey(`helps ${args}`)
+            if (names.taken.has(commandKey(text)) || names.taken.has(full)) continue
+            if (innerPrefix === undefined && stripLeadingPrefix(args, prefixes).queryPrefix) return ''
+            if (names.children.some((name) => full.startsWith(name + ' '))) return ''
+            return helps(args)
+          }
+          return ''
         }
         // 群聊、单聊的原生 markdown 对所有机器人开放；频道与频道私聊需单独开通，统一发纯文本
         const md = session.scene === 'group' || session.scene === 'c2c'
@@ -178,14 +191,7 @@ export default definePlugin({
           const phrase = searchCommands(catalog.commands, normalized)
           if (phrase.hasKeywords || (!paged.explicit && phrase.hits.length)) search = phrase
         }
-        return renderSearch(search, {
-          ...opts,
-          pageCmd(p) {
-            // 与「关键词 + 页码」重名的指令一定在搜索结果里。
-            const args = pageQuery(search.term, p, pageNames(search.hits, plugins))
-            return helps(withPrefix(args, prefixes, queryPrefix))
-          },
-        })
+        return renderSearch(search, { ...opts, pageCmd: (p) => pageCmd(p, search.term, queryPrefix) })
       },
     },
   },
@@ -212,24 +218,20 @@ function withPrefix(text: string, prefixes: readonly string[], prefix: string) {
 
 function pageNames(commands: readonly CommandCatalogEntry[], plugins: readonly PluginCommandCatalog[]) {
   const taken = new Set<string>()
+  const children: string[] = []
   for (const cmd of commands) {
-    taken.add(commandKey(cmd.name))
-    for (const alias of cmd.aliases) taken.add(commandKey(alias))
+    for (const name of [cmd.name, ...cmd.aliases]) {
+      const key = commandKey(name)
+      if (key.startsWith('helps ')) children.push(key)
+      else if (cmd.permitted === false) continue
+      taken.add(key)
+    }
   }
   for (const plugin of plugins) {
     taken.add(commandKey(plugin.plugin))
     taken.add(commandKey(plugin.displayName))
   }
-  return taken
-}
-
-function pageQuery(term: string, page: number, taken: Set<string>) {
-  const start = term ? `${term} ` : ''
-  const key = start.toLowerCase()
-  if (!taken.has(key + page)) return start + page
-  let digits = String(page)
-  while (taken.has(`${key}第${digits}页`)) digits = '0' + digits
-  return `${start}第${digits}页`
+  return { taken, children }
 }
 
 function findPlugin(
@@ -475,6 +477,7 @@ interface PageNavOpts extends HelpOptions {
 
 function buildPageNav(page: number, total: number, opts: PageNavOpts): string {
   const target = opts.pageCmd(page < total ? page + 1 : 1)
+  if (!target) return `（第 ${page}/${total} 页）`
   const action = page < total ? '查看下一页' : '返回首页'
   const nav = `（第 ${page}/${total} 页，发送 ${fmtCode(target, opts.md)} ${action}）`
   return opts.footerExtra ? `${nav}\n${opts.footerExtra}` : nav
@@ -568,9 +571,10 @@ function renderPage(
 ): OutgoingMessage {
   if (page < 1 || page > total) {
     if (total <= 1) return renderNotFound(opts)
-    const full = `页码 ${page} 超出范围（共 ${total} 页），发送 ${fmtCode(opts.pageCmd(1), opts.md)} 查看首页。`
+    const target = opts.pageCmd(1)
+    const full = `页码 ${page} 超出范围（共 ${total} 页），发送 ${fmtCode(target, opts.md)} 查看首页。`
     const short = `页码 ${page} 超出范围（共 ${total} 页）。`
-    return reply(byteLength(full) <= MAX_MESSAGE_BYTES ? full : short, opts.md)
+    return reply(target && byteLength(full) <= MAX_MESSAGE_BYTES ? full : short, opts.md)
   }
   if (total === 1) return reply(bodyFor(MAX_MESSAGE_BYTES), opts.md)
   const nav = buildPageNav(page, total, opts)
@@ -646,12 +650,11 @@ function renderPluginDetail(
   const rawDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
   const desc = rawDesc ? fitText(rawDesc, 360, (s) => fmtText(s, md)) : ''
   const firstHeader = [heading, desc].filter(Boolean).join('\n')
-  const pluginId = singleLine(plugin.plugin)
   const pageOpts = {
     firstHeader,
     contHeader,
     ...opts,
-    pageCmd: (p: number) => opts.pageCmd(p, pluginId),
+    pageCmd: (p: number) => opts.pageCmd(p, singleLine(query)),
   }
 
   const maxHeaderBytes = Math.max(byteLength(firstHeader), byteLength(contHeader))
