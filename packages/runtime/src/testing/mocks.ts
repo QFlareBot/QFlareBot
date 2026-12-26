@@ -165,7 +165,7 @@ export function createExecutionContext(): ExecutionContext & { flush(): Promise<
 
 /** rt_manifest_plugins 最初的五列；后加的列由 manifestStore 的迁移补上 */
 const LEGACY_PLUGIN_COLUMNS = ['name', 'version', 'source', 'added_at', 'updated_at']
-const ADDED_PLUGIN_COLUMNS = ['manifest', 'build_error']
+const ADDED_PLUGIN_COLUMNS = ['manifest', 'build_error', 'build_error_at']
 
 /**
  * 清单存储（manifestStore.ts）专用的极简假 D1：rt_manifest_plugins、rt_installs、rt_pending_cleanups
@@ -230,19 +230,31 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
             source,
             manifest,
             build_error: null,
+            build_error_at: null,
             added_at: (prev?.added_at as number) ?? added_at,
             updated_at,
           })
           return { meta: { changes: 1 } }
         }
-        if (sql.startsWith('UPDATE rt_manifest_plugins SET build_error = ? WHERE name = ? AND source = ?')) {
-          const [message, name, source] = params as [string, string, string]
+        if (sql.startsWith('UPDATE rt_manifest_plugins SET build_error_at = ?')) {
+          for (const row of plugins.values()) {
+            if (row.build_error != null && row.build_error_at == null) row.build_error_at = params[0]
+          }
+          return { meta: { changes: 1 } }
+        }
+        if (sql.startsWith('UPDATE rt_manifest_plugins SET build_error = ?')) {
+          const [message, at, name, source] = params as [string, number, string, string]
           const row = plugins.get(name)
-          if (row && row.source === source) row.build_error = message
-          return { meta: { changes: row && row.source === source ? 1 : 0 } }
+          if (!row || row.source !== source) return { meta: { changes: 0 } }
+          row.build_error = message
+          row.build_error_at = at
+          return { meta: { changes: 1 } }
         }
         if (sql.startsWith('UPDATE rt_manifest_plugins SET build_error = NULL')) {
-          for (const row of plugins.values()) row.build_error = null
+          for (const row of plugins.values()) {
+            if (row.build_error_at == null || Number(row.build_error_at) >= Number(params[0])) continue
+            row.build_error = row.build_error_at = null
+          }
           return { meta: { changes: 1 } }
         }
         if (sql.startsWith('INSERT OR REPLACE INTO rt_pending_cleanups')) {

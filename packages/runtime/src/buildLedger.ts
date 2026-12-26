@@ -118,8 +118,6 @@ async function syncBuildLedger(
         await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', cfStatus: 'not_found', error: BUILD_NOT_FOUND }, cutoff)
       }
     }
-    // 只在成功的构建是最新的（没有更新或同期的失败/进行中构建，也没有后续尚未构建的 pending 改动）时清空构建错误：
-    // 否则较早的一次构建延迟完成会把后来失败构建刚回报的 build_error 误擦掉。
     if (succeededUuids.size > 0) {
       await clearStaleBuildErrors(db, rows, succeededUuids).catch(() => {})
     }
@@ -152,7 +150,7 @@ async function clearStaleBuildErrors(
       ((r.ts >= maxSucceededTs && (r.status === 'failed' || r.status === 'building')) ||
         (r.ts > maxSucceededTs && r.status === 'pending')),
   )
-  if (!superseded) await clearPluginBuildErrors(db)
+  if (!superseded) await clearPluginBuildErrors(db, maxSucceededTs)
 }
 
 export function inFlight(row: InstallRecord): boolean {

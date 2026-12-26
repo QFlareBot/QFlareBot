@@ -278,9 +278,10 @@ describe('声明清单与构建错误', () => {
     await setPluginBuildError(d1, 'echo', 'git:me/echo@a1b2c3d4', '旧版本的错误')
     expect((await listManifestPluginRecords(d1))[0]!.buildError).toBeNull()
 
-    await setPluginBuildError(d1, 'echo', 'git:me/echo@b2c3d4e5', '新版本的错误')
+    await setPluginBuildError(d1, 'echo', 'git:me/echo@b2c3d4e5', '新版本的错误', 20)
+    await clearPluginBuildErrors(d1, 20)
     expect((await listManifestPluginRecords(d1))[0]!.buildError).toBe('新版本的错误')
-    await clearPluginBuildErrors(d1)
+    await clearPluginBuildErrors(d1, 21)
     expect((await listManifestPluginRecords(d1))[0]!.buildError).toBeNull()
   })
 
@@ -293,17 +294,27 @@ describe('声明清单与构建错误', () => {
 })
 
 describe('老库迁移', () => {
-  it('加列之前建的表：自动补上 manifest 与 build_error，老数据照常读写', async () => {
+  it('加列之前建的表：自动补上清单与构建错误字段，老数据照常读写', async () => {
     const legacy = createManifestD1({ legacy: true })
     resetManifestSchema()
     legacy.plugins.set('old', { name: 'old', version: '0.1.0', source: 'git:me/old@a1b2c3d4', added_at: 1, updated_at: 1 })
 
     const [rec] = await listManifestPluginRecords(legacy)
-    expect(legacy.alters).toEqual(['manifest', 'build_error'])
+    expect(legacy.alters).toEqual(['manifest', 'build_error', 'build_error_at'])
     expect(rec).toMatchObject({ name: 'old', manifest: null, buildError: null })
 
     await upsertManifestPlugin(legacy, { name: 'new', version: '1.0.0', source: 'git:me/new@b2c3d4e5' })
     expect((await listManifestPlugins(legacy)).map((p) => p.name)).toEqual(['new', 'old'])
+  })
+
+  it('保留没有发生时间的旧错误，直到迁移后新触发的构建成功', async () => {
+    const db = createManifestD1()
+    db.pluginColumns.delete('build_error_at')
+    db.plugins.set('old', { name: 'old', version: '1', source: 'git:me/old@a1b2c3d4', build_error: '旧错误' })
+    await clearPluginBuildErrors(db, Date.now())
+    expect((await listManifestPluginRecords(db))[0]!.buildError).toBe('旧错误')
+    await clearPluginBuildErrors(db, Date.now() + 1)
+    expect((await listManifestPluginRecords(db))[0]!.buildError).toBeNull()
   })
 
   it('列已经在了就不再 ALTER；并发补同一列撞 duplicate column 不算失败', async () => {

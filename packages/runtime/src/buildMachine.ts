@@ -167,7 +167,9 @@ export async function handleBuildReport(request: Request, scope: RequestScope, a
     .map((f) => ({ name: f.name, source: f.source, error: clipText(f.error) }))
   const overall = typeof body.error === 'string' && body.error.trim() ? clipText(body.error) : null
 
-  for (const f of failures) await setPluginBuildError(db, f.name, f.source, f.error)
+  const trigger = buildUuid && failures.length ? await getTriggeredBuild(db, buildUuid) : null
+  const errorAt = trigger?.ts ?? Date.now()
+  for (const f of failures) await setPluginBuildError(db, f.name, f.source, f.error, errorAt)
 
   const summary =
     failures.length > 0

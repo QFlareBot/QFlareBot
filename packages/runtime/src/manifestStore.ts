@@ -72,6 +72,8 @@ const ADDED_PLUGIN_COLUMNS: ReadonlyArray<readonly [name: string, type: string]>
   ['manifest', 'TEXT'],
   /** 构建机回报的构建错误，只对当前 source 有效：换 source 即清空 */
   ['build_error', 'TEXT'],
+  /** 构建触发时间。推送构建和旧构建机可能没有账本记录，此时用回报时间。 */
+  ['build_error_at', 'INTEGER'],
 ]
 
 async function migratePluginColumns(db: D1Database): Promise<void> {
@@ -85,6 +87,13 @@ async function migratePluginColumns(db: D1Database): Promise<void> {
       // 两个 isolate 同时冷启动会一起补同一列，后到的那个撞 duplicate column——列已经在了，不算失败
       if (!/duplicate column/i.test(err instanceof Error ? err.message : String(err))) throw err
     }
+  }
+  // 旧错误无法判断先后，保留到迁移后触发的构建成功。
+  if (have.has('build_error') && !have.has('build_error_at')) {
+    await db
+      .prepare(`UPDATE ${TABLE_PLUGINS} SET build_error_at = ? WHERE build_error IS NOT NULL AND build_error_at IS NULL`)
+      .bind(Date.now())
+      .run()
   }
 }
 
@@ -380,19 +389,22 @@ export async function deleteManifestPlugin(db: D1Database, name: string): Promis
   await db.prepare(`DELETE FROM ${TABLE_PLUGINS} WHERE name = ?`).bind(name).run()
 }
 
-/** 记下构建机回报的构建错误。只在 D1 里还是报告里那个 source 时才记——用户可能已经换了版本 */
-export async function setPluginBuildError(db: D1Database, name: string, source: string, message: string): Promise<void> {
+/** 同一 source 仍展示最近一次收到的报告。时间只用于判断后续成功能否清错。 */
+export async function setPluginBuildError(db: D1Database, name: string, source: string, message: string, at = Date.now()): Promise<void> {
   await ensureSchema(db)
-  await db.prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = ? WHERE name = ? AND source = ?`).bind(message, name, source).run()
+  await db
+    .prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = ?, build_error_at = ? WHERE name = ? AND source = ?`)
+    .bind(message, at, name, source)
+    .run()
 }
 
-/**
- * 有一次构建成功了，就把所有构建错误清掉：构建机每次都拉完整清单，成功意味着当时清单里的每个插件都编过了；
- * 之后才改过的条目在 upsert 时本来就清了。
- */
-export async function clearPluginBuildErrors(db: D1Database): Promise<void> {
+/** 构建机每次拉完整清单，成功只能清掉在它触发前就存在的错误。 */
+export async function clearPluginBuildErrors(db: D1Database, before: number): Promise<void> {
   await ensureSchema(db)
-  await db.prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = NULL WHERE build_error IS NOT NULL`).run()
+  await db
+    .prepare(`UPDATE ${TABLE_PLUGINS} SET build_error = NULL, build_error_at = NULL WHERE build_error_at < ?`)
+    .bind(before)
+    .run()
 }
 
 export interface NewInstall {

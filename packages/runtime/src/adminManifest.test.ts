@@ -6,6 +6,7 @@ import { createRuntime } from './runtime.js'
 import {
   addPendingCleanup,
   attachBuildError,
+  BUILD_STALE,
   insertInstall,
   listInstalls,
   listRetiredDoClasses,
@@ -1485,6 +1486,18 @@ describe('POST /admin/build-report：构建机回报失败原因', () => {
     const rows = await ledger(call)
     // 同步把 build-9 标成了成功（mock 的构建列表里它是 success）——但错误信息只补不盖，还留着
     expect(rows.every((r) => r.error?.includes('hello') && r.error?.includes('声明清单与源码不一致'))).toBe(true)
+  })
+
+  it.each(['push', undefined])('旧构建补报成功时保留无账本的较新错误（回报 UUID %s）', async (buildUuid) => {
+    const { call, db } = setup()
+    await upsertManifestPlugin(db, { name: 'hello', source: HELLO, version: '1.0.0' })
+    await insertInstall(db, {
+      action: 'build', name: null, source: null, manifestHash: 'h', status: 'failed', buildUuid: 'build-9', error: BUILD_STALE,
+    }, Date.now() - 25 * 3600_000)
+    await report(call, { buildUuid, failures: [{ name: 'hello', source: HELLO, error: '新构建失败' }] })
+
+    expect((await ledger(call))[0]).toMatchObject({ status: 'ok', error: null })
+    expect((await managed(call)).plugins[0]?.buildError).toBe('新构建失败')
   })
 
   it('部署阶段失败归不到插件：只记到账本', async () => {
