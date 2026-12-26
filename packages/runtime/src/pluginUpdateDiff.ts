@@ -4,6 +4,12 @@ import { isPlainObject } from './configSchema.js'
 import type { AdminDeps } from './admin.js'
 import type { Snapshot } from './types.js'
 
+/** 含路径符号的真实键用括号标明，避免把 ["auth.key"] 和 auth.key 合并。 */
+function fieldPath(path: string, key: string): string {
+  if (!key || /[.[\]*]/.test(key)) return path + '[' + JSON.stringify(key) + ']'
+  return path ? path + '.' + key : key
+}
+
 /** 只比较声明为必填的字段路径，不返回 schema、配置值或默认值。 */
 function requiredPaths(schema: unknown): Set<string> {
   const paths = new Set<string>()
@@ -11,15 +17,14 @@ function requiredPaths(schema: unknown): Set<string> {
   while (pending.length) {
     const { schema: node, path } = pending.pop()!
     if (!isPlainObject(node)) continue
-    const prefix = path ? path + '.' : ''
     if (Array.isArray(node.required)) {
-      for (const key of node.required) if (typeof key === 'string') paths.add(prefix + key)
+      for (const key of node.required) if (typeof key === 'string') paths.add(fieldPath(path, key))
     }
     if (isPlainObject(node.properties)) {
-      for (const [key, child] of Object.entries(node.properties)) pending.push({ schema: child, path: prefix + key })
+      for (const [key, child] of Object.entries(node.properties)) pending.push({ schema: child, path: fieldPath(path, key) })
     }
     if (isPlainObject(node.items)) pending.push({ schema: node.items, path: path + '[]' })
-    if (isPlainObject(node.additionalProperties)) pending.push({ schema: node.additionalProperties, path: prefix + '*' })
+    if (isPlainObject(node.additionalProperties)) pending.push({ schema: node.additionalProperties, path: path ? path + '.*' : '*' })
   }
   return paths
 }

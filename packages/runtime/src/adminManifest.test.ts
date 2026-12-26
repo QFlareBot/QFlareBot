@@ -970,6 +970,64 @@ describe('插件检查更新与一键更新', () => {
     expect(db.installs.size).toBe(0)
   })
 
+  it('check-update：仅暂存在 D1 的插件也能预览新原生别名对线上插件的影响', async () => {
+    const db = createManifestD1()
+    await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: HELLO, manifest: deployed('hello').manifest })
+    const env = createEnv({ DB: db })
+    await env.KV.put('rt:snapshot', JSON.stringify({
+      revision: 1,
+      plugins: {
+        other: { enabled: true, commandAliases: [
+          { alias: 'Hey 一下', command: 'echo' },
+          { alias: 'HEY   一下', command: 'echo' },
+          { alias: 'Heyday', command: 'echo' },
+          { alias: 'Hey 旧', command: 'removed' },
+          { alias: 'Hey 重名', command: 'echo' },
+        ] },
+        third: { enabled: true, commandAliases: [{ alias: 'hey 重名', command: 'ping' }] },
+      },
+    }))
+    const latest = declaredManifest({ commands: [{ name: 'greet', aliases: ['hey'] }] })
+    const runtime = createRuntime({
+      plugins: [
+        deployed('other', { manifest: { commands: [{ name: 'echo' }] } }),
+        deployed('third', { manifest: { commands: [{ name: 'ping' }] } }),
+      ],
+      fetchImpl: createFetchMock({ [`/${NEW_SHA}/manifest.json`]: latest }),
+    })
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext())
+    const data = await (await post(call, '/admin/manifest/plugins/hello/check-update')).json()
+    expect(data).toMatchObject({ diff: {
+      addedCommands: ['greet'],
+      invalidatedAliases: [{ plugin: 'other', alias: 'Hey 一下', command: 'echo' }],
+    } })
+  })
+
+  it('check-update：必填字段名里的点、方括号和星号与嵌套、数组和动态键的路径分开比较', async () => {
+    const db = createManifestD1()
+    const previous = deployed('hello', { manifest: { configSchema: {
+      required: ['auth.key'],
+      properties: { providers: { items: { required: ['name'] } }, groups: { additionalProperties: { required: ['id'] } } },
+    } } }).manifest
+    await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: HELLO, manifest: previous })
+    const env = createEnv({ DB: db })
+    const latest = declaredManifest({ configSchema: {
+      required: ['auth.key', 'providers[].name', 'providers[].name'],
+      properties: {
+        auth: { required: ['key'] },
+        groups: { properties: { '*': { required: ['id'] } } },
+        'providers[]': { required: ['name'] },
+      },
+    } })
+    const runtime = createRuntime({ plugins: [], fetchImpl: createFetchMock({ [`/${NEW_SHA}/manifest.json`]: latest }) })
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext())
+    const data = await (await post(call, '/admin/manifest/plugins/hello/check-update')).json()
+    expect(data).toHaveProperty('diff.addedRequiredConfig.length', 4)
+    expect(data).toMatchObject({ diff: {
+      addedRequiredConfig: expect.arrayContaining(['auth.key', '["providers[].name"]', 'groups["*"].id', '["providers[]"].name']),
+    } })
+  })
+
   it('check-update：清单暂时不可用时报错，旧仓库仍从 dist 读出新增 DO', async () => {
     const db = createManifestD1()
     await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: HELLO })
