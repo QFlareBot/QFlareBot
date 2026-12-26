@@ -1,0 +1,62 @@
+// 未指定 --base 时，只豁免固定提交在特定环节的已知异常。
+const known = {
+  'agent-85418c25': 'build', 'agent-c55af717': 'build', 'agent-138d472f': 'build',
+  'qqadmin-13d088af': 'events', 'wifepicker-00db168d': 'events',
+  'llm-32d283d4': 'llm', 'llm-4ca07ee1': 'llm', 'llm-93fb155f': 'llm', 'llm-ccee9532': 'llm', 'llm-ecb3e3b1': 'llm',
+}
+
+function issues(row) {
+  if (row.error) return ['打包 ' + row.error]
+  return [
+    ...row.fields.map((field) => '清单 ' + field),
+    ...row.checks.filter((c) => !c.ok).map((c) => [c.mode, c.kind, c.label, c.sample].join(' ')),
+  ]
+}
+
+function expected(key, issue) {
+  switch (known[key]) {
+    case 'build': return issue.startsWith('打包 插件 agent 的 durableObjects 键名与入口的导出名不一致')
+    case 'events': return issue === '清单 events'
+    case 'llm': return /^\w+ command \/llm .*没有在 depends 中声明服务 llm/.test(issue)
+    default: return false
+  }
+}
+
+export function summarize(rows) {
+  const checks = rows.flatMap((r) => r.checks)
+  return {
+    samples: rows.length,
+    built: rows.filter((r) => r.hash).length,
+    matched: rows.filter((r) => r.hash && !r.fields.length).length,
+    passed: rows.filter((r) => !issues(r).length).length,
+    checks: checks.length,
+    passedChecks: checks.filter((c) => c.ok).length,
+  }
+}
+
+/** 逐个样本比较，避免一个旧问题恢复把另一个新问题抵消。 */
+export function compare(rows, baseline) {
+  const before = new Map(baseline?.map((r) => [r.key, r]))
+  const result = { known: [], regressions: [], changed: [] }
+  for (const row of rows) {
+    const old = before.get(row.key)
+    const errors = issues(row)
+    const prior = old && issues(old)
+    const added = errors.filter((issue) => !(prior ? prior.includes(issue) : expected(row.key, issue)))
+    if (added.length) {
+      result.regressions.push([row.key, ...added])
+      continue
+    }
+    if (errors.length) result.known.push(row.key)
+    if (!old?.hash || !row.hash) continue
+    // 同一命令可能执行多次。按顺序比对调用及输出，排除原来失败、这次恢复的用例。
+    const index = old.checks.findIndex((c, i) => {
+      const next = row.checks[i]
+      return !next || c.mode !== next.mode || c.kind !== next.kind || c.label !== next.label ||
+        (c.ok === next.ok && c.hash !== next.hash)
+    })
+    const first = old.checks[index] ?? row.checks[old.checks.length]
+    if (first) result.changed.push([row.key, first.mode, first.kind, first.label])
+  }
+  return result
+}

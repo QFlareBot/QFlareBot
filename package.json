@@ -13,6 +13,7 @@
     "build": "pnpm -r --filter './packages/**' run build && pnpm install --frozen-lockfile && pnpm -r --filter './plugins/**' run build",
     "typecheck": "pnpm -r run typecheck",
     "test": "vitest run",
+    "test:compat": "node scripts/compat/run.mjs",
     "test:watch": "vitest",
     "dev": "pnpm --filter @qqbot/seed dev",
     "deploy": "pnpm --filter @qqbot/seed deploy",
