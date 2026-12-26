@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api } from '../api/client.js'
+import { api, ApiError } from '../api/client.js'
 import type { PluginInfo } from '../api/types.js'
 import type { BuildState } from './useBuildState.js'
 import { usePluginUpdates } from './usePluginUpdates.js'
@@ -193,6 +193,34 @@ describe('usePluginUpdates', () => {
     expect(updates.available.value.hello).toBeUndefined()
     expect(pushSpy).toHaveBeenCalledTimes(1)
     expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('插件名不一致'), 'warning')
+  })
+
+  it.each(['单个', '批量'])('%s写入时才发现插件改名，清除失效候选并保留网络失败项', async (mode) => {
+    const renamed = plugin('renamed')
+    const offline = plugin('offline')
+    pluginsRef.value = [renamed, offline]
+    vi.spyOn(api, 'checkPluginUpdate').mockImplementation(async (name) => ({
+      ok: true, name, current: `git:me/${name}@a1b2c3d4`, latestSha: 'abcdef12', latestVersion: null,
+      upToDate: false, latestSource: `git:me/${name}@abcdef12`, newPermissions: [], newDurableObjects: [],
+    }))
+    const install = vi.spyOn(api, 'installPlugin').mockImplementation(async (_, opts) => {
+      if (opts?.expectedName === 'renamed') throw new ApiError(409, '插件名不一致', [], 'plugin_name_mismatch')
+      throw new Error('网络不可用')
+    })
+    const trigger = vi.spyOn(api, 'triggerBuild').mockRejectedValue(new Error('不应构建'))
+    const updates = usePluginUpdates(mockBuild())
+    await updates.checkAll()
+    if (mode === '单个') {
+      await updates.updateOne(renamed)
+      await updates.updateOne(offline)
+    } else {
+      await updates.updateSelected()
+    }
+    expect(install).toHaveBeenCalledTimes(2)
+    expect(trigger).not.toHaveBeenCalled()
+    expect(Object.keys(updates.available.value)).toEqual(['offline'])
+    expect([...updates.selected.value]).toEqual(['offline'])
+    expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('插件名不一致'), 'error')
   })
 
   it('单个更新与批量更新互斥，不会并发重叠写入', async () => {

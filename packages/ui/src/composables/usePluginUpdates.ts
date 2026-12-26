@@ -3,7 +3,7 @@
  * 新版本新增了 Durable Object 类的不再拦截，但默认不自动勾选，让用户先看到风险提示再勾选或单独点更新。
  */
 import { computed, ref } from 'vue'
-import { api, describeBuild } from '../api/client.js'
+import { api, ApiError, describeBuild } from '../api/client.js'
 import type { PluginInfo } from '../api/types.js'
 import { writeBatch } from '../lib/batchInstall.js'
 import { installOrder } from '../lib/catalog.js'
@@ -55,6 +55,16 @@ export function usePluginUpdates(build: BuildState) {
     delete checkedLatest.value[name]
     delete available.value[name]
     selected.value.delete(name)
+  }
+
+  // 检查时可能没拿到上游清单，直到写入才确定改名。只清除已确认失效的候选，网络错误仍可重试。
+  const installUpdate: typeof api.installPlugin = async (source, opts) => {
+    try {
+      return await api.installPlugin(source, opts)
+    } catch (e) {
+      if (opts?.expectedName && e instanceof ApiError && e.code === 'plugin_name_mismatch') clearCheck(opts.expectedName)
+      throw e
+    }
   }
 
   /** 查一个插件；有更新返回 true。新增了 DO 类的不默认勾上；回包过期或状态已变时丢弃结果 */
@@ -158,11 +168,12 @@ export function usePluginUpdates(build: BuildState) {
         })),
         provided,
       )
-      const { done, failed, warnings, build: triggered } = await writeBatch(ordered, api, { build: !deferBuild })
-      for (const n of done) {
-        delete available.value[n]
-        selected.value.delete(n)
-      }
+      const { done, failed, warnings, build: triggered } = await writeBatch(
+        ordered,
+        { installPlugin: installUpdate, triggerBuild: api.triggerBuild },
+        { build: !deferBuild },
+      )
+      for (const n of done) clearCheck(n)
       if (deferBuild) {
         if (done.length) push(`已暂存 ${done.length} 个插件更新到待构建清单，可继续安装、更新或卸载其他插件后一并构建`, 'success')
       } else if (triggered?.ok) {
@@ -189,12 +200,11 @@ export function usePluginUpdates(build: BuildState) {
     checkSeq += 1
     updating.value = p.name
     try {
-      const res = await api.installPlugin(u.source, { expectedName: p.name })
+      const res = await installUpdate(u.source, { expectedName: p.name })
       const { text, level } = describeBuild(`${p.displayName} 已更新到 ${res.plugin.version}`, res.build)
       push('buildUuid' in res.build ? `${text}，上线后版本号会变化` : text, level)
       if (res.warnings?.length) push(`提醒：${res.warnings.join('；')}`, 'warning')
-      delete available.value[p.name]
-      selected.value.delete(p.name)
+      clearCheck(p.name)
     } catch (e) {
       push((e as Error).message, 'error')
     } finally {

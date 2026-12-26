@@ -98,7 +98,7 @@ describe('SettingsPage', () => {
     expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 3, admins: ['admin-3'] })
   })
 
-  it('保存回复途中才编辑名单时，下一次保存仍能识别异地名单冲突', async () => {
+  it.each([false, true])('保存回复途中才编辑名单，撤销时恢复远端名单（再次尝试保存 %s）', async (retry) => {
     vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
     const pending = deferred<{ ok: true; snapshot: Snapshot }>()
     const other = { ...SNAPSHOT_FIXTURE, revision: 2, admins: ['other'] }
@@ -120,12 +120,18 @@ describe('SettingsPage', () => {
     await wrapper.get('#admins').setValue('draft')
     pending.resolve({ ok: true, snapshot: latest })
     await flushPromises()
-    await wrapper.get('form').trigger('submit')
-    await flushPromises()
-    expect(patch).toHaveBeenCalledTimes(3)
-    expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 1, admins: ['draft'] })
+    if (retry) {
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(patch).toHaveBeenCalledTimes(3)
+      expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 1, admins: ['draft'] })
+    }
     expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('draft')
     expect(wrapper.text()).toContain('未保存')
+    await wrapper.findAll('button').find((b) => b.text() === '撤销修改')!.trigger('click')
+    expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('other')
+    expect(wrapper.get<HTMLInputElement>('#deny-reply').element.value).toBe('拒绝')
+    expect(wrapper.text()).not.toContain('未保存')
   })
 
   it('两页都改管理员时保留本页草稿，不自动覆盖另一页的保存', async () => {
@@ -142,6 +148,9 @@ describe('SettingsPage', () => {
     expect(patch).toHaveBeenCalledTimes(1)
     expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('draft')
     expect(wrapper.text()).toContain('未保存')
+    await wrapper.findAll('button').find((b) => b.text() === '撤销修改')!.trigger('click')
+    expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('other')
+    expect(wrapper.text()).not.toContain('未保存')
   })
 
   it('有未保存修改时点击退出登录：取消保持登录态与草稿完整，确认后清空会话并跳到 /login', async () => {
