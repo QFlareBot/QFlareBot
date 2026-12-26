@@ -61,6 +61,20 @@ it.runIf(sqlite)('单条语句 OR FAIL 也要回滚，保留执行计数', async
   expect(await db.prepare('SELECT * FROM t').first()).toBeNull()
 })
 
+it.runIf(sqlite)('大整数按 D1 的数字格式读回，不因读取行号或 RETURNING 误报失败', async () => {
+  const { db, take } = fixture()
+  const id = '9007199254740993'
+  await db.exec('CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)')
+  take()
+  const insert = await db.prepare('INSERT INTO t(id) VALUES (?)').bind(id).run()
+  expect(insert.meta.last_row_id).toBe(Number(id))
+  const updated = await db.prepare("UPDATE t SET v = 'ok' RETURNING id").run()
+  expect(updated.results).toEqual([{ id: Number(id) }])
+  expect(await db.prepare('SELECT CAST(id AS TEXT), v FROM t').raw()).toEqual([[id, 'ok']])
+  expect(await db.prepare('SELECT 5 AS n UNION ALL SELECT id FROM t').first('n')).toBe(5)
+  expect(take()).toEqual({ d1: 4, changes: 2 })
+})
+
 it.runIf(sqlite)('字节数组与 ArrayBuffer 往返 BLOB，各查询入口均返回字节数组', async () => {
   const { db } = fixture()
   const bytes = [0, 65, 255]

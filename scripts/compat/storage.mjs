@@ -75,7 +75,7 @@ function memoryDB(sqlite, count, total) {
   const allSync = Symbol('allSync')
   // Node 22.13 的 ?1 要按名称绑定，较新版按位置绑定。
   const namedNumbers = sqlite.prepare('SELECT ?1, ? AS v').get({ '?1': 1 }, 2).v === 2
-  const lastId = sqlite.prepare('SELECT last_insert_rowid() AS id')
+  const lastId = sqlite.prepare('SELECT CAST(last_insert_rowid() AS REAL) AS id')
   function transaction(fn) {
     sqlite.exec('BEGIN')
     try {
@@ -100,12 +100,15 @@ function memoryDB(sqlite, count, total) {
           throw new Error('离线 D1 的 prepare 仅支持单条 SQL，多条请用 exec 或 batch')
         }
         const args = bindings(stmt, values, namedNumbers)
+        // D1 返回 JS 数字。先读 bigint 再转换，避免 Node 遇到超出安全范围的整数时抛错。
+        stmt.setReadBigInts(true)
         if (raw) stmt.setReturnArrays?.(true)
         const before = total()
         const results = stmt.all(...args)
         for (const row of results) {
           for (const key of Object.keys(row)) {
-            if (row[key] instanceof Uint8Array) row[key] = Array.from(row[key])
+            if (typeof row[key] === 'bigint') row[key] = Number(row[key])
+            else if (row[key] instanceof Uint8Array) row[key] = Array.from(row[key])
           }
         }
         return { success: true, results, meta: { changes: total() - before } }
