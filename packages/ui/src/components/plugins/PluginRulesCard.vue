@@ -47,56 +47,59 @@ function targets(command: string) {
 /** 撤销时换 key 重建表单：优先级框里没填完的内容一并清掉 */
 const formKey = ref(0)
 
-function load() {
-  priority.value = props.plugin.priority
-  priorityError.value = ''
-  groupMode.value = props.plugin.groups?.mode ?? 'all'
-  groupIds.value = [...(props.plugin.groups?.ids ?? [])]
-  groupError.value = ''
-  aliases.value = (props.plugin.commandAliases ?? []).map((rule) => ({ ...rule }))
-}
-// 只在服务端的值真的变了才重置，别把正在改的内容冲掉
-watch(() => JSON.stringify([props.plugin.name, props.plugin.priority, props.plugin.groups, props.plugin.commandAliases]), load, { immediate: true })
-
-/** 表单 → PATCH 的 groups；「只在这些群」却一个都没填时返回 undefined（等于哪个群都不生效，多半是漏填） */
-const groupsPatch = computed<GroupScope | null | undefined>(() => {
+/** 空白名单表示所有群都不生效。空黑名单等价于不限制群。 */
+const groups = computed<GroupScope | null>(() => {
   if (groupMode.value === 'all') return null
   if (groupMode.value === 'deny' && !groupIds.value.length) return null
-  if (!groupIds.value.length) return undefined
-  return { mode: groupMode.value as GroupScope['mode'], ids: groupIds.value }
+  return { mode: groupMode.value as GroupScope['mode'], ids: [...new Set(groupIds.value)] }
 })
+watch(groups, () => { groupError.value = '' })
 
 /** 只保存改动的字段。尤其不能把未设置的优先级写成 0，覆盖插件自己的声明。 */
-const changes = computed(() => {
+function changesFrom(base: PluginInfo): PluginPatch {
   const patch: PluginPatch = {}
-  const groups = groupsPatch.value
   const rules = aliases.value.map(({ alias, command, args }) => ({
     alias: alias.trim().replace(/\s+/g, ' '), command, ...(args?.trim() ? { args: args.trim() } : {}),
   }))
-  if ((priority.value ?? 0) !== props.plugin.priority) patch.priority = priority.value ?? 0
-  if (groups !== undefined && !sameValue(groups, props.plugin.groups ?? null)) patch.groups = groups
-  if (!sameValue(rules, props.plugin.commandAliases ?? [])) patch.commandAliases = rules
-  return Object.keys(patch).length ? patch : null
-})
-const dirty = computed(() => !!priorityError.value || groupsPatch.value === undefined || !!changes.value)
-trackUnsaved(() => dirty.value)
-
-function undo() {
-  load()
-  formKey.value++
+  if ((priority.value ?? 0) !== base.priority) patch.priority = priority.value ?? 0
+  if (!sameValue(groups.value, base.groups ?? null)) patch.groups = groups.value
+  if (!sameValue(rules, base.commandAliases ?? [])) patch.commandAliases = rules
+  return patch
 }
+const changes = computed(() => changesFrom(props.plugin))
+const dirty = computed(() => !!priorityError.value || Object.keys(changes.value).length > 0)
+trackUnsaved(() => dirty.value || saving.value)
+
+/** 同一插件刷新时，对照上一次状态保留改过的字段。切换插件或撤销时才重置整张卡片。 */
+function load(previous?: PluginInfo) {
+  const { plugin } = props
+  const edits = previous?.name === plugin.name ? changesFrom(previous) : null
+  if (!edits) formKey.value++
+  if (!edits || (edits.priority === undefined && !priorityError.value)) {
+    priority.value = plugin.priority
+    priorityError.value = ''
+  }
+  if (!edits || (edits.groups === undefined && !sameValue(previous?.groups, plugin.groups))) {
+    groupMode.value = plugin.groups?.mode ?? 'all'
+    groupIds.value = [...(plugin.groups?.ids ?? [])]
+    groupError.value = ''
+  }
+  if (!edits?.commandAliases || sameValue(edits.commandAliases, plugin.commandAliases)) {
+    aliases.value = (plugin.commandAliases ?? []).map((rule) => ({ ...rule }))
+  }
+}
+watch(() => props.plugin, (_, previous) => load(previous), { immediate: true })
 
 async function save() {
-  if (saving.value || priorityError.value) return
-  if (groupsPatch.value === undefined) {
+  if (saving.value || priorityError.value || !dirty.value) return
+  const patch = changes.value
+  if (patch.groups?.mode === 'allow' && !patch.groups.ids.length) {
     groupError.value = '至少填一个群 ID'
     return
   }
-  if (!changes.value) return
-  groupError.value = ''
   saving.value = true
   try {
-    await api.patchPlugin(props.plugin.name, changes.value)
+    await api.patchPlugin(props.plugin.name, patch)
     await refresh()
     push('已保存，本节点立即生效，其他节点最多约 60 秒', 'success')
   } catch (e) {
@@ -110,7 +113,7 @@ async function save() {
 <template>
   <QCard title="运行规则" description="所有插件都有的设置，与插件自己的配置分开保存">
     <template v-if="dirty" #actions><QBadge tone="warning">未保存</QBadge></template>
-    <form :key="formKey" class="flex flex-col gap-4" novalidate @submit.prevent="save">
+    <form :key="formKey" class="flex flex-col gap-4" :inert="saving || undefined" novalidate @submit.prevent="save">
       <QField id="priority" label="优先级" hint="数值大的先执行；命令命中后默认不再交给后面的插件" :error="priorityError">
         <template #default="{ describedBy }">
           <QNumberInput
@@ -165,7 +168,7 @@ async function save() {
       </div>
       <div class="flex flex-wrap items-center gap-2">
         <QButton type="submit" variant="primary" :loading="saving" :disabled="!dirty">保存规则</QButton>
-        <QButton v-if="dirty" variant="ghost" :disabled="saving" @click="undo">撤销修改</QButton>
+        <QButton v-if="dirty" variant="ghost" :disabled="saving" @click="load()">撤销修改</QButton>
       </div>
     </form>
   </QCard>
