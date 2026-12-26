@@ -9,17 +9,22 @@ const known = {
 
 function issues(row) {
   if (row.error) return ['打包 ' + row.error]
-  return [
-    ...row.fields.map((field) => `清单 ${field} ${row.fieldHashes?.[field] ?? '缺少摘要'}`),
-    // 保留完整调用序号，同一命令的前一次失败不能豁免后一次。
-    ...row.checks.flatMap((c, i) => c.ok ? [] : [`${c.mode} ${c.kind} ${c.label} #${i + 1} ${c.sample}`]),
-  ]
+  const errors = row.fields.map((field) => `清单 ${field} ${row.fieldHashes?.[field] ?? '缺少摘要'}`)
+  // 每种清单按用例分别计次，前一次成功也占一个序号。
+  const counts = new Map()
+  for (const c of row.checks) {
+    const key = `${c.mode} ${c.kind} ${c.label}`
+    const n = (counts.get(key) ?? 0) + 1
+    counts.set(key, n)
+    if (!c.ok) errors.push(`${key} #${n} ${c.sample}`)
+  }
+  return errors
 }
 
 function expected(key, issue) {
   switch (known[key]) {
     case 'build': return issue.startsWith('打包 插件 agent 的 durableObjects 键名与入口的导出名不一致')
-    case 'llm': return /^\w+ command \/llm .*没有在 depends 中声明服务 llm/.test(issue)
+    case 'llm': return /^(manifest|declared) command \/llm #1 .*没有在 depends 中声明服务 llm/.test(issue)
     default: return issue === known[key]
   }
 }

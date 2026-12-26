@@ -43,6 +43,14 @@ it('同样的错误仅豁免原来的调用位置，第二次失败或错误位�
   expect(compare([{ ...row, checks: [check, check] }], base)).toEqual({ known: [], changed: [], regressions: [] })
 })
 
+it('默认豁免只覆盖两种清单各自第一次 /llm 调用', () => {
+  const declared = { ...failure, mode: 'declared' }
+  expect(compare([{ ...row, checks: [failure, declared] }]).known).toEqual([row.key])
+  for (const checks of [[failure, failure, declared], [check, failure], [failure, declared, declared]]) {
+    expect(compare([{ ...row, checks }]).regressions).toEqual([[row.key, expect.stringContaining('#2')]])
+  }
+})
+
 it('旧版群管缺少事件优先级的豁免不覆盖同一字段的新差异', () => {
   const old = {
     ...row, key: 'qqadmin-13d088af', fields: ['events'],
