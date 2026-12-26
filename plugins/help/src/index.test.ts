@@ -285,6 +285,38 @@ describe('help 内置插件', () => {
     expect(await runHelp(buildSnapshot(plugins, ['!', '!helps 图']), '图片')).toContain('! helps 图片 2')
   })
 
+  it('总览、搜索和详情中的指令与别名使用可触发的前缀', async () => {
+    const snapshot = buildSnapshot([{
+      plugin: 'demo', displayName: '示例',
+      commands: [cmd('demo', '示例', 'hello', { aliases: ['hi', '问好'] })],
+    }], ['!', '!h'])
+    for (const query of ['', 'hell', 'demo', '! hello']) {
+      expect(await runHelp(snapshot, query)).toContain('`! hello`')
+    }
+    expect(await runHelp(snapshot, 'demo')).toContain('别名：`! hi`、`!问好`')
+    expect(await runHelp(snapshot, '! hi', { scene: 'guild' })).toContain('别名：! hi、!问好')
+  })
+
+  it('总览和插件详情页脚避开数字别名和展示名，输入原名仍优先查看详情', async () => {
+    const aliases = ['1', '2', 'pics 1', 'pics 2', 'pics 第2页']
+    const snapshot = buildSnapshot([{
+      plugin: 'pics', displayName: '图库',
+      commands: Array.from({ length: 9 }, (_, i) => cmd('pics', '图库', `图片${i}`, { description: '图'.repeat(60) })),
+    }, {
+      plugin: 'other', displayName: '第2页', commands: [cmd('other', '第2页', '查看', { aliases })],
+    }])
+    for (const term of ['', 'pics ']) {
+      const first = await runHelp(snapshot, term.trim())
+      expect(first).toContain(`/helps ${term}第02页`)
+      const next = await runHelp(snapshot, `${term}第02页`)
+      expect(next).toContain('第 2/2 页')
+      expect(next).toContain(`/helps ${term}第1页`)
+      expect(await runHelp(snapshot, `${term}第1页`)).toEqual(first)
+    }
+    for (const alias of aliases) expect(await runHelp(snapshot, alias)).toContain('所属插件：第2页')
+    expect(await runHelp(snapshot, '第2页')).toContain('**第2页**（other）')
+  })
+
   it('数字页不存在时保留完整短语的拼写建议，有该页时优先翻页', async () => {
     const model = cmd('ai', '助手', 'gpt4')
     const snapshot = buildSnapshot([{ plugin: 'ai', displayName: '助手', commands: [model] }])
