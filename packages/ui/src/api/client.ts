@@ -116,8 +116,8 @@ export const api = {
   putSnapshot: (snapshot: Snapshot) => request<{ ok: true; snapshot: Snapshot }>('PUT', '/snapshot', snapshot),
   /** 只改顶层设置字段，服务端在最新快照上合并；值为 null 表示清掉 */
   patchSettings: (patch: SettingsPatch & { expectedRevision?: number }) => request<{ ok: true; snapshot: Snapshot }>('PATCH', '/snapshot', patch),
-  patchPlugin: (name: string, patch: PluginPatch) =>
-    request<{ ok: true; revision: number }>('PATCH', `/plugins/${encodeURIComponent(name)}`, patch),
+  patchPlugin: (name: string, patch: PluginPatch, expectedRules?: PluginPatch) =>
+    request<{ ok: true; revision: number }>('PATCH', `/plugins/${encodeURIComponent(name)}`, { ...patch, expectedRules }),
   bridgeToken: (name: string) => request<{ ok: true; token: string }>('POST', `/plugins/${encodeURIComponent(name)}/bridge`),
   /** 同名服务由哪个插件提供；null 回到默认 */
   setServiceProvider: (service: string, provider: string | null) =>

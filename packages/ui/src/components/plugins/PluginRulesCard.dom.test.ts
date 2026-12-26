@@ -1,10 +1,12 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { api } from '../../api/client.js'
+import { api, ApiError } from '../../api/client.js'
+import { useToast } from '../../composables/useToast.js'
 import type { PluginInfo } from '../../api/types.js'
 import PluginRulesCard from './PluginRulesCard.vue'
 
-vi.mock('../../composables/useStatus.js', () => ({ useStatus: () => ({ refresh: vi.fn() }) }))
+const refresh = vi.fn()
+vi.mock('../../composables/useStatus.js', () => ({ useStatus: () => ({ refresh }) }))
 
 const plugin = { name: 'gallery', priority: 0, groups: null, commands: [{ name: 'pixiv random' }] } as PluginInfo
 const rule = { alias: '抽卡', command: 'pixiv random', args: '猫' }
@@ -13,6 +15,7 @@ const click = (text: string) => wrapper.findAll('button').find((b) => b.text() =
 
 afterEach(() => {
   wrapper.unmount()
+  refresh.mockClear()
   vi.restoreAllMocks()
 })
 
@@ -34,7 +37,7 @@ describe('插件运行规则', () => {
     expect(alias().element.value).toBe('来一张')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(patch.mock.calls).toEqual([['gallery', { commandAliases: [{ ...rule, alias: '来一张' }] }]])
+    expect(patch.mock.calls).toEqual([['gallery', { commandAliases: [{ ...rule, alias: '来一张' }] }, { commandAliases: [rule] }]])
     await wrapper.setProps({ plugin: { ...plugin, name: 'other' } })
     expect(wrapper.text()).not.toContain('未保存')
     expect(wrapper.find('input[placeholder="别名"]').exists()).toBe(false)
@@ -50,7 +53,7 @@ describe('插件运行规则', () => {
     expect(wrapper.text()).not.toContain('未保存')
     await wrapper.get('[aria-label="删除第 1 个别名"]').trigger('click')
     await wrapper.get('form').trigger('submit')
-    expect(patch.mock.calls).toEqual([['gallery', { commandAliases: [] }]])
+    expect(patch.mock.calls).toEqual([['gallery', { commandAliases: [] }, { commandAliases: [rule] }]])
   })
 
   it('保留未填完的优先级和群范围，主动清空白名单仍提示补填', async () => {
@@ -70,7 +73,7 @@ describe('插件运行规则', () => {
     await click('添加一个群')
     await wrapper.get('[aria-label="群 ID 第 2 条"]').setValue('G2')
     await wrapper.get('form').trigger('submit')
-    expect(patch.mock.calls).toEqual([['gallery', { groups: { mode: 'allow', ids: ['G2'] } }]])
+    expect(patch.mock.calls).toEqual([['gallery', { groups: { mode: 'allow', ids: ['G2'] } }, { groups: scoped.groups }]])
     await wrapper.setProps({ plugin: { ...scoped, priority: 5, groups: { mode: 'allow', ids: ['G2'] }, commandAliases: [rule] } })
     expect(wrapper.text()).not.toContain('未保存')
   })
@@ -85,7 +88,7 @@ describe('插件运行规则', () => {
     await wrapper.get('input[placeholder="预设参数（选填）"]').setValue('猫')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    expect(patch.mock.calls).toEqual([['gallery', { commandAliases: [rule] }]])
+    expect(patch.mock.calls).toEqual([['gallery', { commandAliases: [rule] }, { commandAliases: [] }]])
     await wrapper.setProps({ plugin: { ...plugin, commandAliases: [rule] } })
     expect(wrapper.text()).not.toContain('未保存')
     expect(wrapper.get<HTMLInputElement>('input[placeholder="别名"]').element.value).toBe('抽卡')
@@ -105,7 +108,45 @@ describe('插件运行规则', () => {
     await wrapper.setProps({ plugin: { ...stale, priority: 7 } })
     await wrapper.get('[aria-label="删除第 1 个别名"]').trigger('click')
     await wrapper.get('form').trigger('submit')
-    expect(patch.mock.calls).toEqual([['gallery', { priority: 7 }], ['gallery', { commandAliases: [] }]])
+    expect(patch.mock.calls).toEqual([
+      ['gallery', { priority: 7 }, { priority: 0 }],
+      ['gallery', { commandAliases: [] }, { commandAliases: [rule] }],
+    ])
     expect(stale.commandAliases).toEqual([rule])
+  })
+
+  it('两处都编辑别名时保留草稿，手动改回原值后只保存优先级', async () => {
+    const patch = vi.spyOn(api, 'patchPlugin').mockResolvedValue({ ok: true, revision: 3 })
+    wrapper = mount(PluginRulesCard, { props: { plugin: { ...plugin, commandAliases: [rule] } } })
+    const alias = wrapper.get<HTMLInputElement>('input[placeholder="别名"]')
+    await alias.setValue('我的抽卡')
+    const remote = { ...plugin, commandAliases: [rule, { ...rule, alias: '新别名' }] }
+    await wrapper.setProps({ plugin: remote })
+    await wrapper.setProps({ plugin: { ...remote } })
+    await wrapper.get('form').trigger('submit')
+    expect(patch).not.toHaveBeenCalled()
+    expect(useToast().toasts.value.at(-1)?.message).toContain('撤销修改')
+    expect(alias.element.value).toBe('我的抽卡')
+    await alias.setValue(rule.alias)
+    await wrapper.get('#priority').setValue('7')
+    await wrapper.get('form').trigger('submit')
+    expect(patch.mock.calls).toEqual([['gallery', { priority: 7 }, { priority: 0 }]])
+  })
+
+  it('群名单冲突后刷新，仍不覆盖别处的修改，撤销可恢复最新名单', async () => {
+    const patch = vi.spyOn(api, 'patchPlugin').mockRejectedValue(new ApiError(409, '冲突', [], 'plugin_rules_changed'))
+    const scoped = { ...plugin, groups: { mode: 'allow' as const, ids: ['G1'] } }
+    wrapper = mount(PluginRulesCard, { props: { plugin: scoped } })
+    await wrapper.get('#group-ids').setValue('G2')
+    await wrapper.get('form').trigger('submit')
+    await flushPromises()
+    expect(refresh).toHaveBeenCalledOnce()
+    await wrapper.setProps({ plugin: { ...scoped, groups: { mode: 'allow', ids: ['G1', 'G3'] } } })
+    await wrapper.get('form').trigger('submit')
+    expect(patch).toHaveBeenCalledOnce()
+    expect(wrapper.get<HTMLInputElement>('#group-ids').element.value).toBe('G2')
+    await click('撤销修改')
+    expect(wrapper.get<HTMLInputElement>('[aria-label="群 ID 第 2 条"]').element.value).toBe('G3')
+    expect(wrapper.text()).not.toContain('未保存')
   })
 })

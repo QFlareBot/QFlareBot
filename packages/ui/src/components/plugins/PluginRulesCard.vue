@@ -2,7 +2,7 @@
 /** 框架给每个插件的运行规则：优先级、生效的群、指令别名。 */
 import { Plus, X } from 'lucide-vue-next'
 import { computed, ref, watch } from 'vue'
-import { api, type PluginPatch } from '../../api/client.js'
+import { api, ApiError } from '../../api/client.js'
 import type { CommandAlias, GroupScope, PluginInfo } from '../../api/types.js'
 import { useStatus } from '../../composables/useStatus.js'
 import { useToast } from '../../composables/useToast.js'
@@ -55,54 +55,66 @@ const groups = computed<GroupScope | null>(() => {
 })
 watch(groups, () => { groupError.value = '' })
 
-/** 只保存改动的字段。尤其不能把未设置的优先级写成 0，覆盖插件自己的声明。 */
-function changesFrom(base: PluginInfo): PluginPatch {
-  const patch: PluginPatch = {}
-  const rules = aliases.value.map(({ alias, command, args }) => ({
+const fields = ['priority', 'groups', 'commandAliases'] as const
+const saved = computed(() => ({
+  priority: props.plugin.priority ?? 0,
+  groups: props.plugin.groups ?? null,
+  commandAliases: props.plugin.commandAliases ?? [],
+}))
+const draft = computed(() => ({
+  priority: priority.value ?? 0,
+  groups: groups.value,
+  commandAliases: aliases.value.map(({ alias, command, args }) => ({
     alias: alias.trim().replace(/\s+/g, ' '), command, ...(args?.trim() ? { args: args.trim() } : {}),
-  }))
-  if ((priority.value ?? 0) !== base.priority) patch.priority = priority.value ?? 0
-  if (!sameValue(groups.value, base.groups ?? null)) patch.groups = groups.value
-  if (!sameValue(rules, base.commandAliases ?? [])) patch.commandAliases = rules
-  return patch
-}
-const changes = computed(() => changesFrom(props.plugin))
-const dirty = computed(() => !!priorityError.value || Object.keys(changes.value).length > 0)
+  })),
+}))
+const dirty = computed(() => !!priorityError.value || !sameValue(draft.value, saved.value))
 trackUnsaved(() => dirty.value || saving.value)
 
-/** 同一插件刷新时，对照上一次状态保留改过的字段。切换插件或撤销时才重置整张卡片。 */
+/** 编辑中的字段保留原值作为提交基线，避免刷新后把别处的改动当成本地修改。 */
+const base = { ...saved.value }
+const edited = (key: typeof fields[number]) =>
+  !sameValue(draft.value[key], base[key]) && !sameValue(draft.value[key], saved.value[key])
+
 function load(previous?: PluginInfo) {
-  const { plugin } = props
-  const edits = previous?.name === plugin.name ? changesFrom(previous) : null
-  if (!edits) formKey.value++
-  if (!edits || (edits.priority === undefined && !priorityError.value)) {
-    priority.value = plugin.priority
+  const reset = previous?.name !== props.plugin.name
+  if (reset) formKey.value++
+  if (reset || (!edited('priority') && !priorityError.value)) {
+    priority.value = base.priority = saved.value.priority
     priorityError.value = ''
   }
-  if (!edits || (edits.groups === undefined && !sameValue(previous?.groups, plugin.groups))) {
-    groupMode.value = plugin.groups?.mode ?? 'all'
-    groupIds.value = [...(plugin.groups?.ids ?? [])]
+  if (reset || (!edited('groups') && !sameValue(base.groups, saved.value.groups))) {
+    base.groups = saved.value.groups
+    groupMode.value = base.groups?.mode ?? 'all'
+    groupIds.value = [...(base.groups?.ids ?? [])]
     groupError.value = ''
   }
-  if (!edits?.commandAliases || sameValue(edits.commandAliases, plugin.commandAliases)) {
-    aliases.value = (plugin.commandAliases ?? []).map((rule) => ({ ...rule }))
+  if (reset || !edited('commandAliases')) {
+    base.commandAliases = saved.value.commandAliases
+    aliases.value = base.commandAliases.map((rule) => ({ ...rule }))
   }
 }
 watch(() => props.plugin, (_, previous) => load(previous), { immediate: true })
 
 async function save() {
   if (saving.value || priorityError.value || !dirty.value) return
-  const patch = changes.value
-  if (patch.groups?.mode === 'allow' && !patch.groups.ids.length) {
+  const changed = fields.filter(edited)
+  if (!changed.length || changed.some((k) => !sameValue(base[k], saved.value[k]))) {
+    push('同一项规则已在别处修改。草稿已保留，复制后可点「撤销修改」核对最新值。', 'warning')
+    return
+  }
+  if (changed.includes('groups') && groups.value?.mode === 'allow' && !groups.value.ids.length) {
     groupError.value = '至少填一个群 ID'
     return
   }
   saving.value = true
   try {
-    await api.patchPlugin(props.plugin.name, patch)
+    const pick = (rules: typeof base) => Object.fromEntries(changed.map((k) => [k, rules[k]]))
+    await api.patchPlugin(props.plugin.name, pick(draft.value), pick(base))
     await refresh()
     push('已保存，本节点立即生效，其他节点最多约 60 秒', 'success')
   } catch (e) {
+    if (e instanceof ApiError && e.code === 'plugin_rules_changed') await refresh()
     push(`保存失败：${(e as Error).message}`, 'error')
   } finally {
     saving.value = false

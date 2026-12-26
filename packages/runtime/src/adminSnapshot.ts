@@ -12,7 +12,7 @@ import { dependentsOf, knownManifests } from './adminManifest.js'
 import { issueBridge, type AuthResult } from './auth.js'
 import { aliasRows, checkAliases } from './commandAliases.js'
 import { effectiveCommandPrefixes } from './commandPrefixes.js'
-import { validateConfig, withConfigDefaults } from './configSchema.js'
+import { sameValue, validateConfig, withConfigDefaults } from './configSchema.js'
 import { maskSecrets, restoreSecrets } from './configSecrets.js'
 import { error, isPlainObject, json, readJson } from './http.js'
 import { dispatchStats } from './logs.js'
@@ -115,6 +115,10 @@ function restoreSnapshot(registry: PluginRegistry, incoming: Snapshot, current: 
   return { ...incoming, plugins }
 }
 
+function pluginRules(state?: PluginState) {
+  return { priority: state?.priority ?? 0, groups: state?.groups ?? null, commandAliases: aliasRows(state?.commandAliases) }
+}
+
 export async function handleStatus(scope: RequestScope, deps: AdminDeps): Promise<Response> {
   const stats = await dispatchStats(scope.env, deps.options.fetchImpl, (p) => scope.execCtx.waitUntil(p))
   // 哪些插件是「装进来的」（D1 清单里有记录）：面板据此决定是否显示卸载入口。
@@ -161,9 +165,7 @@ export async function handleStatus(scope: RequestScope, deps: AdminDeps): Promis
         displayName: p.manifest.displayName ?? p.manifest.name,
         description: p.manifest.description ?? '',
         enabled: state?.enabled ?? true,
-        priority: state?.priority ?? 0,
-        groups: state?.groups ?? null,
-        commandAliases: aliasRows(state?.commandAliases),
+        ...pluginRules(state),
         // writeOnly 的值（密钥）不下发，换成占位符
         config: maskSecrets(p.manifest.configSchema, mergedConfig(deps.registry, scope.snapshot, p.manifest.name)) ?? null,
         // 面板拿它给字段做「恢复默认」；默认值里要是写了密钥，同样只给占位
@@ -233,9 +235,20 @@ export async function handlePatchSnapshot(
 export async function handlePatchPlugin(name: string, request: Request, scope: RequestScope, deps: AdminDeps): Promise<Response> {
   const plugin = deps.registry.get(name)
   if (!plugin) return error(`插件不存在：${name}`, 404)
-  const patch = await readJson<Partial<Omit<PluginState, 'groups'>> & { groups?: unknown }>(request)
+  const patch = await readJson<Partial<Omit<PluginState, 'groups'>> & { groups?: unknown; expectedRules?: unknown }>(request)
   if (!isPlainObject(patch)) return error('请求体格式错误', 400)
   const current = await readSnapshot(scope.env, true)
+  const state: PluginState = { enabled: true, ...current.plugins[name] }
+  // 只比较本次编辑的规则，其他插件和无关字段的更新不妨碍保存。
+  if ('expectedRules' in patch) {
+    const base = patch.expectedRules
+    if (!isPlainObject(base)) return error('expectedRules 应为对象', 400)
+    for (const [key, value] of Object.entries(pluginRules(state))) {
+      if (key in patch && !sameValue(base[key], value)) {
+        return error('运行规则已在别处修改，请核对后再保存', 409, 'plugin_rules_changed')
+      }
+    }
+  }
   if ('config' in patch) {
     // 面板拿到的密钥是占位符，没改就原样交回来：先换回真值，再按 configSchema 校验——否则类型写错要等插件运行时才炸
     patch.config = restoreSecrets(plugin.manifest.configSchema, patch.config, mergedConfig(deps.registry, current, name))
@@ -247,7 +260,6 @@ export async function handlePatchPlugin(name: string, request: Request, scope: R
   if ('priority' in patch && (typeof patch.priority !== 'number' || !Number.isInteger(patch.priority))) {
     return error('priority 格式错误：应为整数', 400)
   }
-  const state: PluginState = { enabled: true, ...current.plugins[name] }
   if ('commandAliases' in patch) {
     const context = { registry: deps.registry, snapshot: current, commandPrefixes: deps.options.commandPrefixes }
     const checked = checkAliases(context, name, patch.commandAliases)

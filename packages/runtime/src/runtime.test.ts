@@ -511,6 +511,25 @@ describe('admin', () => {
     expect(await after.json()).toMatchObject({ matched: [] })
   })
 
+  it('保存运行规则只核对提交字段的原值，冲突时整次不写，旧客户端仍可直接修改', async () => {
+    const runtime = createRuntime({ plugins: [makePlugins().echo] })
+    const env = createEnv()
+    const patch = (body: unknown) => runtime.fetch!(new Request(`${BASE}/admin/plugins/echo`, {
+      method: 'PATCH', headers: { authorization: 'Bearer admin-token', 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    }), env, createExecutionContext())
+    const groups = { mode: 'allow', ids: ['G1'] }
+    const commandAliases = [{ alias: '说', command: 'echo' }]
+    expect((await patch({ groups, commandAliases })).status).toBe(200)
+    for (const change of [{ groups: null }, { commandAliases: [] }]) {
+      const res = await patch({ ...change, priority: 7, expectedRules: { priority: 0, groups: null, commandAliases: [] } })
+      expect(res.status).toBe(409)
+      expect(await res.json()).toMatchObject({ code: 'plugin_rules_changed' })
+    }
+    const ok = await patch({ priority: 2, expectedRules: { priority: 0 } })
+    expect(await ok.json()).toMatchObject({ revision: 2, state: { priority: 2, groups, commandAliases } })
+  })
+
   describe('按群生效范围', () => {
     const headers = { authorization: 'Bearer admin-token', 'content-type': 'application/json' }
     const patch = (runtime: ReturnType<typeof createRuntime>, env: ReturnType<typeof createEnv>, groups: unknown) =>

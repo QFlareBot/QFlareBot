@@ -134,7 +134,7 @@ function checkValue(schema: Json, value: unknown, path: string, errors: ConfigFi
 }
 
 /** 深比较：对象不看键的顺序，数组看顺序；值为 undefined 的键等于没有这个键 */
-function sameValue(a: unknown, b: unknown): boolean {
+export function sameValue(a: unknown, b: unknown): boolean {
   if (a === b || (a !== a && b !== b)) return true
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false
