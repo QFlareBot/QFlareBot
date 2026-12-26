@@ -221,6 +221,7 @@ describe('help 内置插件', () => {
 
   it.each([
     { query: '图', prefixes: ['/'], term: '图', aliases: ['图 第2页'] },
+    { query: '! 图', prefixes: ['!', '! 图 第'], term: '图', aliases: [] },
     { query: '! x图', prefixes: ['!', '!x'], term: 'x图', aliases: [] },
     { query: '/', prefixes: ['/'], term: '/', aliases: [] },
     { query: '!x', prefixes: ['!', '!x'], term: 'x', aliases: [] },
@@ -255,6 +256,33 @@ describe('help 内置插件', () => {
     } else {
       expect(await runHelp(snapshot, '#2 图')).toContain('（other）')
     }
+  })
+
+  it('显式页码越界时保留首页提示，长关键词也不能跳到同名别名', async () => {
+    const long = 'a'.repeat(299)
+    const images = buildSnapshot([{
+      plugin: 'pics', displayName: '图库',
+      commands: [
+        ...Array.from({ length: 6 }, (_, i) => cmd('pics', '图库', `图片${i}`, { description: long })),
+        cmd('pics', '图库', '工具', { aliases: ['图片 第2页', `${long} 1`] }),
+      ],
+    }])
+    expect(await runHelp(images, '图片 第3页')).toContain('超出范围（共 2 页）')
+    const back = await runHelp(images, `${long} 3`)
+    expect(back).toContain(`/helps ${long} 第1页`)
+    expect(await runHelp(images, `${long} 第1页`)).toContain('第 1/2 页')
+  })
+
+  it('帮助指令和参数都要避开更长的前缀', async () => {
+    const plugins = [{
+      plugin: 'pics', displayName: '图库',
+      commands: Array.from({ length: 8 }, (_, i) => cmd('pics', '图库', `图片${i}`, { description: '图'.repeat(60) })),
+    }]
+    const images = buildSnapshot(plugins, ['!', '!h'])
+    for (const query of ['', 'pics', '图片']) {
+      expect(await runHelp(images, query, { command: '指令' })).toContain('发送 `! helps ')
+    }
+    expect(await runHelp(buildSnapshot(plugins, ['!', '!helps 图']), '图片')).toContain('! helps 图片 2')
   })
 
   it('数字页不存在时保留完整短语的拼写建议，有该页时优先翻页', async () => {

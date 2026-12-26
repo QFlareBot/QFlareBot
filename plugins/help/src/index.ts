@@ -3,7 +3,6 @@ import {
   commandKey,
   definePlugin,
   type CommandCatalogEntry,
-  type CommandCatalogSnapshot,
   type CoreCommandsService,
   type OutgoingMessage,
   type PermissionTier,
@@ -140,33 +139,45 @@ export default definePlugin({
       usage: '/helps [插件名、指令名或关键词] [页码]',
       handler({ session, ctx, argText }) {
         const catalog = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list()
-        const prefix = catalog.prefixes[0] ?? ''
+        // 保留首选前缀，解析时按最长匹配。消息开头的空白会被运行时去掉。
+        const prefixes = catalog.prefixes.filter((p) => p === p.trimStart())
+        const prefix = prefixes[0] ?? ''
+        prefixes.sort((a, b) => b.length - a.length)
+        const helps = (args = '', innerPrefix?: string) => {
+          if (innerPrefix !== undefined) args = withPrefix(args, prefixes, innerPrefix)
+          return withPrefix(args ? `helps ${args}` : 'helps', prefixes, prefix)
+        }
         // 群聊、单聊的原生 markdown 对所有机器人开放；频道与频道私聊需单独开通，统一发纯文本
         const md = session.scene === 'group' || session.scene === 'c2c'
         const query = argText.trim()
+        const opts = { prefix, md, helps, rawQuery: query }
+        if (!query) return renderOverview(catalog.plugins, 1, opts)
 
-        if (!query) return renderOverview(catalog.plugins, 1, prefix, md)
+        // 先保留完整插件名、指令和别名，再把末尾的数字当页码。
+        const { text, queryPrefix } = stripLeadingPrefix(query, prefixes)
+        const plugins = queryPrefix ? [] : catalog.plugins
+        const plugin = findPlugin(plugins, query)
+        const commands = findCommands(catalog.commands, text)
+        if (plugin) return renderPluginDetail(plugin, 1, opts, commands, query)
+        if (commands.length) return renderCommandDetails(commands, prefix, md)
+        const page = queryPrefix ? null : parsePositivePage(query)
+        if (page !== null) return renderOverview(catalog.plugins, page, opts)
 
-        const target = resolveQuery(catalog, query)
-        if (target.kind === 'overview') return renderOverview(catalog.plugins, target.page, prefix, md, query)
-        if (target.kind === 'command') return renderCommandDetails(target.commands, prefix, md)
-        if (target.kind === 'plugin') {
-          const { plugin, commands, term, page } = target
-          const others = commands.filter((c) => c.plugin !== plugin.plugin)
-          return renderPluginDetail(plugin, page, prefix, md, others, term, query)
-        }
+        const normalized = singleLine(text)
+        const paged = parsePageQuery(normalized)
+        const term = paged?.term ?? normalized
+        const owner = paged && findPlugin(plugins, term)
+        if (paged && owner) return renderPluginDetail(owner, paged.page, opts, findCommands(catalog.commands, term), term)
 
-        let search = searchCommands(catalog.commands, target.term, target.page)
-        // 数字页不存在时，再用完整短语查找关键词或拼写建议。
-        if (target.phrase && search.page > search.total) {
-          const phrase = searchCommands(catalog.commands, target.phrase)
-          if (phrase.hits.length) search = phrase
+        let search = searchCommands(catalog.commands, term, paged?.page)
+        // 裸数字可能属于「gpt 4」这样的短语。显式「第4页」不能被相似拼写截走。
+        if (paged && search.page > search.total) {
+          const phrase = searchCommands(catalog.commands, normalized)
+          if (phrase.hasKeywords || (!paged.explicit && phrase.hits.length)) search = phrase
         }
         return renderSearch(search, {
-          pageCmd: (p) => `${prefix}helps ${searchPageQuery(catalog, target.queryPrefix, search.term, p)}`,
-          rawQuery: query,
-          prefix,
-          md,
+          ...opts,
+          pageCmd: (p) => helps(searchPageQuery(search, plugins, p), queryPrefix),
         })
       },
     },
@@ -176,51 +187,38 @@ export default definePlugin({
 const parsePositivePage = (text: string): number | null =>
   /^[1-9]\d{0,3}$/.test(text) ? Number(text) : null
 
-function parsePageQuery(query: string): { term: string; page: number } | null {
+function parsePageQuery(query: string) {
   const split = query.lastIndexOf(' ')
   if (split < 0) return null
-  const page = parsePositivePage(query.slice(split + 1).replace(/^第0*([1-9]\d*)页$/, '$1'))
-  return page === null ? null : { term: query.slice(0, split), page }
+  const suffix = query.slice(split + 1)
+  const explicit = /^第0*([1-9]\d*)页$/.exec(suffix)
+  const page = parsePositivePage(explicit?.[1] ?? suffix)
+  return page === null ? null : { term: query.slice(0, split), page, explicit: !!explicit }
 }
 
-function resolveQuery(catalog: CommandCatalogSnapshot, query: string) {
-  const { text, queryPrefix } = stripLeadingPrefix(query, catalog.prefixes)
-  const plugin = !queryPrefix && findPlugin(catalog.plugins, query)
-  const commands = findCommands(catalog.commands, text)
-  if (plugin) return { kind: 'plugin', plugin, commands, term: query, page: 1 } as const
-  if (commands.length) return { kind: 'command', commands } as const
-
-  // 所有页码语法都让位于已有的完整插件名、指令和别名。
-  const page = queryPrefix ? null : parsePositivePage(query)
-  if (page !== null) return { kind: 'overview', page } as const
-  const normalized = singleLine(text)
-  const paged = parsePageQuery(normalized)
-  const owner = paged && !queryPrefix && findPlugin(catalog.plugins, paged.term)
-  if (paged && owner) {
-    return { kind: 'plugin', plugin: owner, commands: findCommands(catalog.commands, paged.term), ...paged } as const
-  }
-
-  return {
-    kind: 'search', queryPrefix, term: paged?.term ?? normalized, page: paged?.page ?? 1,
-    phrase: paged ? normalized : '',
-  } as const
+// 用完整的指令和参数验证前缀。空格仍有歧义时改用最长前缀。
+function withPrefix(text: string, prefixes: readonly string[], prefix: string) {
+  if (stripLeadingPrefix(prefix + text, prefixes).text === text) return prefix + text
+  if (prefix && stripLeadingPrefix(`${prefix} ${text}`, prefixes).text === text) return `${prefix} ${text}`
+  return (prefixes[0] ?? '') + text
 }
 
-function searchPageQuery(catalog: CommandCatalogSnapshot, queryPrefix: string, term: string, page: number) {
-  let keyword = queryPrefix + term
-  // 「/ 2」会把字面量 / 吃成前缀。用最长前缀和空格隔开，避免 ! 与 !x 等前缀互相遮挡。
-  if (stripLeadingPrefix(`${keyword} ${page}`, catalog.prefixes).text !== `${term} ${page}`) {
-    const longest = catalog.prefixes.reduce((a, b) => a.length >= b.length ? a : b, '')
-    keyword = `${longest} ${term}`
+function searchPageQuery(search: ReturnType<typeof searchCommands>, plugins: readonly PluginCommandCatalog[], page: number) {
+  // 重名的指令或别名一定就在搜索结果中。只收集一次，不为每种页码重扫目录。
+  const taken = new Set<string>()
+  for (const cmd of search.hits) {
+    taken.add(commandKey(cmd.name))
+    for (const alias of cmd.aliases) taken.add(commandKey(alias))
   }
-  // 复用实际解析结果避开老指令和别名，连「第2页」都重名时仍可用「第02页」。
-  let query = `${keyword} ${page}`
-  for (let digits = String(page); query.length <= MAX_FOOTER_BYTES; digits = '0' + digits) {
-    const target = resolveQuery(catalog, query)
-    if (target.kind === 'search' && target.term === term && target.page === page) break
-    query = `${keyword} 第${digits}页`
+  for (const plugin of plugins) {
+    taken.add(commandKey(plugin.plugin))
+    taken.add(commandKey(plugin.displayName))
   }
-  return query
+  const key = commandKey(search.term)
+  if (!taken.has(`${key} ${page}`)) return `${search.term} ${page}`
+  let digits = String(page)
+  while (taken.has(`${key} 第${digits}页`)) digits = '0' + digits
+  return `${search.term} 第${digits}页`
 }
 
 function findPlugin(
@@ -236,11 +234,10 @@ function findPlugin(
 }
 
 function stripLeadingPrefix(query: string, prefixes: readonly string[]) {
-  for (const prefix of prefixes.filter(Boolean).sort((a, b) => b.length - a.length)) {
+  for (const prefix of prefixes) {
     if (!query.startsWith(prefix)) continue
-    const rest = query.slice(prefix.length)
-    const text = rest.trimStart()
-    if (text) return { text, queryPrefix: text === rest ? prefix : `${prefix} ` }
+    const text = query.slice(prefix.length).trimStart()
+    if (text) return { text, queryPrefix: prefix }
   }
   return { text: query, queryPrefix: '' }
 }
@@ -429,15 +426,14 @@ function packWithOmit(
 function formatOtherCommandsSection(
   commands: readonly CommandCatalogEntry[],
   query: string,
-  prefix: string,
-  md: boolean,
+  { prefix, md, helps }: HelpOptions,
   maxBytes: number,
 ): string {
   const heading = md ? '**其他插件中的同名指令**' : '【其他插件中的同名指令】'
   const availAfterHeading = maxBytes - byteLength(heading) - 1
   if (availAfterHeading < 0) return ''
   const q = cleanText(query, NOT_FOUND_QUERY_MAX_CHARS)
-  const rawHint = prefix && q ? `发送 ${fmtCode(`${prefix}helps ${prefix}${q}`, md)} 查看指令详情` : ''
+  const rawHint = prefix && q ? `发送 ${fmtCode(helps(q, prefix), md)} 查看指令详情` : ''
   const hint = rawHint && byteLength(rawHint) <= Math.floor(availAfterHeading / 2) ? rawHint : ''
   const budget = Math.max(0, availAfterHeading - (hint ? byteLength(hint) + 1 : 0))
   const lineMax = Math.min(300, Math.max(0, commands.length > 1 ? budget - 40 : budget))
@@ -453,12 +449,16 @@ function formatOtherCommandsSection(
 
 type PageBlock = string | { text: string; forceNewPage?: boolean }
 
-interface PageNavOpts {
-  pageCmd: (nextPage: number) => string
-  footerExtra?: string
-  rawQuery: string
+interface HelpOptions {
   prefix: string
   md: boolean
+  rawQuery: string
+  helps: (args?: string, innerPrefix?: string) => string
+}
+
+interface PageNavOpts extends HelpOptions {
+  pageCmd: (nextPage: number) => string
+  footerExtra?: string
 }
 
 function buildPageNav(page: number, total: number, opts: PageNavOpts): string {
@@ -555,7 +555,7 @@ function renderPage(
   bodyFor: (budget: number) => string,
 ): OutgoingMessage {
   if (page < 1 || page > total) {
-    if (total <= 1) return renderNotFound(opts.rawQuery, opts.prefix, opts.md)
+    if (total <= 1) return renderNotFound(opts)
     const full = `页码 ${page} 超出范围（共 ${total} 页），发送 ${fmtCode(opts.pageCmd(1), opts.md)} 查看首页。`
     const short = `页码 ${page} 超出范围（共 ${total} 页）。`
     return reply(byteLength(full) <= MAX_MESSAGE_BYTES ? full : short, opts.md)
@@ -574,28 +574,25 @@ function renderPage(
 function renderOverview(
   plugins: readonly PluginCommandCatalog[],
   page: number,
-  prefix: string,
-  md: boolean,
-  rawQuery?: string,
+  opts: HelpOptions,
 ): OutgoingMessage {
+  const { prefix, md, helps } = opts
   if (plugins.length === 0) {
     return page === 1
       ? reply('当前会话没有可用的指令。', md)
-      : renderNotFound(rawQuery ?? String(page), prefix, md)
+      : renderNotFound(opts)
   }
 
   const header = md ? '**可用指令**' : '可用指令'
-  const rawHint = `发送 ${fmtCode(`${prefix}helps <插件名、指令或关键词>`, md)} 查找指令`
+  const rawHint = `发送 ${fmtCode(helps('<插件名、指令或关键词>'), md)} 查找指令`
   const hint = byteLength(rawHint) <= 180 ? rawHint : ''
   const pageOpts = {
     firstHeader: header,
     contHeader: header,
     singleFooter: hint,
-    pageCmd: (p: number) => `${prefix}helps ${p}`,
+    ...opts,
+    pageCmd: (p: number) => helps(String(p)),
     footerExtra: hint,
-    rawQuery: rawQuery ?? String(page),
-    prefix,
-    md,
   }
 
   const sections = plugins.map((plugin) => {
@@ -627,12 +624,12 @@ function renderOverview(
 function renderPluginDetail(
   plugin: PluginCommandCatalog,
   page: number,
-  prefix: string,
-  md: boolean,
-  otherCommands: readonly CommandCatalogEntry[],
+  opts: HelpOptions,
+  commands: readonly CommandCatalogEntry[],
   query: string,
-  rawQuery?: string,
 ): OutgoingMessage {
+  const { prefix, md, helps } = opts
+  const otherCommands = commands.filter((c) => c.plugin !== plugin.plugin)
   const heading = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true })
   const contHeader = formatPluginTitle(plugin.plugin, plugin.displayName, md, { bold: true, continuation: true })
   const rawDesc = cleanText(plugin.description, DETAIL_DESC_MAX_CHARS)
@@ -642,10 +639,8 @@ function renderPluginDetail(
   const pageOpts = {
     firstHeader,
     contHeader,
-    pageCmd: (p: number) => `${prefix}helps ${pluginId} ${p}`,
-    rawQuery: rawQuery ?? query,
-    prefix,
-    md,
+    ...opts,
+    pageCmd: (p: number) => helps(`${pluginId} ${p}`),
   }
 
   const footerReserve = sampleFooterReserve(pageOpts)
@@ -659,7 +654,7 @@ function renderPluginDetail(
     .map((cmd) => formatCommandBlock(cmd, prefix, md, false, blockBudget))
     .filter(Boolean)
   if (otherCommands.length > 0) {
-    const other = formatOtherCommandsSection(otherCommands, query, prefix, md, blockBudget)
+    const other = formatOtherCommandsSection(otherCommands, query, opts, blockBudget)
     if (other) blocks.push(other)
   }
 
@@ -677,12 +672,12 @@ function renderCommandDetails(
   return reply(kept.join('\n\n'), md)
 }
 
-function renderNotFound(query: string, prefix: string, md: boolean): OutgoingMessage {
-  const q = cleanText(query, NOT_FOUND_QUERY_MAX_CHARS)
+function renderNotFound({ rawQuery, md, helps }: HelpOptions): OutgoingMessage {
+  const q = cleanText(rawQuery, NOT_FOUND_QUERY_MAX_CHARS)
   const head = md
     ? `未找到与 ${inlineCode(q)} 匹配的插件或指令`
     : `未找到与「${q}」匹配的插件或指令`
-  const full = `${head}，发送 ${fmtCode(`${prefix}helps`, md)} 查看全部可用指令。`
+  const full = `${head}，发送 ${fmtCode(helps(), md)} 查看全部可用指令。`
   if (byteLength(full) <= MAX_MESSAGE_BYTES) return reply(full, md)
   const short = `${head}。`
   return reply(byteLength(short) <= MAX_MESSAGE_BYTES ? short : '未找到匹配的插件或指令。', md)
