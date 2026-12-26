@@ -6,8 +6,9 @@ import type { BuildRecord } from '@qqbot/projector/runtime'
 import { buildsApi, resolveBuildTargets } from './buildTrigger.js'
 import { error, json } from './http.js'
 import {
+  BUILD_NOT_FOUND,
+  BUILD_STALE,
   clearPluginBuildErrors,
-  getTriggeredBuild,
   listInFlightInstalls,
   listInstalls,
   updateInstallById,
@@ -38,13 +39,7 @@ function oneRowPerBuild(rows: readonly InstallRecord[]): InstallRecord[] {
   return rows.filter((row) => !row.buildUuid || builds.get(row.buildUuid) === row)
 }
 
-/** 旧部署分两次写入 UUID 和 build 行。仅在缺行且即将判超时时复核，老账本确实缺行则沿用回退时间。 */
-async function expired(db: D1Database, row: InstallRecord, maxAge: number): Promise<boolean> {
-  if (Date.now() - row.ts <= maxAge) return false
-  if (!row.buildUuid || row.action === 'build') return true
-  const trigger = await getTriggeredBuild(db, row.buildUuid)
-  return !trigger || Date.now() - trigger.ts > maxAge
-}
+const STALE_MS = 24 * 60 * 60 * 1000
 
 /**
  * 把账本里还在进行中的记录与 Cloudflare 的构建状态对齐，并收敛卡死的记录。
@@ -63,13 +58,12 @@ async function syncBuildLedger(
   const api = buildsApi(scope, deps)
   let syncError: string | null = null
   let byUuid: Map<string, BuildRecord> | null = null
-  const hasInFlight = rows.some((r) => r.buildUuid && inFlight(r))
   if (!api) {
     // 装过插件但没有 Builds 凭据：状态永远同步不了，如实告知
     if (rows.some(inFlight)) {
       syncError = '未配置 CF_ACCOUNT_ID / CF_BUILDS_TOKEN，无法同步构建状态'
     }
-  } else if (hasInFlight) {
+  } else if (rows.some((r) => r.buildUuid)) {
     let workerTag: string | null = null
     try {
       workerTag = (await resolveBuildTargets(scope, deps))?.workerTag ?? null
@@ -95,7 +89,7 @@ async function syncBuildLedger(
     const succeededUuids = new Set<string>()
     // 按 build_uuid 去重：这次构建并进来的安装、升级、卸载与构建本身共用一个 uuid，一条 UPDATE 就全改了。
     for (const row of groups) {
-      if (!row.buildUuid || !inFlight(row)) continue
+      if (!row.buildUuid) continue
       const build = byUuid.get(row.buildUuid)
       if (!build) continue
       const { status: next, cfStatus } = buildToInstallState(build)
@@ -103,7 +97,7 @@ async function syncBuildLedger(
       const changed = rows.some(
         (r) =>
           r.buildUuid === row.buildUuid &&
-          inFlight(r) &&
+          (inFlight(r) || build.build_outcome) &&
           (next !== r.status || (cfStatus && cfStatus !== r.cfStatus) || (commitHash && commitHash !== r.commitHash)),
       )
       if (changed) {
@@ -117,14 +111,11 @@ async function syncBuildLedger(
       }
     }
     // 构建列表里找不到的 in-flight 记录：超过 30 分钟仍不出现即收敛（同一个 uuid 只改一次，patchBuildRows 把同伴一起改成终态）
-    const NOT_FOUND_MS = 30 * 60 * 1000
+    const cutoff = Date.now() - 30 * 60 * 1000
     for (const row of groups) {
       if (!row.buildUuid || !inFlight(row)) continue
-      if (!byUuid.has(row.buildUuid) && (await expired(db, row, NOT_FOUND_MS))) {
-        const message =
-          'Cloudflare 构建列表中找不到该构建：可能已超出 Builds API 的返回范围（构建太多），' +
-          '也可能是配置了 CF_WORKER_TAG 但填成了 worker 名字（应填 workers/scripts 返回的 tag）'
-        await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', cfStatus: 'not_found', error: message })
+      if (!byUuid.has(row.buildUuid) && row.ts < cutoff) {
+        await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', cfStatus: 'not_found', error: BUILD_NOT_FOUND }, cutoff)
       }
     }
     // 只在成功的构建是最新的（没有更新或同期的失败/进行中构建，也没有后续尚未构建的 pending 改动）时清空构建错误：
@@ -177,27 +168,27 @@ async function patchBuildRows(
   rows: InstallRecord[],
   buildUuid: string,
   patch: { status: InstallRecord['status']; cfStatus?: string | null; commitHash?: string | null; error?: string },
+  expiredBefore?: number,
 ): Promise<boolean> {
-  if (!(await updateInstallByBuildUuid(db, buildUuid, patch))) return false
+  if (!(await updateInstallByBuildUuid(db, buildUuid, patch, expiredBefore))) return false
   for (const r of rows) {
-    if (r.buildUuid !== buildUuid) continue
+    if (r.buildUuid !== buildUuid || (!inFlight(r) && patch.status === 'building')) continue
     r.status = patch.status
     if (patch.cfStatus) r.cfStatus = patch.cfStatus
     if (patch.commitHash) r.commitHash = patch.commitHash
-    if (patch.error) r.error = r.error ?? patch.error
+    if (!r.error || r.error === BUILD_NOT_FOUND || r.error === BUILD_STALE) r.error = patch.error ?? null
   }
   return true
 }
 
 /** 卡死收敛：超过 24h 仍是非终态的记录按失败处理，避免账本永远"构建中"或"待构建"。纯 D1，不联网 */
 async function settleStaleRecords(db: D1Database, rows: InstallRecord[], groups = oneRowPerBuild(rows)): Promise<void> {
-  const STALE_MS = 24 * 60 * 60 * 1000
-  const buildingStaleMessage = '构建状态超过 24h 未同步，已按失败处理（实际结果未知）'
+  const cutoff = Date.now() - STALE_MS
   const stagedStaleMessage = '暂存超过 24h 未触发构建，可点重新构建或撤销'
   for (const row of groups) {
-    if (!inFlight(row) || !(await expired(db, row, STALE_MS))) continue
+    if (!inFlight(row) || row.ts >= cutoff) continue
     if (row.buildUuid) {
-      await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', error: buildingStaleMessage })
+      await patchBuildRows(db, rows, row.buildUuid, { status: 'failed', error: BUILD_STALE }, cutoff)
     } else {
       await updateInstallById(db, row.id, { status: 'failed', error: stagedStaleMessage })
       row.status = 'failed'
@@ -247,7 +238,8 @@ export async function syncBuildLedgerOnSchedule(
 export async function listBuildsStatus(scope: RequestScope, deps: AdminDeps): Promise<Response> {
   const db = scope.env.DB ?? null
   if (!db) return error('未绑定 D1，无安装记录', 503)
-  const active = await listInFlightInstalls(db)
+  // 24 小时收敛后，面板还能再复核一天。空闲 Cron 不会为这些记录持续联网。
+  const active = await listInFlightInstalls(db, Date.now() - 2 * STALE_MS)
   const syncError = active.length ? await syncBuildLedger(db, active, scope, deps) : null
   const rows = await listInstalls(db, 50)
   return json({ ok: true, builds: rows, ...(syncError ? { syncError } : {}) })

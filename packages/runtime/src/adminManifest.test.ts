@@ -5,11 +5,13 @@ import { issueSession } from './auth.js'
 import { createRuntime } from './runtime.js'
 import {
   addPendingCleanup,
+  attachBuildError,
   insertInstall,
   listInstalls,
   listRetiredDoClasses,
   markPendingBuilding,
   resetManifestSchema,
+  updateInstallByBuildUuid,
   upsertManifestPlugin,
 } from './manifestStore.js'
 import { resetSnapshotCache } from './store.js'
@@ -1099,9 +1101,7 @@ describe('GET /admin/manifest/plugins：D1 清单与线上的对照', () => {
     expect(list.inSync).toBe(false)
 
     // 构建失败：线上保持原样，hello 还在 D1 里
-    await env.DB!.prepare("UPDATE rt_installs SET status = ?, cf_status = ?, commit_hash = ?, error = COALESCE(error, ?) WHERE build_uuid = ?")
-      .bind('failed', 'fail', null, '构建未成功：fail', 'build-9')
-      .run()
+    await updateInstallByBuildUuid(env.DB!, 'build-9', { status: 'failed', cfStatus: 'fail', error: '构建未成功：fail' })
 
     const remove = await call('/admin/manifest/plugins/hello', { method: 'DELETE', headers: { authorization: `Bearer ${ADMIN}` } })
     expect(remove.status).toBe(200)
@@ -1656,6 +1656,17 @@ describe('Cron 账本同步：只剩不用联网的 pending 时不写 KV', () =>
     await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h', status: 'building', buildUuid: 'b-1' })
     await cronTick(runtime, env)
     expect(env.KV.store.has('rt:cf_ledger_synced_at')).toBe(false)
+    expect(calls).toEqual([])
+  })
+
+  it('本地超时不让空闲 Cron 持续联网，超过 48 小时后面板也停止复核', async () => {
+    const { runtime, db, env, calls } = offline()
+    await insertInstall(db, { action: 'build', name: null, source: null, manifestHash: 'h', status: 'building', buildUuid: 'old' }, Date.now() - 49 * 3600_000)
+    await cronTick(runtime, env)
+    expect((await listInstalls(db))[0]?.status).toBe('failed')
+    calls.length = 0
+    await cronTick(runtime, env)
+    await ledger((path, init) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext()))
     expect(calls).toEqual([])
   })
 
@@ -2257,9 +2268,41 @@ describe('构建账本状态竞态防护', () => {
     }
     const runtime = createRuntime({ plugins: [], fetchImpl })
     const env = createEnv({ DB: db, CF_ACCOUNT_ID: 'acc', CF_BUILDS_TOKEN: 'tok', CF_WORKER_TAG: 'tag', CF_TRIGGER_UUID: 'trig-1' })
+    const prepare = vi.spyOn(db, 'prepare')
     const rows = await ledger((path, init) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext()))
     expect(rows.filter((r) => r.buildUuid === 'just-started').map((r) => r.status)).toEqual(['building', 'building'])
     expect(rows.find((r) => r.buildUuid === 'legacy')?.status).toBe('failed')
+    expect(prepare.mock.calls.filter(([sql]) => sql.startsWith('SELECT') && sql.includes('FROM rt_installs'))).toHaveLength(2)
+  })
+
+  it.each([
+    { age: 31, outcome: 'success' },
+    { age: 31, outcome: 'fail' },
+    { age: 25 * 60, outcome: 'success' },
+  ])('本地超时（$age 分钟）可由平台 $outcome 纠正，不能被 running 覆盖', async ({ age, outcome }) => {
+    const db = createManifestD1()
+    const build = { action: 'build', name: null, source: null, manifestHash: 'h', status: 'building' } as const
+    const ts = Date.now() - age * 60_000
+    for (const buildUuid of ['timeout', 'details']) await insertInstall(db, { ...build, buildUuid }, ts)
+    const items: Array<Record<string, unknown>> = []
+    const runtime = createRuntime({ plugins: [], fetchImpl: createFetchMock({}, items) })
+    const env = createEnv({ DB: db, CF_ACCOUNT_ID: 'acc', CF_BUILDS_TOKEN: 'tok', CF_WORKER_TAG: 'tag', CF_TRIGGER_UUID: 'trig-1' })
+    const refresh = () => ledger((path, init) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext()))
+    const running = ['timeout', 'details'].map((build_uuid) => ({ build_uuid, status: 'running' }))
+    if (age > 24 * 60) items.push(...running)
+    expect((await refresh()).every((row) => row.status === 'failed')).toBe(true)
+    await attachBuildError(db, 'details', '编译错误')
+    items.splice(0, items.length, ...running)
+    expect((await refresh()).every((row) => row.status === 'failed')).toBe(true)
+    items.splice(0, items.length, ...running.map(({ build_uuid }) => ({ build_uuid, build_outcome: outcome })))
+    await refresh()
+    for (const row of await listInstalls(db)) {
+      expect(row).toMatchObject({
+        status: outcome === 'success' ? 'ok' : 'failed',
+        cfStatus: outcome,
+        error: row.buildUuid === 'details' ? '编译错误' : outcome === 'success' ? null : '构建未成功：fail',
+      })
+    }
   })
 
   it.each([

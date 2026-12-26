@@ -192,6 +192,9 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
 } {
   const plugins = new Map<string, Record<string, unknown>>()
   const installs = new Map<string, Record<string, unknown>>()
+  const unconfirmed = (row: Record<string, unknown>) =>
+    row.status === 'failed' && row.build_uuid != null && row.error != null &&
+    (row.cf_status == null || ['not_found', 'queued', 'initializing', 'running', 'stopped'].includes(String(row.cf_status)))
   const cleanups = new Map<string, Record<string, unknown>>()
   const retiredDo = new Map<string, Record<string, unknown>>()
   const apiTokens = new Map<string, Record<string, unknown>>()
@@ -330,10 +333,10 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
           }
           return { meta: { changes } }
         }
-        if (sql.startsWith('UPDATE rt_installs SET error = COALESCE(error, ?) WHERE build_uuid = ?')) {
-          const [message, build_uuid] = params as [string, string]
+        if (sql.startsWith('UPDATE rt_installs SET error = COALESCE(')) {
+          const [missing, stale, message, build_uuid] = params
           for (const row of installs.values()) {
-            if (row.build_uuid === build_uuid) row.error = row.error ?? message
+            if (row.build_uuid === build_uuid && (row.error == null || row.error === missing || row.error === stale)) row.error = message
           }
           return { meta: { changes: 1 } }
         }
@@ -347,26 +350,23 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
           return { meta: { changes: 1 } }
         }
         if (sql.startsWith('UPDATE rt_installs SET status = ?')) {
-          const [status, cf_status, commit_hash, error, build_uuid] = params as [
-            string,
-            string | null,
-            string | null,
-            string | null,
-            string,
-          ]
-          // 老语句是 cf_status = ?（照写 NULL），新语句是 COALESCE(?, cf_status)（没给就保留）：按 SQL 分别模拟
-          const keep = sql.includes('COALESCE(?, cf_status)')
+          const [status, cf_status, commit_hash, missing, stale, error, build_uuid, triggerUuid, cutoff] = params
+          if (sql.includes('NOT EXISTS')) {
+            const recent = [...installs.values()].some((r) =>
+              r.action === 'build' && r.build_uuid === triggerUuid && Number(r.ts) >= Number(cutoff),
+            )
+            if (recent) return { meta: { changes: 0 } }
+          }
+          const confirmed = sql.includes("cf_status IN ('not_found'")
           let changes = 0
           for (const row of installs.values()) {
-            if (sql.includes("status IN ('pending', 'building')") && row.status !== 'pending' && row.status !== 'building') continue
-            if (row.build_uuid === build_uuid) {
-              row.status = status
-              row.cf_status = keep ? (cf_status ?? row.cf_status ?? null) : cf_status
-              row.commit_hash = keep ? (commit_hash ?? row.commit_hash ?? null) : commit_hash
-              // 与 SQL 的 COALESCE(error, ?) 一致：已有的错误不被覆盖
-              row.error = row.error ?? error
-              changes++
-            }
+            if (row.build_uuid !== build_uuid) continue
+            if (row.status !== 'pending' && row.status !== 'building' && !(confirmed && unconfirmed(row))) continue
+            row.status = status
+            row.cf_status = cf_status ?? row.cf_status
+            row.commit_hash = commit_hash ?? row.commit_hash
+            if (row.error == null || row.error === missing || row.error === stale) row.error = error
+            changes++
           }
           return { meta: { changes } }
         }
@@ -405,8 +405,9 @@ export function createManifestD1(options: { legacy?: boolean } = {}): D1Database
           const results = [...installs.values()].sort((a, b) => (b.ts as number) - (a.ts as number)).slice(0, limit)
           return { results } as { results: T[] }
         }
-        if (sql.includes("FROM rt_installs WHERE status IN ('pending', 'building') ORDER BY ts DESC")) {
-          const results = [...installs.values()].filter((r) => r.status === 'pending' || r.status === 'building')
+        if (sql.includes("FROM rt_installs WHERE status IN ('pending', 'building')")) {
+          const results = [...installs.values()].filter((r) => r.status === 'pending' || r.status === 'building' ||
+            (params.length > 0 && unconfirmed(r) && Number(r.ts) >= Number(params[0])))
             .sort((a, b) => (b.ts as number) - (a.ts as number))
           return { results } as { results: T[] }
         }

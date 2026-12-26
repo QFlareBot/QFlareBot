@@ -7,6 +7,15 @@ const TABLE_INSTALLS = 'rt_installs'
 const TABLE_CLEANUPS = 'rt_pending_cleanups'
 const TABLE_RETIRED_DO = 'rt_retired_do_classes'
 const IN_FLIGHT = "status IN ('pending', 'building')"
+// 本地判超时的行保留了 Cloudflare 的进行阶段（或尚未拿到状态），没有收到平台终态。
+const UNCONFIRMED = `status = 'failed' AND build_uuid IS NOT NULL AND error IS NOT NULL
+  AND (cf_status IS NULL OR cf_status IN ('not_found', 'queued', 'initializing', 'running', 'stopped'))`
+export const BUILD_NOT_FOUND =
+  'Cloudflare 构建列表中找不到该构建：可能已超出 Builds API 的返回范围（构建太多），' +
+  '也可能是配置了 CF_WORKER_TAG 但填成了 worker 名字（应填 workers/scripts 返回的 tag）'
+export const BUILD_STALE = '构建状态超过 24h 未同步，已按失败处理（实际结果未知）'
+// 只替换框架自己的超时提示，保留构建机回报的具体错误。
+const MERGE_ERROR = 'COALESCE(NULLIF(NULLIF(error, ?), ?), ?)'
 const INSTALL_FIELDS = 'id, action, name, source, manifest_hash, build_uuid, cf_status, status, commit_hash, error, ts'
 
 const SCHEMA = [
@@ -521,21 +530,35 @@ export async function updateInstallByBuildUuid(
   db: D1Database,
   buildUuid: string,
   patch: { status: InstallRecord['status']; cfStatus?: string | null; commitHash?: string | null; error?: string | null },
+  expiredBefore?: number,
 ): Promise<boolean> {
   await ensureSchema(db)
+  const confirmed = patch.status === 'ok' || (patch.status === 'failed' && patch.cfStatus && patch.cfStatus !== 'not_found')
+  const eligible = confirmed ? `(${IN_FLIGHT} OR (${UNCONFIRMED}))` : IN_FLIGHT
+  // 旧部署可能刚补写 build 行。与超时写入同一条语句复核触发时间，避免逐条查询和读写间隙。
+  const guard = expiredBefore === undefined
+    ? ''
+    : `AND NOT EXISTS (SELECT 1 FROM ${TABLE_INSTALLS} WHERE action = 'build' AND build_uuid = ? AND ts >= ?)`
   const result = await db
     .prepare(
-      `UPDATE ${TABLE_INSTALLS} SET status = ?, cf_status = COALESCE(?, cf_status), commit_hash = COALESCE(?, commit_hash), error = COALESCE(error, ?) WHERE build_uuid = ? AND ${IN_FLIGHT}`,
+      `UPDATE ${TABLE_INSTALLS} SET status = ?, cf_status = COALESCE(?, cf_status), commit_hash = COALESCE(?, commit_hash),
+       error = ${MERGE_ERROR} WHERE build_uuid = ? AND ${eligible} ${guard}`,
     )
-    .bind(patch.status, patch.cfStatus ?? null, patch.commitHash ?? null, patch.error ?? null, buildUuid)
+    .bind(
+      patch.status, patch.cfStatus ?? null, patch.commitHash ?? null, BUILD_NOT_FOUND, BUILD_STALE, patch.error ?? null, buildUuid,
+      ...(expiredBefore === undefined ? [] : [buildUuid, expiredBefore]),
+    )
     .run()
   return result.meta.changes > 0
 }
 
-/** 构建机回报的失败原因记到这次构建的全部账本记录上（已有错误的不覆盖） */
+/** 构建机回报的失败原因只替换本地超时提示，不覆盖已有的具体错误。 */
 export async function attachBuildError(db: D1Database, buildUuid: string, message: string): Promise<void> {
   await ensureSchema(db)
-  await db.prepare(`UPDATE ${TABLE_INSTALLS} SET error = COALESCE(error, ?) WHERE build_uuid = ?`).bind(message, buildUuid).run()
+  await db
+    .prepare(`UPDATE ${TABLE_INSTALLS} SET error = ${MERGE_ERROR} WHERE build_uuid = ?`)
+    .bind(BUILD_NOT_FOUND, BUILD_STALE, message, buildUuid)
+    .run()
 }
 
 export async function listInstalls(db: D1Database, limit = 50): Promise<InstallRecord[]> {
@@ -547,12 +570,12 @@ export async function listInstalls(db: D1Database, limit = 50): Promise<InstallR
   return results.map(rowToInstall)
 }
 
-/** 同步和构建决策覆盖账本里所有在途记录，面板的历史展示条数单独限制。 */
-export async function listInFlightInstalls(db: D1Database): Promise<InstallRecord[]> {
+/** 构建决策只看在途记录，面板主动刷新时还可复核近期的本地超时。 */
+export async function listInFlightInstalls(db: D1Database, retryTimeoutsSince?: number): Promise<InstallRecord[]> {
   await ensureSchema(db)
-  const { results } = await db
-    .prepare(`SELECT ${INSTALL_FIELDS} FROM ${TABLE_INSTALLS} WHERE ${IN_FLIGHT} ORDER BY ts DESC`)
-    .all<Record<string, unknown>>()
+  const retry = retryTimeoutsSince === undefined ? '' : ` OR (${UNCONFIRMED} AND ts >= ?)`
+  const query = db.prepare(`SELECT ${INSTALL_FIELDS} FROM ${TABLE_INSTALLS} WHERE ${IN_FLIGHT}${retry} ORDER BY ts DESC`)
+  const { results } = await (retryTimeoutsSince === undefined ? query : query.bind(retryTimeoutsSince)).all<Record<string, unknown>>()
   return results.map(rowToInstall)
 }
 
