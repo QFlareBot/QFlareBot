@@ -98,7 +98,7 @@ describe('SettingsPage', () => {
     expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 3, admins: ['admin-3'] })
   })
 
-  it.each([false, true])('保存回复途中才编辑名单，撤销时恢复远端名单（再次尝试保存 %s）', async (retry) => {
+  it.each(['直接撤销', '重试后撤销', '输入远端值'])('保存回复途中才编辑名单，%s', async (mode) => {
     vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
     const pending = deferred<{ ok: true; snapshot: Snapshot }>()
     const other = { ...SNAPSHOT_FIXTURE, revision: 2, admins: ['other'] }
@@ -117,10 +117,18 @@ describe('SettingsPage', () => {
     await wrapper.get('#deny-reply').setValue('拒绝')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
-    await wrapper.get('#admins').setValue('draft')
+    await wrapper.get('#admins').setValue(mode === '输入远端值' ? 'other' : 'draft')
     pending.resolve({ ok: true, snapshot: latest })
     await flushPromises()
-    if (retry) {
+    if (mode === '输入远端值') {
+      expect(wrapper.text()).not.toContain('未保存')
+      await wrapper.get('#admins').setValue('openid-admin-1')
+      await wrapper.get('form').trigger('submit')
+      await flushPromises()
+      expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 3, admins: ['openid-admin-1'] })
+      return
+    }
+    if (mode === '重试后撤销') {
       await wrapper.get('form').trigger('submit')
       await flushPromises()
       expect(patch).toHaveBeenCalledTimes(3)
@@ -134,23 +142,71 @@ describe('SettingsPage', () => {
     expect(wrapper.text()).not.toContain('未保存')
   })
 
-  it('两页都改管理员时保留本页草稿，不自动覆盖另一页的保存', async () => {
+  async function conflictOn(field: string) {
     vi.spyOn(api, 'status').mockResolvedValue(STATUS_FIXTURE)
+    const latest = field === '#admins'
+      ? { ...SNAPSHOT_FIXTURE, revision: 2, admins: ['other'] }
+      : { ...SNAPSHOT_FIXTURE, revision: 2, permissionDeniedReply: '仅管理员' }
     vi.spyOn(api, 'snapshot')
       .mockResolvedValueOnce({ ok: true, snapshot: SNAPSHOT_FIXTURE })
-      .mockResolvedValueOnce({ ok: true, snapshot: { ...SNAPSHOT_FIXTURE, revision: 2, admins: ['other'] } })
-    const patch = vi.spyOn(api, 'patchSettings').mockRejectedValue(new ApiError(409, '快照已被修改'))
+      .mockResolvedValue({ ok: true, snapshot: latest })
+    const patch = vi.spyOn(api, 'patchSettings').mockRejectedValueOnce(new ApiError(409, '快照已被修改'))
     wrapper = mount(PermissionSection)
     await flushPromises()
-    await wrapper.get('#admins').setValue('draft')
+    await wrapper.get(field).setValue('draft')
     await wrapper.get('form').trigger('submit')
     await flushPromises()
     expect(patch).toHaveBeenCalledTimes(1)
-    expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('draft')
+    expect(wrapper.get<HTMLInputElement>(field).element.value).toBe('draft')
     expect(wrapper.text()).toContain('未保存')
-    await wrapper.findAll('button').find((b) => b.text() === '撤销修改')!.trigger('click')
-    expect(wrapper.get<HTMLInputElement>('#admins').element.value).toBe('other')
-    expect(wrapper.text()).not.toContain('未保存')
+    return { form: wrapper, patch, latest }
+  }
+
+  it('两页都改管理员时保留本页草稿，不自动覆盖另一页的保存', async () => {
+    const { form } = await conflictOn('#admins')
+    await form.findAll('button').find((b) => b.text() === '撤销修改')!.trigger('click')
+    expect(form.get<HTMLInputElement>('#admins').element.value).toBe('other')
+    expect(form.text()).not.toContain('未保存')
+  })
+
+  it.each([
+    ['#admins', 'openid-admin-1', 'other'],
+    ['#deny-reply', '无权限执行该命令', '仅管理员'],
+  ])('冲突后把 %s 手动改回旧值仍可撤销，不提交空补丁', async (field, initial, remote) => {
+    const { form, patch } = await conflictOn(field)
+    await form.get(field).setValue(initial)
+    expect(form.text()).toContain('未保存')
+    expect(form.get<HTMLButtonElement>('button[type="submit"]').element.disabled).toBe(true)
+    await form.get('form').trigger('submit')
+    expect(patch).toHaveBeenCalledTimes(1)
+    await form.findAll('button').find((b) => b.text() === '撤销修改')!.trigger('click')
+    expect(form.get<HTMLInputElement>(field).element.value).toBe(remote)
+    expect(form.text()).not.toContain('未保存')
+  })
+
+  it('冲突后手动恢复旧名单，再改回复只合并回复，保留异地更新', async () => {
+    const { form, patch, latest } = await conflictOn('#admins')
+    patch.mockRejectedValueOnce(new ApiError(409, '快照已被修改'))
+      .mockResolvedValueOnce({ ok: true, snapshot: { ...latest, revision: 3, permissionDeniedReply: '新回复' } })
+    await form.get('#admins').setValue('openid-admin-1')
+    await form.get('#deny-reply').setValue('新回复')
+    await form.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 2, permissionDeniedReply: '新回复' })
+    expect(form.get<HTMLInputElement>('#admins').element.value).toBe('other')
+    expect(form.text()).not.toContain('未保存')
+  })
+
+  it('冲突后手动对齐远端名单，后续修改以远端版本为准', async () => {
+    const { form, patch } = await conflictOn('#admins')
+    patch.mockResolvedValueOnce({ ok: true, snapshot: { ...SNAPSHOT_FIXTURE, revision: 3 } })
+    await form.get('#admins').setValue('other')
+    expect(form.text()).not.toContain('未保存')
+    await form.get('#admins').setValue('openid-admin-1')
+    await form.get('form').trigger('submit')
+    await flushPromises()
+    expect(patch).toHaveBeenLastCalledWith({ expectedRevision: 2, admins: ['openid-admin-1'] })
+    expect(form.text()).not.toContain('未保存')
   })
 
   it('有未保存修改时点击退出登录：取消保持登录态与草稿完整，确认后清空会话并跳到 /login', async () => {

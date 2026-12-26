@@ -8,6 +8,7 @@ import type { PluginInfo } from '../api/types.js'
 import { writeBatch } from '../lib/batchInstall.js'
 import { installOrder } from '../lib/catalog.js'
 import { eachLimit } from '../lib/gitSource.js'
+import { sameList } from '../lib/listInput.js'
 import type { BuildState } from './useBuildState.js'
 import { useStatus } from './useStatus.js'
 import { useToast } from './useToast.js'
@@ -85,8 +86,16 @@ export function usePluginUpdates(build: BuildState) {
       newPermissions: res.newPermissions ?? [],
       newDurableObjects: res.newDurableObjects ?? [],
     }
+    const previous = available.value[p.name]
     available.value[p.name] = u
-    if (u.newDurableObjects.length === 0) selected.value.add(p.name)
+    if (u.newDurableObjects.length === 0) {
+      selected.value.add(p.name)
+    } else if (
+      previous?.source !== u.source || previous.sha !== u.sha || !sameList(previous.newDurableObjects, u.newDurableObjects)
+    ) {
+      // 新增 DO 的手动勾选只对当时确认的提交和类生效。
+      selected.value.delete(p.name)
+    }
     return true
   }
 

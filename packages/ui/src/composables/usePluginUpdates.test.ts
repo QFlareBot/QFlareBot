@@ -177,6 +177,28 @@ describe('usePluginUpdates', () => {
     expect(pushSpy).toHaveBeenCalledWith(expect.stringContaining('已暂存 1 个插件更新到待构建清单'), 'success')
   })
 
+  it('复查新增 DO 的更新时，只有同一候选且新增类未变才保留手动勾选', async () => {
+    const game = plugin('game')
+    pluginsRef.value = [game]
+    const updates = usePluginUpdates(mockBuild())
+    const check = vi.spyOn(api, 'checkPluginUpdate')
+    async function recheck(sha: string, classes: string[]) {
+      check.mockResolvedValueOnce({
+        ok: true, name: 'game', current: 'git:me/game@a1b2c3d4', latestSha: sha, latestVersion: null,
+        upToDate: false, latestSource: `git:me/game@${sha}`, newPermissions: [], newDurableObjects: classes,
+      })
+      await updates.checkAll()
+      return updates.selected.value.has('game')
+    }
+    expect(await recheck('b', [])).toBe(true)
+    expect(await recheck('c', ['Arena'])).toBe(false)
+    updates.toggleSelected('game', true)
+    expect(await recheck('c', ['Arena'])).toBe(true)
+    expect(await recheck('d', ['Arena'])).toBe(false)
+    updates.toggleSelected('game', true)
+    expect(await recheck('d', ['Arena', 'Room'])).toBe(false)
+  })
+
   it('检查失败时清掉过期的勾选，不再同时提示全部已是最新', async () => {
     const hello = plugin('hello')
     pluginsRef.value = [hello]

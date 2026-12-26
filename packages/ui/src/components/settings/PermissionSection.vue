@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /** 权限：Bot 管理员名单（逐条输入）与权限不足时的回复 */
-import { computed, onMounted, ref, shallowRef } from 'vue'
+import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import { api, type SettingsPatch } from '../../api/client.js'
 import type { Snapshot } from '../../api/types.js'
 import { useSettingsPatch } from '../../composables/useSettingsPatch.js'
@@ -19,10 +19,11 @@ const { saving, save, latest } = useSettingsPatch()
 const draftBase = shallowRef<Snapshot>()
 /** 读不到现有名单就不给保存：不然存进去的是空名单，把原来的管理员全清掉 */
 const loadError = ref('')
+const saved = computed(() => latest.value ?? draftBase.value)
 const admins = ref<string[]>([])
-const savedAdmins = computed(() => draftBase.value?.admins ?? [])
+const savedAdmins = computed(() => saved.value?.admins ?? [])
 const denyReply = ref('')
-const savedDenyReply = computed(() => draftBase.value?.permissionDeniedReply ?? '')
+const savedDenyReply = computed(() => saved.value?.permissionDeniedReply ?? '')
 /** 撤销时换 key 重建列表输入框，顺带清掉未提交的空行 */
 const formKey = ref(0)
 
@@ -37,13 +38,28 @@ onMounted(async () => {
   }
 })
 
-const dirty = computed(
-  () => !!draftBase.value && (!sameList(admins.value, savedAdmins.value) || denyReply.value !== savedDenyReply.value),
-)
+// 提示和撤销按最近已知的服务端值判断。冲突后退回草稿原值时，仍需核对，但不回写旧值。
+const adminsChanged = computed(() => !sameList(admins.value, savedAdmins.value))
+const replyChanged = computed(() => denyReply.value !== savedDenyReply.value)
+const dirty = computed(() => adminsChanged.value || replyChanged.value)
 trackUnsaved(() => dirty.value)
+// 撤销或手动改到与远端一致后，后续编辑都从最新版本开始。
+watch([dirty, saving], ([changed, busy]) => {
+  if (!changed && !busy && latest.value) draftBase.value = latest.value
+})
+
+const changes = computed(() => {
+  const base = draftBase.value
+  if (!base) return null
+  const patch: SettingsPatch = {}
+  if (adminsChanged.value && !sameList(admins.value, base.admins ?? [])) patch.admins = [...admins.value]
+  if (replyChanged.value && denyReply.value !== (base.permissionDeniedReply ?? '')) {
+    patch.permissionDeniedReply = denyReply.value.trim() || null
+  }
+  return Object.keys(patch).length ? patch : null
+})
 
 function undo() {
-  if (latest.value) draftBase.value = latest.value
   admins.value = [...savedAdmins.value]
   denyReply.value = savedDenyReply.value
   formKey.value++
@@ -51,17 +67,15 @@ function undo() {
 
 async function submit() {
   const base = draftBase.value
-  if (!base || !dirty.value || saving.value) return
+  const patch = changes.value
+  if (!base || !patch || saving.value) return
   const nextAdmins = [...admins.value]
   const draftReply = denyReply.value
-  const patch: SettingsPatch = {}
-  if (!sameList(nextAdmins, savedAdmins.value)) patch.admins = nextAdmins
-  if (draftReply !== savedDenyReply.value) patch.permissionDeniedReply = draftReply.trim() || null
   const snapshot = await save(patch, base)
   if (!snapshot) return
   // 请求发出后才开始编辑的字段仍基于旧值，下次保存要能检测到这期间的异地修改。
-  const editingAdmins = !sameList(admins.value, nextAdmins)
-  const editingReply = denyReply.value !== draftReply
+  const editingAdmins = adminsChanged.value && !sameList(admins.value, nextAdmins)
+  const editingReply = replyChanged.value && denyReply.value !== draftReply
   if (editingAdmins && !('admins' in patch) && !sameList(nextAdmins, snapshot.admins ?? [])) {
     draftBase.value = { ...snapshot, revision: base.revision, admins: base.admins }
   } else if (editingReply && !('permissionDeniedReply' in patch) && draftReply !== (snapshot.permissionDeniedReply ?? '')) {
@@ -89,7 +103,7 @@ async function submit() {
         <template #default="{ describedBy }"><QInput id="deny-reply" v-model="denyReply" :described-by="describedBy" /></template>
       </QField>
       <div class="flex flex-wrap items-center gap-2">
-        <QButton type="submit" variant="primary" :loading="saving" :disabled="!dirty">保存权限设置</QButton>
+        <QButton type="submit" variant="primary" :loading="saving" :disabled="!changes">保存权限设置</QButton>
         <QButton v-if="dirty" variant="ghost" :disabled="saving" @click="undo">撤销修改</QButton>
       </div>
     </form>
