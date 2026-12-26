@@ -510,20 +510,18 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
   let diff: ReturnType<typeof pluginUpdateDiff>
   if (!upToDate) {
     const fetched = await fetchDeclaredManifest({ ...git, sha: latestSha }, deps.options.fetchImpl)
-    // 上游暂时不可用时让面板取消勾选，避免把未知的新增权限和 DO 当成空列表。
-    if (!fetched.ok && fetched.status === 502) return error(fetched.error, fetched.status)
-    if (fetched.ok) {
-      const declared = fetched.manifest
-      const mismatch = pluginNameMismatch(name, declared.name)
-      if (mismatch) return error(mismatch.error, mismatch.status, mismatch.code)
-      latestVersion = declared.version
-      const live = deps.registry.get(name)?.manifest
-      const previous = existing.manifest ?? live ?? null
-      diff = pluginUpdateDiff(previous, declared, scope.snapshot, deps)
-      newPermissions = (declared.permissions ?? []).filter((p) => !(previous?.permissions ?? []).includes(p))
-      const knownDo = knownDurableObjects(live, existing.manifest)
-      newDurableObjects = (declared.durableObjects ?? []).filter((c) => !knownDo.has(c))
-    }
+    // 拿不到清单就无法判断新增权限和 DO，不能返回空列表让面板自动勾选。
+    if (!fetched.ok) return error(fetched.error, fetched.status)
+    const declared = fetched.manifest
+    const mismatch = pluginNameMismatch(name, declared.name)
+    if (mismatch) return error(mismatch.error, mismatch.status, mismatch.code)
+    latestVersion = declared.version
+    const live = deps.registry.get(name)?.manifest
+    const previous = existing.manifest ?? live ?? null
+    diff = pluginUpdateDiff(previous, declared, scope.snapshot, deps)
+    newPermissions = (declared.permissions ?? []).filter((p) => !(previous?.permissions ?? []).includes(p))
+    const knownDo = knownDurableObjects(live, existing.manifest)
+    newDurableObjects = (declared.durableObjects ?? []).filter((c) => !knownDo.has(c))
   }
   return json({
     ok: true,
