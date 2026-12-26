@@ -39,6 +39,7 @@ const DETAIL_TRIM_DESC_MAX_CHARS = 80
 const DETAIL_TRIM_USAGE_MAX_CHARS = 60
 const DETAIL_TRIM_MAX_ALIASES = 3
 const NOT_FOUND_QUERY_MAX_CHARS = 64
+const MAX_SUGGESTIONS = 5
 
 const encoder = new TextEncoder()
 const byteLength = (text: string): number => encoder.encode(text).length
@@ -135,7 +136,7 @@ export default definePlugin({
     helps: {
       aliases: ['指令', '命令'],
       description: '查看当前可用指令列表或指令详情',
-      usage: '/helps [插件名、指令名或页码]',
+      usage: '/helps [插件名、指令名、关键词或页码]',
       handler({ session, ctx, argText }) {
         const catalog = ctx.service<CoreCommandsService>(CORE_COMMANDS_SERVICE).list()
         const prefix = catalog.prefixes[0] ?? ''
@@ -145,15 +146,9 @@ export default definePlugin({
 
         if (!query) return renderOverview(catalog.plugins, 1, prefix, md)
 
-        if (stripLeadingPrefix(query, catalog.prefixes).hadPrefix) {
-          const cmds = findCommands(catalog.commands, query, catalog.prefixes)
-          return cmds.length > 0
-            ? renderCommandDetails(cmds, prefix, md)
-            : renderNotFound(query, prefix, md)
-        }
-
-        const plugin = findPlugin(catalog.plugins, query)
-        const commands = findCommands(catalog.commands, query, catalog.prefixes)
+        const { text, hadPrefix } = stripLeadingPrefix(query, catalog.prefixes)
+        const plugin = !hadPrefix && findPlugin(catalog.plugins, query)
+        const commands = findCommands(catalog.commands, text)
         if (plugin) {
           const others = commands.filter((c) => c.plugin !== plugin.plugin)
           return renderPluginDetail(plugin, 1, prefix, md, others, query)
@@ -161,20 +156,20 @@ export default definePlugin({
         if (commands.length > 0) return renderCommandDetails(commands, prefix, md)
 
         // 未命中任何插件或指令时，再按页码翻页，避免遮挡数字命名的插件或指令
-        const page = parsePositivePage(query)
+        const page = hadPrefix ? null : parsePositivePage(query)
         if (page !== null) return renderOverview(catalog.plugins, page, prefix, md, query)
 
-        const pluginPage = parsePluginPageQuery(query)
+        const pluginPage = !hadPrefix && parsePluginPageQuery(query)
         const pagedPlugin = pluginPage && findPlugin(catalog.plugins, pluginPage.pluginQuery)
         if (pluginPage && pagedPlugin) {
-          const others = findCommands(catalog.commands, pluginPage.pluginQuery, catalog.prefixes)
+          const others = findCommands(catalog.commands, pluginPage.pluginQuery)
             .filter((c) => c.plugin !== pagedPlugin.plugin)
           return renderPluginDetail(
             pagedPlugin, pluginPage.page, prefix, md, others, pluginPage.pluginQuery, query,
           )
         }
 
-        return renderNotFound(query, prefix, md)
+        return searchCommands(catalog.commands, commandKey(text), prefix, md) ?? renderNotFound(query, prefix, md)
       },
     },
   },
@@ -210,18 +205,52 @@ function stripLeadingPrefix(query: string, prefixes: readonly string[]) {
   return { text: query, hadPrefix: false }
 }
 
-function findCommands(
-  commands: readonly CommandCatalogEntry[],
-  query: string,
-  prefixes: readonly string[],
-): CommandCatalogEntry[] {
-  const target = commandKey(stripLeadingPrefix(query, prefixes).text)
+function findCommands(commands: readonly CommandCatalogEntry[], query: string): CommandCatalogEntry[] {
+  const target = commandKey(query)
   if (!target) return []
   return commands.filter(
     (cmd) =>
       commandKey(cmd.name) === target ||
       cmd.aliases.some((alias) => commandKey(alias) === target),
   )
+}
+
+/** 至少三个字才提示拼写相近的指令。去掉相同的前后缀，允许增删改一个字或相邻两字颠倒。 */
+function oneTypo(query: string, name: string): boolean {
+  if (query.length > 64 || Math.abs(query.length - name.length) > 2) return false
+  const a = [...query]
+  const b = [...name]
+  const n = Math.min(a.length, b.length)
+  if (n < 3) return false
+  let start = 0
+  let end = 0
+  while (start < n && a[start] === b[start]) start++
+  while (end < n - start && a.at(-1 - end) === b.at(-1 - end)) end++
+  if (Math.max(a.length, b.length) - start - end === 1) return true
+  return a.length === b.length && n - start - end === 2 && a[start] === b[start + 1] && a[start + 1] === b[start]
+}
+
+function searchCommands(commands: readonly CommandCatalogEntry[], key: string, prefix: string, md: boolean) {
+  const names: CommandCatalogEntry[] = []
+  const descriptions: CommandCatalogEntry[] = []
+  const similar: CommandCatalogEntry[] = []
+  for (const cmd of commands) {
+    const keys = [cmd.name, ...cmd.aliases].map(commandKey)
+    if (keys.some((k) => k.includes(key))) names.push(cmd)
+    else if (cmd.description && commandKey(cmd.description).includes(key)) descriptions.push(cmd)
+    else if (keys.some((k) => oneTypo(key, k))) similar.push(cmd)
+  }
+  const hasKeywords = names.length + descriptions.length > 0
+  const hits = hasKeywords ? [...names, ...descriptions] : similar
+  if (!hits.length) return
+  const heading = hasKeywords ? '相关指令' : '你可能想找'
+  const lineBytes = Math.floor((MAX_MESSAGE_BYTES - 100) / MAX_SUGGESTIONS)
+  const lines = hits.slice(0, MAX_SUGGESTIONS).map((cmd) => {
+    const owner = formatPluginTitle(cmd.plugin, cmd.pluginDisplayName, md, { maxBytes: 120 })
+    return formatCommandLine(cmd, prefix, md, owner, lineBytes)
+  })
+  const hint = hits.length > MAX_SUGGESTIONS ? `仅显示前 ${MAX_SUGGESTIONS} 条，试试更具体的关键词。` : ''
+  return reply(joinParts([md ? `**${heading}**` : heading, lines.join('\n'), hint]), md)
 }
 
 function formatPluginTitle(
@@ -493,7 +522,7 @@ function renderOverview(
   }
 
   const header = md ? '**可用指令**' : '可用指令'
-  const rawHint = `发送 ${fmtCode(`${prefix}helps <插件名或指令名>`, md)} 查看详细用法`
+  const rawHint = `发送 ${fmtCode(`${prefix}helps <插件名、指令或关键词>`, md)} 查找指令`
   const hint = byteLength(rawHint) <= 180 ? rawHint : ''
   const pageOpts = {
     firstHeader: header,

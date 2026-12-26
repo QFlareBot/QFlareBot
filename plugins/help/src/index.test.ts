@@ -142,6 +142,49 @@ describe('help 内置插件', () => {
     expect(await runHelp(sampleSnapshot, 'nonexistent', { scene: 'guild' })).toContain('nonexistent')
   })
 
+  it('关键词优先匹配指令和别名，再匹配说明；同一条指令只显示一次', async () => {
+    const images = buildSnapshot([{
+      plugin: 'meme',
+      displayName: '表情包',
+      commands: [
+        cmd('meme', '表情包', '编辑', { description: '支持翻转' }),
+        cmd('meme', '表情包', '水平翻转', { aliases: ['左右翻转'], description: '图片左右翻转' }),
+        cmd('meme', '表情包', '上下颠倒', { aliases: ['竖直翻转'] }),
+      ],
+    }], ['!', '!!'])
+    const result = await runHelp(images, '翻转', { command: '指令' })
+    expect(result).toMatch(/!水平翻转.*表情包.*!上下颠倒.*!编辑/s)
+    expect(result.match(/!水平翻转/g)).toHaveLength(1)
+    expect(await runHelp(images, '!!翻转', { scene: 'guild' })).toContain('- !水平翻转')
+    const exact = await runHelp(images, '竖直翻转')
+    expect(exact).toContain('所属插件：表情包')
+    expect(exact).not.toContain('!水平翻转')
+  })
+
+  it('无关键词匹配时提示拼写相近的指令，短词和无关查询仍报未找到', async () => {
+    const snapshot = buildSnapshot(sampleSnapshot.plugins, ['!'])
+    for (const word of ['!mte', 'mutte', 'MUTEz', 'muto', 'mtue']) {
+      const result = await runHelp(snapshot, word)
+      expect(result).toContain('你可能想找')
+      expect(result).toContain('`!mute` [群管]')
+    }
+    expect(await runHelp(sampleSnapshot, '随机插划')).toContain('`/pixiv random`')
+    expect(await runHelp(sampleSnapshot, 'xd')).toContain('未找到')
+    expect(await runHelp(sampleSnapshot, 'zzzzz')).toContain('未找到')
+  })
+
+  it('搜索最多显示五条，保留插件归属、转义和字节上限', async () => {
+    const many = buildSnapshot([{
+      plugin: 'pics', displayName: '*图片*',
+      commands: Array.from({ length: 8 }, (_, i) => cmd('pics', '*图片*', `img ${i}`, { description: '🎉'.repeat(100) })),
+    }])
+    const result = await runHelp(many, 'IMG')
+    expect(result.match(/\/img \d/g)).toHaveLength(5)
+    expect(result).toContain('\\*图片\\*')
+    expect(utf8Bytes(result)).toBeLessThanOrEqual(1500)
+    expect(hasLoneSurrogate(result)).toBe(false)
+  })
+
   it('同名指令在多插件出现时全部展示；/helps help 提示其他插件的 /help，带前缀 /helps /help 直达指令', async () => {
     const withConflict = buildSnapshot([
       ...sampleSnapshot.plugins,
