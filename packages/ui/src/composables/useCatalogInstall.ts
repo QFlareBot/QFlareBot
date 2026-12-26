@@ -44,7 +44,9 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
     const items = (previews.value ?? []).flatMap((row) => {
       if (row.error || !row.source || !row.preview) return []
       const { plugin, manifest, missingDependencies } = row.preview
-      return [{ row, name: plugin.name, depends: missingDependencies ?? [], provides: [plugin.name, ...manifest.services] }]
+      // 手选保留旧版同名兼容。推荐只按最新清单实际提供的服务计算。
+      const provides = row.providerFor ? manifest.services : [plugin.name, ...manifest.services]
+      return [{ row, name: plugin.name, depends: missingDependencies ?? [], provides }]
     })
     return planInstallOrder(items, new Set())
   })
@@ -69,6 +71,8 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
       seen.add(row.plugin.name)
       if (!row.preview || row.error) continue
       seen.add(row.preview.plugin.name)
+      // 已选推荐可移除重选。手选且尚未就绪的提供者不应挡住备选。
+      if (!row.providerFor) continue
       for (const service of row.preview.manifest.services) missing.delete(service)
     }
     return (options.catalog?.() ?? []).flatMap((plugin) => {
@@ -148,14 +152,18 @@ export function useCatalogInstall(options: UseCatalogInstallOptions = {}) {
     const deferBuild = opts.build === false
     submittingMode.value = deferBuild ? 'stage' : 'build'
     try {
-      const providers = list.filter((r) => r.providerFor)
-      if (providers.length && options.refreshManaged && !(await options.refreshManaged())) {
-        push('无法确认待构建清单，请重试或手动勾选依赖插件', 'warning')
-        return
+      // 预检已经提示的升级允许覆盖。新装项按清单名复查，纯手选仍兼容读不到清单的旧接口。
+      const additions = list.filter((r) => !r.preview!.previous)
+      if (additions.length && options.refreshManaged) {
+        const fresh = await options.refreshManaged()
+        if (!fresh && additions.some((r) => r.providerFor)) {
+          push('无法确认待构建清单，请重试或手动勾选依赖插件', 'warning')
+          return
+        }
       }
-      if (providers.some((r) => options.isInstalled?.(r.plugin.name))) {
+      if (additions.some((r) => options.isInstalled?.(r.preview!.plugin.name))) {
         cancel()
-        push('依赖插件已在别处安装或暂存，请重新预检', 'warning')
+        push('插件已在别处安装或暂存，请重新预检', 'warning')
         return
       }
       const { done, failed, warnings, build } = await writeBatch(

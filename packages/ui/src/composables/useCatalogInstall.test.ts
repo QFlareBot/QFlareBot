@@ -85,6 +85,34 @@ describe('插件市场批量预检', () => {
     expect(build).toHaveBeenCalledTimes(1)
   })
 
+  it('推荐项只按预检服务解锁依赖，插件名不能补回索引中过期的服务', async () => {
+    const { install, write } = setup({
+      'https://github.com/me/agent': preview('agent', ['llm', 'engine']),
+      'https://github.com/me/engine': preview('engine', [], ['llm']),
+      'https://github.com/me/other': preview('other', [], ['engine']),
+    }, { catalog: () => [catalog('engine', { services: ['llm', 'engine'] }), catalog('other', { services: ['engine'] })] })
+    await install.startPreview([catalog('agent')])
+    await install.addProvider('engine')
+    expect(install.blocked.value.get('agent')).toEqual(['engine'])
+    expect(install.suggestions.value.map((s) => s.plugin.name)).toEqual(['other'])
+    await install.addProvider('other')
+    await install.stage()
+    expect(write.mock.calls.map(([source]) => source)).toEqual(['engine', 'other', 'agent'].map(pinnedSource))
+  })
+
+  it('手选提供者自己也缺依赖时，仍可追加能直接使用的备选', async () => {
+    const { install, write } = setup({
+      'https://github.com/me/agent': preview('agent', ['llm']),
+      'https://github.com/me/first': preview('first', ['engine'], ['llm']),
+      'https://github.com/me/second': preview('second', [], ['llm']),
+    }, { catalog: () => [catalog('first', { services: ['llm'] }), catalog('second', { services: ['llm'] })] })
+    await install.startPreview([catalog('agent'), catalog('first')])
+    expect(install.suggestions.value.map((s) => s.plugin.name)).toEqual(['second'])
+    await install.addProvider('second')
+    await install.stage()
+    expect(write.mock.calls.map(([source]) => source)).toEqual(['second', 'agent'].map(pinnedSource))
+  })
+
   it.each([
     preview('agent', [], ['render']),
     preview('kit', [], ['unrelated']),
@@ -123,11 +151,11 @@ describe('插件市场批量预检', () => {
     expect(install.rows.value).toBeNull()
   })
 
-  it('确认前重新拉清单，失败可重试，其他页面已暂存同名不同来源的提供者则不覆盖', async () => {
+  it.each(['llm', 'agent'])('确认前重新拉清单，失败可重试，其他页面已暂存同名不同来源的 %s 则不覆盖', async (name) => {
     const fetch = vi.spyOn(globalThis, 'fetch')
       .mockResolvedValueOnce(Response.json({ ok: true, plugins: [] }))
       .mockRejectedValueOnce(new Error('离线'))
-      .mockResolvedValueOnce(Response.json({ ok: true, plugins: [{ name: 'llm', source: pinnedSource('other') }] }))
+      .mockResolvedValueOnce(Response.json({ ok: true, plugins: [{ name, source: pinnedSource('other') }] }))
     const scope = effectScope()
     const state = scope.run(() => useBuildState())!
     await state.refreshManaged()
@@ -156,6 +184,27 @@ describe('插件市场批量预检', () => {
     expect(write).not.toHaveBeenCalled()
     expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('重新预检'), 'warning')
     scope.stop()
+  })
+
+  it('纯手选按预检的真实名称检查跨页暂存，预检已告知的升级仍允许写入', async () => {
+    const installed = new Set(['upgrade'])
+    const { install, write } = setup({
+      'https://github.com/me/old': preview('renamed'),
+      'https://github.com/me/upgrade': { ...preview('upgrade'), previous: { version: '0.9', source: pinnedSource('upgrade') } },
+    }, {
+      isInstalled: (name) => installed.has(name),
+      async refreshManaged() {
+        installed.add('renamed')
+        return true
+      },
+    })
+    await install.startPreview([catalog('old'), catalog('upgrade')])
+    await install.stage()
+    expect(write).not.toHaveBeenCalled()
+    expect(pushToast).toHaveBeenCalledWith(expect.stringContaining('重新预检'), 'warning')
+    await install.startPreview([catalog('upgrade')])
+    await install.stage()
+    expect(write.mock.calls).toEqual([[pinnedSource('upgrade'), { build: false }]])
   })
 
   it.each([false, true])('移除中间推荐时仅保留仍有消费者的间接依赖，共用服务 %s', async (shared) => {
@@ -202,19 +251,19 @@ describe('插件市场批量预检', () => {
     expect(pushRoute).toHaveBeenCalledWith('/plugins')
   })
 
-  it('暂存（stage / build: false）只写入清单、不触发构建也不跳转，并触发 onMutated 刷新', async () => {
+  it('纯手选兼容旧接口清单不可读，暂存后只刷新，不触发构建或跳转', async () => {
     const onMutated = vi.fn()
-    const refreshManaged = vi.fn()
+    const refreshManaged = vi.fn().mockResolvedValue(false)
     const { install, write, build } = setup(
       {
         'https://github.com/me/agent': preview('agent', ['llm']),
         'https://github.com/me/llm': preview('llm', []),
       },
-      { onMutated, refreshManaged },
+      { onMutated, refreshManaged, isInstalled: () => false },
     )
     await install.startPreview([catalog('agent'), catalog('llm')])
     await install.stage()
-    expect(refreshManaged).not.toHaveBeenCalled()
+    expect(refreshManaged).toHaveBeenCalledTimes(1)
     expect(write.mock.calls).toEqual([
       [pinnedSource('llm'), { build: false }],
       [pinnedSource('agent'), { build: false }],
