@@ -238,16 +238,21 @@ function explainMissingCommand(session: Session, command: ParsedCommand, deps: D
       for (const cmd of commands) {
         const { words } = matchCommand(command, cmd, aliases)
         if (!words || words < longest) continue
+        let reason: string
+        if (!isEnabled(deps.snapshot, name)) reason = '所属插件已禁用。'
+        else if (!groupAllowed(deps.snapshot, name, session)) reason = '的群过滤规则排除了当前群。'
+        else if (needsPrefix(command, cmd, session)) reason = `缺少指令前缀，请 @ 机器人${list ? `或使用前缀${list}` : ''}。`
+        else if (Array.isArray(cmd.scenes) && !sceneAllowed(cmd.scenes, session)) {
+          reason = `不支持当前场景（${session.scene}）${cmd.scenes.length ? `，仅支持 ${cmd.scenes.join('、')}` : ''}。`
+        } else if (error) reason = '所属插件加载失败。'
+        else continue
+
+        // 旧清单可能只匹配到命令名，能解释未命中原因时才覆盖短命令的诊断。
         if (words > longest) {
           longest = words
           reasons.length = 0
         }
-        const label = `${name} / ${cmd.name}`
-        if (!isEnabled(deps.snapshot, name)) reasons.push(`${label} 所属插件已禁用。`)
-        else if (!groupAllowed(deps.snapshot, name, session)) reasons.push(`${label} 的群过滤规则排除了当前群。`)
-        else if (needsPrefix(command, cmd, session)) reasons.push(`${label} 缺少指令前缀，请 @ 机器人${list ? `或使用前缀${list}` : ''}。`)
-        else if (!sceneAllowed(cmd.scenes, session)) reasons.push(`${label} 不支持当前场景（${session.scene}）${cmd.scenes?.length ? `，仅支持 ${cmd.scenes.join('、')}` : ''}。`)
-        else if (error) reasons.push(`${label} 所属插件加载失败。`)
+        reasons.push(`${name} / ${cmd.name} ${reason}`)
       }
     } catch {
       // 与清单预筛一样，旧清单的异常不能打断分发。

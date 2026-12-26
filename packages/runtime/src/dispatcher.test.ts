@@ -367,6 +367,22 @@ describe('按清单预筛：用不上的插件不加载', () => {
     expect(messages).toEqual(['detail / show list 不支持当前场景（group），仅支持 c2c。 other / list 所属插件已禁用。'])
   })
 
+  it.each([{}, { scenes: {} }])('旧清单无法解释子命令时保留短命令的原因（%j）', async (fields) => {
+    const loads: string[] = []
+    const detail = definePlugin({ name: 'detail', commands: { 'show list': { scenes: ['c2c'], handler: () => 'detail' } } })
+    const { deps } = withPrepare([
+      lazy(definePlugin({ name: 'base', commands: { show: () => 'base' } }), loads),
+      lazy(detail, loads, { commands: [{ name: 'show list', ...fields }] as Manifest['commands'] }),
+    ], { revision: 1, plugins: { base: { enabled: false } } })
+    const messages: string[] = []
+    deps.explainCommand = (message) => void messages.push(message)
+    const report = await dispatch(createMockSession({ scene: 'group', content: '/show list' }), deps)
+
+    expect(report).toEqual({ matched: [], denied: [], errors: [] })
+    expect(loads).toEqual(['detail'])
+    expect(messages).toEqual(['base / show 所属插件已禁用。'])
+  })
+
   it('拒绝正则时仍诊断被禁用的命令，干跑与正常分发结果一致', async () => {
     const loads: string[] = []
     const { deps } = withPrepare([
