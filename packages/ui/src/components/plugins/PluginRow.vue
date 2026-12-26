@@ -15,6 +15,10 @@ const emit = defineEmits<{ toggle: [enabled: boolean] }>()
 const p = computed(() => props.plugin)
 const managed = computed(() => props.build.managedOf(p.value))
 const update = computed(() => props.updates.available.value[p.value.name])
+const diff = computed(() => {
+  const changes = update.value?.diff
+  return changes && Object.values(changes).some((items) => items.length) ? changes : undefined
+})
 const upgradeFailed = computed(() => !!managed.value?.buildError || managed.value?.lastRecord?.status === 'failed')
 
 const summary = computed(() => {
@@ -32,7 +36,7 @@ const summary = computed(() => {
 </script>
 
 <template>
-  <li class="flex items-center gap-2 py-1 pr-3 pl-2 transition-colors duration-(--qb-duration) hover:bg-surface-muted/60">
+  <li class="flex flex-wrap items-center gap-x-2 py-1 pr-3 pl-2 transition-colors duration-(--qb-duration) hover:bg-surface-muted/60">
     <!-- 有插件可更新时才留出勾选的位置，平时开关贴着左边 -->
     <span v-if="Object.keys(updates.available.value).length" class="flex w-6 shrink-0 justify-center">
       <input
@@ -89,5 +93,24 @@ const summary = computed(() => {
       {{ updates.checkedLatest.value[p.name] ? '已是最新' : '检查更新' }}
     </QButton>
     <ChevronRight class="size-4 shrink-0 text-fg-subtle" aria-hidden="true" />
+    <details v-if="diff" :key="update?.sha" class="min-w-0 basis-full pb-2 pl-8 text-xs leading-5 break-all text-fg-muted sm:pl-21">
+      <summary class="cursor-pointer hover:text-fg">
+        更新预览
+        <span v-if="diff.addedCommands.length"> · 新增 {{ diff.addedCommands.length }} 条指令</span>
+        <span v-if="diff.removedCommands.length"> · 移除 {{ diff.removedCommands.length }} 条指令</span>
+        <span v-if="diff.addedRequiredConfig.length" class="text-warning"> · 新增 {{ diff.addedRequiredConfig.length }} 项必填配置</span>
+        <span v-if="diff.invalidatedAliases.length" class="text-warning"> · {{ diff.invalidatedAliases.length }} 个别名将失效</span>
+      </summary>
+      <div class="mt-1 border-l border-border pl-3">
+        <p v-if="diff.addedCommands.length">新增指令　{{ diff.addedCommands.join('、') }}</p>
+        <p v-if="diff.removedCommands.length">移除指令　{{ diff.removedCommands.join('、') }}</p>
+        <p v-if="diff.addedRequiredConfig.length">新增必填配置　{{ diff.addedRequiredConfig.join('、') }}</p>
+        <p v-for="rule in diff.invalidatedAliases" :key="rule.plugin + '/' + rule.alias">
+          自定义别名「{{ rule.alias }} → {{ rule.command }}」将失效，可在
+          <RouterLink :to="`/plugins/${rule.plugin}`" class="text-accent hover:underline">{{ rule.plugin }} 的运行规则</RouterLink>
+          中调整。
+        </p>
+      </div>
+    </details>
   </li>
 </template>

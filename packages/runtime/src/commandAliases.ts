@@ -1,4 +1,4 @@
-import { commandKey } from '@qqbot/sdk'
+import { commandKey, type Manifest } from '@qqbot/sdk'
 import { effectiveCommandPrefixes, matchingPrefixes } from './commandPrefixes.js'
 import type { PluginRegistry } from './registry.js'
 import type { CommandAlias, Snapshot } from './types.js'
@@ -17,7 +17,7 @@ export function aliasRows(value: unknown): CommandAlias[] {
 }
 
 /** 保存时报告冲突。运行时跳过失效项，插件升级新增的原生命令始终优先。 */
-export function checkAliases({ registry, snapshot, commandPrefixes }: AliasContext, owner: string, value: unknown) {
+export function checkAliases({ registry, snapshot, commandPrefixes }: AliasContext, owner: string, value: unknown, preview?: Manifest) {
   const prefixes = effectiveCommandPrefixes(snapshot, commandPrefixes)
   const rows = aliasRows(value)
   const aliases: CommandAlias[] = []
@@ -26,7 +26,8 @@ export function checkAliases({ registry, snapshot, commandPrefixes }: AliasConte
   const targets = new Set<string>()
   let error = ''
   if (value !== null && (!Array.isArray(value) || rows.length !== value.length)) error = '指令别名格式错误'
-  for (const { manifest } of registry.all()) {
+  for (const entry of registry.all()) {
+    const manifest = preview?.name === entry.manifest.name ? preview : entry.manifest
     const commands = Array.isArray(manifest.commands) ? manifest.commands : []
     for (const cmd of commands) {
       if (typeof cmd?.name !== 'string') continue
@@ -59,6 +60,20 @@ export function checkAliases({ registry, snapshot, commandPrefixes }: AliasConte
     }
   }
   return { aliases, error }
+}
+
+/** 只预览当前有效、替换一份清单后才失效的规则。新原生命令也可能占用其他插件的别名。 */
+export function invalidatedAliases(context: AliasContext, preview: Manifest) {
+  const affected: Array<{ plugin: string; alias: string; command: string }> = []
+  for (const { manifest: { name } } of context.registry.all()) {
+    const before = aliasesFor(context, name)
+    if (!before.length) continue
+    const after = checkAliases(context, name, context.snapshot.plugins[name]?.commandAliases, preview).aliases
+    for (const { alias, command } of before) {
+      if (!after.some((row) => row.alias === alias && row.command === command)) affected.push({ plugin: name, alias, command })
+    }
+  }
+  return affected
 }
 
 // 按快照缓存，懒加载预筛、实际分发和帮助目录使用同一份结果。

@@ -108,6 +108,7 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
   - 按指定提交更新时可传 `expectedName`。上游清单名称不匹配时，预检和安装会返回 HTTP 409（`plugin_name_mismatch`）。按名称检查更新或更新时也会核对名称。
 - **对照线上状态：`GET /admin/manifest/plugins`**（`deployed` / `differs` / `not_deployed` / `removing` 与 `buildError`）
 - **检查更新 / 更新**：`POST /admin/manifest/plugins/:name/check-update`、`POST /admin/manifest/plugins/:name/update`
+  - 检查到更新且新旧清单可比较时，`check-update` 的 `diff` 包含新增和移除的指令名（`addedCommands`、`removedCommands`）、新增必填项路径（`addedRequiredConfig`）和按当前运行规则将失效的别名（`invalidatedAliases`，每项只含 `plugin`、`alias`、`command`）。已是最新或无法比较时省略 `diff`。
 - **卸载**：`DELETE /admin/manifest/plugins/:name[?purge=true][&build=false]`
   - `build=false` 只推迟构建，卸载钩子仍会执行。API 的 `purge=true` 和 CLI 的 `--purge` 都会立即清理数据，撤销卸载无法恢复。面板选择「仅暂存」时不允许同时清空数据。
 - **构建**：`POST /admin/builds`、`GET /admin/builds`

@@ -902,6 +902,69 @@ describe('插件检查更新与一键更新', () => {
     expect(data.latestSha).toBe(NEW_SHA)
     expect(data.latestVersion).toBe('2.0.0')
     expect(data.latestSource).toBe(`git:me/qqbot-plugin-hello@${NEW_SHA}`)
+    expect(data).toMatchObject({ diff: { addedCommands: [], removedCommands: [], addedRequiredConfig: [], invalidatedAliases: [] } })
+  })
+
+  it('check-update：旧 D1 条目回退线上清单，比较指令、嵌套必填项及本次才失效的跨插件别名', async () => {
+    const db = createManifestD1()
+    await upsertManifestPlugin(db, { name: 'hello', version: '1.0.0', source: HELLO })
+    const env = createEnv({ DB: db })
+    const snapshot = JSON.stringify({
+      revision: 1,
+      plugins: {
+        hello: { enabled: true, config: { auth: 'saved-value' }, commandAliases: [
+          { alias: '原来的', command: 'old', args: 'private-args' },
+          { alias: '已失效', command: 'unknown' },
+          { alias: '保留', command: 'ping' },
+        ] },
+        other: { enabled: true, commandAliases: [{ alias: 'Hey 一下', command: 'echo' }] },
+      },
+    })
+    await env.KV.put('rt:snapshot', snapshot)
+    const latest = declaredManifest({
+      version: '2.0.0',
+      permissions: ['kv'],
+      durableObjects: ['Room'],
+      commands: [{ name: 'ping' }, { name: 'next', aliases: ['hey'] }, { name: 'two words' }],
+      defaultConfig: { token: 'private-default' },
+      configSchema: {
+        required: ['auth', 'token'],
+        properties: {
+          token: { type: 'string', writeOnly: true },
+          providers: { items: { required: ['name', 'model'] } },
+          account: { required: ['region'] },
+        },
+      },
+    })
+    const fetchImpl = vi.fn(createFetchMock({ [`/${NEW_SHA}/manifest.json`]: latest }))
+    const runtime = createRuntime({
+      plugins: [
+        deployed('hello', { manifest: {
+          commands: [{ name: 'old' }, { name: 'ping' }, { name: 'Two   Words' }],
+          configSchema: { required: ['auth'], properties: { providers: { items: { required: ['name'] } } } },
+        } }),
+        deployed('other', { manifest: { commands: [{ name: 'echo' }] } }),
+      ],
+      fetchImpl,
+    })
+    const call = (path: string, init?: RequestInit) => runtime.fetch!(new Request(BASE + path, init), env, createExecutionContext())
+    const data = await (await post(call, '/admin/manifest/plugins/hello/check-update')).json()
+    expect(data).toMatchObject({
+      newPermissions: ['kv'], newDurableObjects: ['Room'],
+      diff: {
+        addedCommands: ['next'], removedCommands: ['old'],
+        addedRequiredConfig: expect.arrayContaining(['token', 'providers[].model', 'account.region']),
+        invalidatedAliases: [
+          { plugin: 'hello', alias: '原来的', command: 'old' },
+          { plugin: 'other', alias: 'Hey 一下', command: 'echo' },
+        ],
+      },
+    })
+    expect(data).toHaveProperty('diff.addedRequiredConfig.length', 3)
+    expect(JSON.stringify(data)).not.toMatch(/private-|saved-value/)
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+    expect(env.KV.store.get('rt:snapshot')).toEqual(snapshot)
+    expect(db.installs.size).toBe(0)
   })
 
   it('check-update：清单暂时不可用时报错，旧仓库仍从 dist 读出新增 DO', async () => {
@@ -921,7 +984,9 @@ describe('插件检查更新与一键更新', () => {
     const check = () => post(call, '/admin/manifest/plugins/hello/check-update')
     expect((await check()).status).toBe(502)
     unavailable = false
-    expect(await (await check()).json()).toMatchObject({ newDurableObjects: ['Arena'] })
+    const data = await (await check()).json()
+    expect(data).toMatchObject({ newDurableObjects: ['Arena'] })
+    expect(data).not.toHaveProperty('diff')
   })
 
   it('check-update：本地已是最新时 upToDate=true 且不拉清单', async () => {
@@ -931,6 +996,7 @@ describe('插件检查更新与一键更新', () => {
     const data = (await res.json()) as { upToDate: boolean; latestVersion: string | null }
     expect(data.upToDate).toBe(true)
     expect(data.latestVersion).toBeNull()
+    expect(data).not.toHaveProperty('diff')
   })
 
   it('上游改名时拒绝检查更新、一键更新和指定原名的安装，保留旧清单且不触发构建', async () => {

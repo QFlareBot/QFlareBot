@@ -30,6 +30,7 @@ import {
   type InstallRecord,
   type ManifestPluginEntry,
 } from './manifestStore.js'
+import { pluginUpdateDiff } from './pluginUpdateDiff.js'
 import type { RequestScope } from './scope.js'
 import type { AdminDeps } from './admin.js'
 
@@ -499,6 +500,7 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
   // 批量更新前让人看见新增权限与新增 DO 类。
   let newPermissions: string[] = []
   let newDurableObjects: string[] = []
+  let diff: ReturnType<typeof pluginUpdateDiff>
   if (!upToDate) {
     const fetched = await fetchDeclaredManifest({ ...git, sha: latestSha }, deps.options.fetchImpl)
     // 上游暂时不可用时让面板取消勾选，避免把未知的新增权限和 DO 当成空列表。
@@ -510,6 +512,7 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
       latestVersion = declared.version
       const records = await listManifestPluginRecords(db)
       const previous = previousManifest(name, records, deps.registry)
+      diff = pluginUpdateDiff(previous, declared, scope.snapshot, deps)
       newPermissions = (declared.permissions ?? []).filter((p) => !(previous?.permissions ?? []).includes(p))
       const knownDo = knownDurableObjects(name, records, deps.registry)
       newDurableObjects = (declared.durableObjects ?? []).filter((c) => !knownDo.has(c))
@@ -526,6 +529,7 @@ export async function checkPluginUpdate(name: string, scope: RequestScope, deps:
     latestSource,
     newPermissions,
     newDurableObjects,
+    diff,
   })
 }
 

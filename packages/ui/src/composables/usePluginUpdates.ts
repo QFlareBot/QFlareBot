@@ -4,7 +4,7 @@
  */
 import { computed, ref } from 'vue'
 import { api, ApiError, describeBuild } from '../api/client.js'
-import type { PluginInfo } from '../api/types.js'
+import type { CheckUpdateResult, PluginInfo } from '../api/types.js'
 import { writeBatch } from '../lib/batchInstall.js'
 import { installOrder } from '../lib/catalog.js'
 import { eachLimit } from '../lib/gitSource.js'
@@ -20,6 +20,7 @@ export interface AvailableUpdate {
   newPermissions: string[]
   /** 新版本新增的 DO 类：提醒会随主模块求值且无版本预览地址，默认不自动勾选 */
   newDurableObjects: string[]
+  diff?: CheckUpdateResult['diff']
 }
 
 export function usePluginUpdates(build: BuildState) {
@@ -85,6 +86,7 @@ export function usePluginUpdates(build: BuildState) {
       source: res.latestSource,
       newPermissions: res.newPermissions ?? [],
       newDurableObjects: res.newDurableObjects ?? [],
+      diff: res.diff,
     }
     const previous = available.value[p.name]
     available.value[p.name] = u

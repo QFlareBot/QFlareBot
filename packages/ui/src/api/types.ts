@@ -309,6 +309,13 @@ export interface CheckUpdateResult {
   newPermissions: string[]
   /** 新版本新增的 DO 类：仅风险提示（默认不自动勾选），不拦截安装或批量更新 */
   newDurableObjects: string[]
+  /** 已是最新、缺少可比较的清单或旧版接口时省略 */
+  diff?: {
+    addedCommands: string[]
+    removedCommands: string[]
+    addedRequiredConfig: string[]
+    invalidatedAliases: Array<{ plugin: string; alias: string; command: string }>
+  }
 }
 
 /** 账本里某个插件最近的一条记录 */
