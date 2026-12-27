@@ -18,6 +18,7 @@ description: QQ 机器人 API v2 的各项能力在 QFlareBot 插件里怎么用
 | 分片上传大文件（upload_prepare / part_finish） | raw | 暂无高层封装；当前使用 URL/base64。官方列出的 200MB 是硬上限，不是分片起点 |
 | 引用回复 `message_reference` | `{ quote: true }` 引用当前消息；`{ quote: refIndex }` 引用指定 | `session.refIndex` / `SendResult.refIndex` |
 | 收到引用消息 | `session.quote` | 须存在显式引用标识（`message_reference.message_id`、`msg_elements[0]` 的 `id` / `message_id` / `msg_idx` 或 `message_scene.ext` 的 `ref_msg_idx`）才视为引用，无标识的 `message_type` 103 被动回显会忽略。原文与附件在 `message_type` 为 103 时取 `msg_elements[0]`，不从纯文本反推附件。消息 id 优先取 `message_reference.message_id` 或引用元素中的 `id` / `message_id`；`REFIDX_` 开头的 `message_reference.message_id` 按 ref index 处理。ref index 优先取 `message_scene.ext` 的 `ref_msg_idx`，再取 `msg_elements[0].msg_idx` 或上述 `REFIDX_` 值。缺少消息 id 时，按 ref index 查询当前实例的内存对照表；对照表记录收到和发出的消息，保留 2 分钟，查不到时 `messageId` 为空串 |
+| 收到结构化卡片 `message_type 3` | `cards` 匹配器、`session.card` | 契约版本 8 起可按类型、标签、来源和场景筛选。原始 `ark_data` 仍保留在 `session.raw` 中。详见[卡片匹配器](./plugin-guide.md#卡片匹配器) |
 | 被动回复 `msg_id` + `msg_seq` | `session.reply()` | `msg_seq` 集中分配，默认上限 5 |
 | **被动回复 `event_id`** | `session.reply()` | 对 `GROUP_ADD_ROBOT`、`INTERACTION_CREATE`、`*_MSG_RECEIVE`、`FRIEND_ADD` 自动改用 event_id，不消耗主动额度；`session.canReply` 可判断 |
 | 主动消息 | `session.send(msg, target?)` / `ctx.api.sendMessage()` | 群聊需群主在客户端打开「机器人主动在群聊内发言」；单聊/群聊均有频控与每日上限（单关系 20 QPM、1000 条/天） |
@@ -34,11 +35,13 @@ description: QQ 机器人 API v2 的各项能力在 QFlareBot 插件里怎么用
 
 ## 事件
 
+群聊、单聊、频道和频道私信的消息事件中，只有推送的 `d` 顶层满足 `message_type === 3` 且 `ark_data` 为非数组对象时，`session.card` 才有值。
+
 | 平台事件 | 事件名 | Session 字段 |
 | --- | --- | --- |
-| GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE | `qq.group.at_message` / `qq.group.message` | content、displayContent、attachments、refIndex、quote、mentions、atMe、userName、groupNickname、avatarUrl、memberRole |
-| C2C_MESSAGE_CREATE | `qq.c2c.message` | content、displayContent、attachments、refIndex、quote、mentions、atMe、userName、avatarUrl |
-| AT_MESSAGE_CREATE / MESSAGE_CREATE / DIRECT_MESSAGE_CREATE | `qq.guild.*` | |
+| GROUP_AT_MESSAGE_CREATE / GROUP_MESSAGE_CREATE | `qq.group.at_message` / `qq.group.message` | content、displayContent、attachments、refIndex、quote、mentions、atMe、userName、groupNickname、avatarUrl、memberRole、`card` |
+| C2C_MESSAGE_CREATE | `qq.c2c.message` | content、displayContent、attachments、refIndex、quote、mentions、atMe、userName、avatarUrl、`card` |
+| AT_MESSAGE_CREATE / MESSAGE_CREATE / DIRECT_MESSAGE_CREATE | `qq.guild.at_message` / `qq.guild.message` / `qq.guild.direct_message` | `card` |
 | GROUP_ADD_ROBOT / GROUP_DEL_ROBOT | `qq.group.robot_added` / `robot_removed` | canReply（event_id） |
 | GROUP_MSG_RECEIVE / REJECT、C2C_MSG_RECEIVE / REJECT | `qq.group.msg_receive` … | |
 | FRIEND_ADD / FRIEND_DEL | `qq.c2c.friend_added` / `friend_removed` | |

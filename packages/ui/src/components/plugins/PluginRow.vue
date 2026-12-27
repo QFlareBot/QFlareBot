@@ -25,6 +25,7 @@ const summary = computed(() => {
   const x = p.value
   return [
     x.commands.length && `${x.commands.length} 个命令`,
+    x.cards?.length && `${x.cards.length} 条卡片规则`,
     x.events.length && `${x.events.length} 个事件`,
     x.buttons.length && `${x.buttons.length} 个按键`,
     x.cron.length && `${x.cron.length} 个定时`,

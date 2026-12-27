@@ -64,6 +64,7 @@ function printSummary(manifest: Manifest, size?: number, packages: string[] = []
     ['事件', manifest.events.length],
     ['DO 类', manifest.durableObjects.length],
   ]
+  if (manifest.cards?.length) rows.push(['卡片规则', manifest.cards.length])
   if (size !== undefined) rows.push(['plugin.js', formatSize(size)])
   // 打进产物的第三方包：机器人的构建机会按 lockfile 装同样的版本，记得把 lockfile 一起提交
   if (packages.length > 0) rows.push(['第三方包', packages.join('、')])

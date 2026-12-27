@@ -1666,6 +1666,18 @@ describe('POST /admin/build-report：构建机回报失败原因', () => {
 })
 
 describe('GET /admin/status 的新字段', () => {
+  it('向面板提供卡片匹配条件，旧清单不增加空字段', async () => {
+    const cards: Manifest['cards'] = [{ type: 'tuwen', tag: '网易云音乐', scenes: ['group'] }, { source: '哔哩哔哩' }]
+    const { call } = setup({}, [
+      deployed('reader', { manifest: { apiVersion: 8, cards } }),
+      deployed('legacy'),
+    ])
+    const res = await call('/admin/status', { headers: { authorization: `Bearer ${ADMIN}` } })
+    const { plugins } = (await res.json()) as { plugins: Array<Pick<Manifest, 'name' | 'cards'>> }
+    expect(plugins.find((p) => p.name === 'reader')?.cards).toEqual(cards)
+    expect(plugins.find((p) => p.name === 'legacy')).not.toHaveProperty('cards')
+  })
+
   it('出处、卸载待生效、依赖关系；配置用默认值打底', async () => {
     const { call, env } = setup({}, [
       deployed('greeter', { source: 'git:me/qqbot-plugin-greeter@a0b1c2d3e4', manifest: { services: ['greet'], defaultConfig: { a: 1, b: 2 } } }),

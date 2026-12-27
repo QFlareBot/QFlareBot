@@ -66,7 +66,7 @@ export const QQ_EVENT_MAP: Readonly<Record<string, KnownEventName>> = {
   CHANNEL_DELETE: 'qq.guild.channel_deleted',
 }
 
-/** 携带消息正文、可被命令/正则匹配的事件 */
+/** 可由命令、正则或卡片匹配器处理的消息事件。 */
 export const MESSAGE_EVENTS: ReadonlySet<EventName> = new Set<EventName>([
   'qq.group.at_message',
   'qq.group.message',

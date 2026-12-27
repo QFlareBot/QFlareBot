@@ -57,7 +57,7 @@ const rows = computed(() =>
       <p v-if="showContent && row.content" class="truncate text-sm text-fg">{{ row.content }}</p>
       <div class="flex flex-wrap items-center gap-1.5 text-xs">
         <span class="text-fg-muted">{{ row.scene }}</span>
-        <QBadge v-for="m in row.matched" :key="m.plugin + m.name">{{ m.plugin }}<span class="text-fg-subtle">/</span>{{ m.name }}</QBadge>
+        <QBadge v-for="(m, i) in row.matched" :key="i">{{ m.plugin }}<span class="text-fg-subtle">/</span>{{ m.name }}</QBadge>
         <StatusDot :tone="row.outcome.tone" :label="row.outcome.label" class="ml-auto text-xs" />
       </div>
     </li>
@@ -78,7 +78,7 @@ const rows = computed(() =>
           <td v-if="showContent" class="max-w-64 truncate" :title="row.content">{{ row.content || '—' }}</td>
           <td>
             <span class="flex flex-wrap gap-1">
-              <QBadge v-for="m in row.matched" :key="m.plugin + m.name">{{ m.plugin }}<span class="text-fg-subtle">/</span>{{ m.name }}</QBadge>
+              <QBadge v-for="(m, i) in row.matched" :key="i">{{ m.plugin }}<span class="text-fg-subtle">/</span>{{ m.name }}</QBadge>
               <span v-if="!row.matched.length" class="text-xs text-fg-muted">无</span>
             </span>
           </td>

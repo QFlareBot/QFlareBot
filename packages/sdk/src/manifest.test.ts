@@ -41,6 +41,16 @@ describe('extractManifest', () => {
     expect(JSON.stringify(m)).not.toContain('handler')
   })
 
+  it('卡片条件可用于预筛，空条件保留为通配规则，旧插件不产生 cards', () => {
+    const base = { name: 'reader', version: '1.0.0' }
+    const handler = () => {}
+    const m = extractManifest({ ...base, cards: [{ source: '知乎', block: true, handler }, { handler }] })
+    expect(m.cards).toEqual([{ source: '知乎', block: true }, {}])
+    expect(validateManifest(m)).toEqual([])
+    expect(validateManifest({ ...m, apiVersion: 7 })).toContainEqual(expect.stringContaining('cards'))
+    expect(extractManifest(base)).not.toHaveProperty('cards')
+  })
+
   it('缺 version 时报错', () => {
     expect(() => extractManifest({ name: 'x' })).toThrow('version')
   })
@@ -49,6 +59,18 @@ describe('extractManifest', () => {
 describe('validateManifest', () => {
   it('合法清单无错误', () => {
     expect(validateManifest(extractManifest(plugin, { version: '1.0.0' }))).toEqual([])
+  })
+
+  it('错误的卡片条件不能被当成通配规则安装', () => {
+    const m = extractManifest(plugin, { version: '1.0.0' })
+    const cards = [{ soruce: '知乎' }, { tag: ['音乐'] }, { scenes: ['typo'] }, null]
+    const errors = validateManifest({ ...m, cards } as unknown as Manifest)
+    expect(errors).toEqual([
+      expect.stringContaining('soruce'),
+      expect.stringContaining('cards[1].tag'),
+      expect.stringContaining('cards[2].scenes'),
+      expect.stringContaining('cards[3]'),
+    ])
   })
 
   it('发现命令名重复、正则非法与 cron 段数错误', () => {

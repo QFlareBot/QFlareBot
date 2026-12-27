@@ -11,6 +11,13 @@ export interface CommandSpec {
   panelOnlyAdmin?: boolean
 }
 
+export interface CardSpec {
+  type?: string
+  tag?: string
+  source?: string
+  scenes?: string[]
+}
+
 export interface CommandAlias {
   alias: string
   command: string
@@ -52,6 +59,7 @@ export interface PluginInfo {
   /** 卸载它会断掉的插件（它们依赖的服务只有它提供） */
   dependents: string[]
   commands: CommandSpec[]
+  cards?: CardSpec[]
   events: string[]
   buttons: string[]
   cron: Array<{ name: string; cron: string }>
@@ -149,7 +157,7 @@ export type LogsResult =
 
 export interface MatchRecord {
   plugin: string
-  kind: 'command' | 'regex' | 'event' | 'button'
+  kind: 'command' | 'regex' | 'card' | 'event' | 'button'
   name: string
 }
 

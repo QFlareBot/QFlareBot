@@ -8,6 +8,8 @@ export {
   type KnownEventName,
 } from './events.js'
 
+export { readCard, type Card } from './cards.js'
+
 export type {
   Scene,
   Attachment,
@@ -77,6 +79,7 @@ export {
   type MatchOptions,
   type CommandInput,
   type RegexInput,
+  type CardInput,
   type EventInput,
   type ButtonInput,
   type MiddlewareInput,
@@ -86,6 +89,7 @@ export {
   type HandlerResult,
   type CommandHandler,
   type RegexHandler,
+  type CardHandler,
   type EventHandler,
   type ButtonHandler,
   type CronHandler,
@@ -94,6 +98,8 @@ export {
   type RegexSpec,
   type RegexRule,
   type RegexMap,
+  type CardSpec,
+  type CardRule,
   type EventSpec,
   type EventRule,
   type EventMap,

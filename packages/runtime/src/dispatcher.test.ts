@@ -451,6 +451,57 @@ describe('按清单预筛：用不上的插件不加载', () => {
     expect(admin.replies).toEqual(['log'])
   })
 
+  it('普通聊天跳过所有卡片插件，分享时只加载场景与条件同时命中的插件', async () => {
+    const loads: string[] = []
+    const { deps, prepared } = withPrepare([
+      lazy(definePlugin({
+        name: 'music',
+        cards: [
+          { type: 'tuwen', tag: '网易云音乐', scenes: ['group'], handler: ({ card }) => card.prompt },
+          { tag: 'QQ音乐', handler: () => '另一家音乐平台' },
+        ],
+      }), loads),
+      lazy(definePlugin({ name: 'video', cards: [{ source: '哔哩哔哩', handler: () => '视频' }] }), loads),
+      lazy(definePlugin({ name: 'all', cards: [{ handler: ({ card }) => card.type }] }), loads),
+    ])
+    const raw = { message_type: 3, ark_data: { ark_type: 'tuwen', prompt: '分享歌曲', fields: { tag: '网易云音乐' } } }
+    await dispatch(createMockSession({ content: '[卡片消息] 图文H5' }), deps)
+    await dispatch(createMockSession({ raw, addressedToOthers: true }), deps)
+    expect(loads).toEqual([])
+
+    const privateChat = createMockSession({ event: 'qq.c2c.message', scene: 'c2c', raw })
+    await dispatch(privateChat, deps)
+    expect(loads).toEqual(['all'])
+    expect(privateChat.replies).toEqual(['tuwen'])
+
+    const group = createMockSession({ event: 'qq.group.message', atMe: false, raw })
+    const report = await dispatch(group, deps)
+    expect(report.errors).toEqual([])
+    expect(loads).toEqual(['all', 'music'])
+    expect(prepared).not.toContain('video')
+    expect(group.replies).toEqual(['分享歌曲', 'tuwen'])
+  })
+
+  it('按 source 匹配小程序，命中规则可以阻止后续消息事件', async () => {
+    const observer = definePlugin({ name: 'observer', events: { 'qq.group.message': () => '普通消息事件' } })
+    const reader = definePlugin({
+      name: 'reader',
+      cards: [
+        { type: 'tuwen', source: '知乎', handler: () => '类型不符' },
+        { type: 'miniapp', tag: '知乎', handler: () => '标签不符' },
+        { source: '知乎', block: true, handler: ({ card }) => card.source },
+      ],
+    })
+    const loads: string[] = []
+    const { deps } = withPrepare([observer, lazy(reader, loads)])
+    const raw = { message_type: 3, ark_data: { ark_type: 'miniapp', fields: { source: '知乎' } } }
+    const session = createMockSession({ event: 'qq.group.message', raw })
+    const report = await dispatch(session, deps)
+    expect(loads).toEqual(['reader'])
+    expect(report.matched).toEqual([{ plugin: 'reader', kind: 'card', name: '#3 source=知乎' }])
+    expect(session.replies).toEqual(['知乎'])
+  })
+
   it('命令只加载词对得上的插件，没命中的连 onBoot 都不跑', async () => {
     const loads: string[] = []
     const { deps, prepared } = withPrepare([
@@ -601,6 +652,41 @@ describe('命令与消息事件的执行顺序', () => {
     definePlugin({ name: 'listener', events: { 'qq.group.message': () => void ran.push('event') } })
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
 
+  it('重叠的卡片规则按声明顺序编号，优先级只改变执行顺序', async () => {
+    const reader = definePlugin({
+      name: 'reader',
+      cards: [
+        { handler: () => '通用' },
+        { scenes: ['group'], handler: () => '群聊' },
+        { scenes: ['group'], priority: 1, handler: () => '优先' },
+      ],
+    })
+    const { deps } = makeDeps([reader])
+    const raw = { message_type: 3, ark_data: { ark_type: 'tuwen' } }
+    const session = createMockSession({ event: 'qq.group.message', scene: 'group', raw })
+
+    const report = await dispatch(session, deps)
+
+    expect(session.replies).toEqual(['优先', '通用', '群聊'])
+    expect(report.matched.map((m) => m.name)).toEqual(['#3 * [group]', '#1 *', '#2 * [group]'])
+  })
+
+  it('卡片默认先于普通事件执行，不能接管权限不足的命令', async () => {
+    const ran: string[] = []
+    const reader = definePlugin({
+      name: 'reader',
+      cards: [{ handler: () => void ran.push('card') }],
+      commands: { reset: { permission: 'bot_admin', handler: () => void ran.push('reset') } },
+    })
+    const { deps } = makeDeps([listener(ran), reader])
+    const raw = { message_type: 3, ark_data: { ark_type: 'tuwen' } }
+    const denied = await dispatch(createMockSession({ event: 'qq.group.message', content: '/reset', raw }), deps)
+    expect(denied.denied).toMatchObject([{ name: 'reset' }])
+    expect(ran).toEqual([])
+    await dispatch(createMockSession({ event: 'qq.group.message', raw }), deps)
+    expect(ran).toEqual(['card', 'event'])
+  })
+
   it('事件插件先注册时，命令仍然先跑并 block 掉事件', async () => {
     const ran: string[] = []
     const weather = definePlugin({ name: 'weather', commands: { weather: () => void ran.push('command') } })
@@ -694,7 +780,7 @@ describe('命令与消息事件的执行顺序', () => {
     expect(session.replies).toEqual(['没有权限'])
   })
 
-  it('被拒的命令不该挡住别的插件的正则与按键（只跳过事件）', async () => {
+  it('命令被拒时仍执行其他插件命中的正则', async () => {
     const ran: string[] = []
     const guarded = definePlugin({
       name: 'guarded',

@@ -32,6 +32,35 @@ const c2cMessage: WebhookPayload = {
   d: { id: 'm1', content: 'hi', author: { user_openid: 'U1' } },
 }
 
+describe('结构化卡片', () => {
+  it('保留 QQ 事件名和原对象，未知字段、链接参数不经正文处理', () => {
+    const fields = { tag: 'QQ音乐', jump_url: 'https://example.org/?id=001&src=qq', extra: [null, false] }
+    const ark = { ark_type: 'tuwen', ark_name: '图文H5', prompt: '[分享]示例', fields, extension: 1 }
+    const { session } = setup({ op: 0, t: 'GROUP_MESSAGE_CREATE', d: { message_type: 3, ark_data: ark } })
+    expect(session.event).toBe('qq.group.message')
+    expect(session.card).toMatchObject({ type: 'tuwen', name: '图文H5', prompt: '[分享]示例', tag: 'QQ音乐' })
+    expect(session.card?.source).toBeUndefined()
+    expect(session.card?.fields).toBe(fields)
+    expect(session.card?.raw).toBe(ark)
+  })
+
+  it('保留新卡片类型，缺失或格式异常的字段不参与条件匹配', () => {
+    const ark = { ark_type: 'future', fields: ['unknown'] }
+    const { session } = setup({ ...c2cMessage, d: { message_type: 3, ark_data: ark } })
+    expect(session.card).toMatchObject({ type: 'future', fields: {} })
+    expect(session.card?.raw.fields).toBe(ark.fields)
+  })
+
+  it.each([
+    ['纯文字', 'C2C_MESSAGE_CREATE', { message_type: 0, content: '[卡片消息] 图文H5' }],
+    ['引用', 'GROUP_AT_MESSAGE_CREATE', { message_type: 103, msg_elements: [{ message_type: 3, ark_data: {} }] }],
+    ['畸形卡片', 'GROUP_MESSAGE_CREATE', { message_type: 3, ark_data: [] }],
+    ['非消息事件', 'GROUP_ADD_ROBOT', { message_type: 3, ark_data: {} }],
+  ] as const)('%s 不会生成卡片', (_, t, d) => {
+    expect(setup({ op: 0, t, d }).session.card).toBeUndefined()
+  })
+})
+
 it('旧 JS 插件传入空串、false 或 0 时拒绝发送，只有省略目标或传 null 才使用当前会话', async () => {
   const sent: string[] = []
   const session = buildSession(c2cMessage, {

@@ -3,6 +3,7 @@ import {
   isMessageEvent,
   meetsPermission,
   normalizePlugin,
+  type CardSpec,
   type InteractionCode,
   type Logger,
   type Manifest,
@@ -34,7 +35,7 @@ export interface DispatchDeps {
 
 export interface MatchRecord {
   plugin: string
-  kind: 'command' | 'regex' | 'event' | 'button'
+  kind: 'command' | 'regex' | 'card' | 'event' | 'button'
   name: string
 }
 
@@ -191,6 +192,28 @@ export function sceneAllowed(scenes: string[] | undefined, session: Pick<Session
   return !scenes || scenes.includes(session.scene)
 }
 
+/** 清单预筛和实际分发共用，避免某个条件只在加载插件后才生效。 */
+function matchesCard(rule: CardSpec, session: Session): boolean {
+  const { card } = session
+  if (!card || session.addressedToOthers || !sceneAllowed(rule.scenes, session)) return false
+  return (
+    (rule.type === undefined || rule.type === card.type) &&
+    (rule.tag === undefined || rule.tag === card.tag) &&
+    (rule.source === undefined || rule.source === card.source)
+  )
+}
+
+/** 编号对应面板中的声明顺序，即使条件相同或优先级不同也能定位到具体规则。 */
+function cardLabel(rule: CardSpec, index: number): string {
+  const filters = [
+    rule.type && `type=${rule.type}`,
+    rule.tag && `tag=${rule.tag}`,
+    rule.source && `source=${rule.source}`,
+  ].filter(Boolean)
+  const scenes = rule.scenes ? ` [${rule.scenes.join(',')}]` : ''
+  return `#${index + 1} ${filters.join(' ') || '*'}${scenes}`
+}
+
 /** 权限不足但其余条件（命令词/正则/场景）都命中的匹配器，供统一回复兜底判断 */
 interface DeniedMatch {
   plugin: string
@@ -267,13 +290,13 @@ function explainMissingCommand(session: Session, command: ParsedCommand, deps: D
  *
  * 以前每个事件都把全部启用的插件 import 一遍、跑一遍生命周期钩子，再逐个问「命中没有」。个人机器人流量低，
  * isolate 经常是冷的，这一遍就落在每个事件头上，吃的是免费版每次请求那 10ms CPU——插件一多，
- * 第一个事件就可能超时被掐掉。清单是构建时从同一份代码抽出来的（命令、正则、事件、按键、有没有中间件都在里面），
+ * 第一个事件就可能超时被掐掉。清单是构建时从同一份代码抽出来的（命令、正则、卡片、事件、按键、有没有中间件都在里面），
  * 用它先筛一遍，和 collectForPlugin 的判断一致：
  *
  * - 有中间件：每个事件都要跑，一律加载
  * - 命令：词对得上、场景允许（bare 规则同 collectForPlugin）；**不看权限**——权限不足的也要参与「最长命令名胜出」
  *   和统一的权限不足回复
- * - 正则、事件、按键：同 collectForPlugin
+ * - 正则、卡片、事件、按键：同 collectForPlugin
  *
  * 只允许多放、不能漏：清单缺字段（旧制品来源）、形状不对、正则编译失败，一律当作用得上，
  * 交给 collectForPlugin 照旧处理（包括照旧把错误记到这个插件头上）。
@@ -296,6 +319,7 @@ export function mayHandle(manifest: Manifest, session: Session, command: ParsedC
         if (sceneAllowed(rule.scenes, session) && compileRegex(rule.pattern, rule.flags).test(session.content)) return true
       }
     }
+    if (session.card && manifest.cards?.some((rule) => matchesCard(rule, session))) return true
     const interaction = session.interaction
     if (interaction && (interaction.type === 'button' || interaction.type === 'menu')) {
       for (const rule of buttons) {
@@ -372,13 +396,13 @@ function collectCandidates(
     }
   }
 
-  // 稳定排序：优先级高的先执行；同级时主动匹配器（命令/正则/按键）排在事件前面。
+  // 稳定排序：优先级高的先执行；同级时先命令/正则/按键，再卡片，最后是消息事件。
   //
   // 为什么要有后面那半句：命令默认 block，命中后它**之后**的候选不再执行。如果事件排在
   // 前面（同 priority 时按注册顺序，取决于部署里装插件的先后），一条 `/weather` 会先被执行
   // 那个插件当成聊天处理、命令才跑——「有时命令先、有时事件先」，结果不可预期。
   // 声明了更高 priority 的匹配器仍然能抢到前面：这是显式意图，不该被这里压平。
-  const tier = (c: { kind: string }) => (c.kind === 'event' ? 1 : 0)
+  const tier = (c: Candidate) => (c.kind === 'event' ? 2 : c.kind === 'card' ? 1 : 0)
   return {
     candidates: candidates
       .filter(keep)
@@ -455,6 +479,23 @@ function collectForPlugin(
         block: rule.block ?? false,
         registered,
         run: async (ctx) => send(name, `regex:${rule.pattern}`, await rule.handler({ session, ctx, match })),
+      })
+    }
+  }
+
+  const card = session.card
+  if (card) {
+    for (const [index, rule] of n.cards.entries()) {
+      if (!matchesCard(rule, session)) continue
+      const label = cardLabel(rule, index)
+      candidates.push({
+        plugin: name,
+        kind: 'card',
+        name: label,
+        priority: priorityOf(deps.snapshot, name, rule.priority),
+        block: rule.block ?? false,
+        registered,
+        run: async (ctx) => send(name, `card:${label}`, await rule.handler({ session, ctx, card })),
       })
     }
   }
@@ -561,7 +602,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
       for (const d of denied) report.denied.push({ plugin: d.plugin, kind: d.kind, name: d.name })
       deps.logger.debug('权限不足，跳过候选', { denied })
     }
-    // 命令词命中、只是权限不够：这条消息已经归那条命令了，不再交给被动监听的事件。
+    // 命令词命中、只是权限不够：这条消息已经归那条命令了，不再交给卡片匹配器和被动监听的事件。
     //
     // 权限不足的候选照样会参与「最长命令名胜出」，所以能走到这里就说明用户打的确实是一条命令。
     // 不这么挡的话，普通成员发一个 `/reset`（group_admin）会「命令被拒 → 事件接手」，
@@ -569,7 +610,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
     // 别的插件注册了什么命令，靠黑名单堵不住。权限不够本身就是一种消费。
     const commandDenied = denied.some((d) => d.kind === 'command')
     if (deps.explainCommand && isMessageEvent(session.event) && !commandDenied && !candidates.some((c) => c.kind === 'command')) {
-      if (session.addressedToOthers) deps.explainCommand('消息发给了其他人，已跳过指令和正则匹配。')
+      if (session.addressedToOthers) deps.explainCommand('消息发给了其他人，已跳过命令、正则和卡片匹配。')
       else if (command) {
         const fallback = !denied.length && !report.errors.length && candidates.every((c) => !command.bare && c.kind === 'event')
         const reason = explainMissingCommand(session, command, deps, fallback)
@@ -577,7 +618,7 @@ export async function dispatch(session: Session, deps: DispatchDeps): Promise<Di
       }
     }
     for (const c of candidates) {
-      if (commandDenied && c.kind === 'event') continue
+      if (commandDenied && (c.kind === 'event' || c.kind === 'card')) continue
       report.matched.push({ plugin: c.plugin, kind: c.kind, name: c.name })
       try {
         const ctx = await deps.contexts.prepare(c.registered)

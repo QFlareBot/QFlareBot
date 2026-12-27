@@ -123,7 +123,17 @@ it('remember 按发消息的人保存内容', async () => {
   抽清单的子进程只带白名单里的环境变量（PATH、HOME、代理、npm 源这类），入口顶层读不到构建机上的任何凭证。上线前还有一道：新版本先在预览地址上把每个插件都加载一遍（`/healthz?plugins=1`），入口一加载就抛错的插件会让这次部署不切流量、线上保持旧版，面板「未上线的改动」里会写明是哪个插件加载失败。
 - **命名**：仓库名 = 包名 = `qflarebot-plugin-<name>`（或 `@scope/qflarebot-plugin-<name>`），`name` 用小写字母/数字/`-`/`_`——它同时是 KV 前缀、D1 表前缀、路由 `/p/<name>/` 前缀与撞名检测键。改名前的 `qqbot-plugin-<name>` 构建时照样认，但登记不进插件目录。
 - **版本**：取自 `package.json` 的 `version`。
-- **契约版本（`apiVersion`）**：清单里的是插件**最低**要求的版本，不写就是构建时 SDK 的版本，当前是 **7**。机器人接受不高于自己的：老插件在新机器人上照常能装；用了新能力的插件装到老机器人上，安装时就被拦下并提示升级机器人。用新版 SDK 构建、但没用到新能力，又想让老版本的机器人也能装，就在 `definePlugin` 里写上更低的 `apiVersion`，并运行 `npm run sync` 更新声明清单。各版本的能力：1 是初版契约；2 加了 `ctx.db.batch()` 和 `ctx.publicUrl`（机器人 0.4.0 起；`ctx.publicUrl` 可能没有值，读的时候有退路就不必写 2）；3 加了 `ctx.botAdmins`、`meetsPermission()`、`mentionedUsers()`、`session.isBotAdmin` 和 `session.quote`（机器人 0.5.0 起；两个 session 字段在老机器人上读到 undefined，分别等于「不是管理员」「没引用」，只读它们就不必写 3）；4 加了 `ctx.images` 和 `ctx.browser`（机器人 0.6.0 起；没绑定时是 undefined，老机器人上也是，先判断 undefined 的就不必写 4）；5 加了声明式 `tools` 和框架内置服务 `core.tools`，用于统一发现和调用插件工具（见[统一插件工具协议](./tools.md)）；6 加了 `ctx.email`（机器人 0.8.0 起），能在缺少邮件绑定时正常工作的插件可以保留原最低版本；7 加了框架内置服务 `core.commands`（用于只读查询当前会话可用的命令目录，按启用状态、群范围、场景和权限过滤）与 `ctx.ai`（Cloudflare Workers AI 绑定，没绑定时是 undefined，先判断 undefined 降级的不必写 7）。SDK 里的函数也算新能力：机器人构建插件时 `@qqbot/sdk` 用的是**机器人自己那一份**，不是插件装的，老机器人上没有这个函数，构建就会失败。
+- **契约版本（`apiVersion`）** 表示插件要求的最低版本，默认使用构建时 SDK 的版本，当前为 **8**。机器人会拒绝安装要求更高版本的插件。兼容旧框架时，在 `definePlugin` 里显式声明最低版本，运行 `npm run sync` 更新清单。
+  - **1** 为初版契约。
+  - **2** 新增 `ctx.db.batch()`、`ctx.publicUrl`（机器人 0.4.0 起）。
+  - **3** 新增 `ctx.botAdmins`、`meetsPermission()`、`mentionedUsers()`、`session.isBotAdmin` 和 `session.quote`（机器人 0.5.0 起）。
+  - **4** 新增 `ctx.images`、`ctx.browser`（机器人 0.6.0 起）。
+  - **5** 新增声明式 `tools` 和内置服务 `core.tools`，见[统一插件工具协议](./tools.md)。
+  - **6** 新增 `ctx.email`（机器人 0.8.0 起）。
+  - **7** 新增命令目录服务 `core.commands` 和 Workers AI 绑定 `ctx.ai`（机器人 0.9.0 起）。
+  - **8** 新增[卡片匹配器](#卡片匹配器) `cards`、`session.card` 和 `readCard()`（机器人 0.10.0 起）。
+
+  机器人构建插件时使用自身仓库的 SDK。声明 `cards` 或导入 `readCard()` 需要 `apiVersion: 8` 或更高版本。仅读取 `session.card` 等可选字段且能处理 `undefined` 时，可保留较低的最低版本。
 - **permissions 只是告知**：插件与核心同 isolate、无沙箱，声明的权限运行时不强制。
 - **行为语义也会变，不止是加字段**：`apiVersion` 管的是「新能力有没有」，但框架偶尔会**收紧已有语义**——不新增任何 API，但同样的插件代码在旧/新机器人上行为不同。这类变化不靠 `apiVersion` 拦（老插件在新机器人上照常装、照常跑），靠的是下面这几条：
   - 插件只依赖**写进文档的语义**，不依赖「碰巧这样跑」的顺序或时序。没写进文档的行为，框架随时可能调整。
@@ -139,6 +149,7 @@ it('remember 按发消息的人保存内容', async () => {
 | --- | --- | --- |
 | `commands` | `command`（命中的命令名或别名，子命令是完整的几个词）、`args: string[]`、`argText`（命令后的原文） | `block: true` |
 | `regex` | `match: RegExpMatchArray` | `block: false` |
+| [`cards`](#卡片匹配器) | `card: Card` | `block: false` |
 | `events` | — | `block: false` |
 | `buttons` | `interaction`、`buttonId`、`buttonData` | `block: true` |
 | `cron` | `job`、`scheduledAt`（**没有 session**） | — |
@@ -147,14 +158,11 @@ it('remember 按发消息的人保存内容', async () => {
 
 `block` / `priority`（大者先执行）/ `scenes`（限定 `group | c2c | guild | guild_dm`）写在匹配器对象形式里。命令前缀默认 `/`，面板可改；命令名大小写不敏感。
 
-**执行顺序**：`priority` 大的先跑；**同 priority 时，主动匹配器（命令 / 正则 / 按键）排在 `events` 前面**。所以一条命令消息只要命中了命令（默认 `block: true`），挂在 `events` 上的消息监听就不会再跑——不管那些事件是什么时候注册的、装在哪个插件里。这条规则是为了让「命令优先」不依赖部署里插件的注册顺序。
+**执行顺序**由 `priority` 决定，数值大的先执行。同优先级下，命令、正则和按键先执行，接着是 `cards`，最后是 `events`。
 
-两种例外：
-
-- 想让命令跑完**也**让事件看到，就在那条命令上写 `block: false`。
-- 反过来，事件处理器**确实需要**看到命令消息（比如违禁词、发言统计这类要扫每条消息的），给它声明一个比命令更高的 `priority`，它会先跑。
-
-另外，命令因为 `permission` 不够被拒时，这条消息也不会再交给 `events`——用户打的确实是一条命令，只是权限不够，不该被当成聊天处理掉。
+- 命令默认阻止后续处理器。要让卡片或事件处理器继续执行，在命令上设置 `block: false`。
+- 需要先于命令执行的处理器（如违禁词检查）可设置更高的 `priority`。
+- 命令因权限不足被拒绝时，`cards` 和 `events` 都会跳过这条消息。
 
 ::: tip 语义变更记录
 **0.7.0：命令消息不再交给 `events`（收紧，非兼容）**
@@ -175,7 +183,7 @@ it('remember 按发消息的人保存内容', async () => {
 
 **@ 机器人或单聊时命令可以不带前缀**："@机器人 签到"等同于"/签到"。是否在呼叫机器人由 `session.atMe` 表示：单聊/频道私信恒为 true，群/频道按下面的收件人与引用规则判断。
 
-**收件人先于前缀**：群/频道消息开头 @ 了别人，或 @ 全体，且没有单独 @ 本机器人时，`session.addressedToOthers` 为 true，框架跳过命令和正则匹配（含 `bare` 命令）。消息事件仍会分发，聊天插件应在唤醒前检查此字段。`/命令 @群友` 中的提及仍可作为参数；引用里的 @ 不决定当前消息的收件人。
+**收件人先于前缀**：群/频道消息开头 @ 了别人，或 @ 全体，且没有单独 @ 本机器人时，`session.addressedToOthers` 为 true，框架跳过命令（含 `bare` 命令）、正则和卡片匹配。消息事件仍会分发，聊天插件应在唤醒前检查此字段。`/命令 @群友` 中的提及仍可作为参数；引用里的 @ 不决定当前消息的收件人。
 
 这里“开头 @别人”的推断只用于全量消息。专用 `GROUP_AT_MESSAGE_CREATE` / `AT_MESSAGE_CREATE` 可能已省略自身 @，剩余开头的 @ 可能是参数，仍按本机器人已被呼叫处理（单纯 @全体除外）。同时支持 `<@id>`、`<@!id>` 和 `<qqbot-at-user id="id" />` 三种标记。
 
@@ -266,9 +274,78 @@ buttons: {
 
 - **消息**：`content`（去 @ 后正文）、`mentions`（@ 的对象列表 `{ id, username, bot, scope? }`；群里 `id` 就是被 @ 者的 member_openid，@ 本机器人的那一项 `bot` 为 true，挑群友时过滤 `bot` 和 `scope: all`）、`atMe`（是否在呼叫本机器人：单聊/频道私信恒为 true，群/频道全量消息只认单独 @ 自己的 `is_you` 或自身 ID；`bot` 标记、@全体和引用里的 @ 都不算，无引用的专用 @ 事件兼容省略自身提及的推送；引用回复只认当前消息里的明确自身提及）、`addressedToOthers`（原文开头 @ 别人或 @ 全体，且未单独 @ 本机器人；聊天插件应先跳过，旧运行时可能为 undefined）、`attachments`、`messageId`、`refIndex`、`quote`（这条消息引用的那条：`messageId` / `content` 原文 / `attachments` / `refIndex`，没引用时是 undefined；撤回被引用的消息就是 `session.recall(session.quote.messageId)`。群、单聊的推送不带被引用消息的 id，`messageId` 是运行时拿 ref index 查内存里的对照表补上的，只有 2 分钟内（和平台的撤回时限一样）、机器人收到过或发出的消息查得到，查不到是空串，要准备好这种情况）
 - **找被 @ 的人**：用 `mentionedUsers(session)`，返回 `{ id, username }[]`，已去掉机器人和全体、按在消息里出现的先后排。它把 `mentions` 和原始正文里的 `<@openid>` / `<@!id>` / `<qqbot-at-user id="id" />` 并起来——没开全量消息的群里「@机器人 摸 @群友」，被 @ 的群友可能只在正文里；正文开头那一串 @ 当作在叫机器人，不算
-- **展示或交给 AI 的正文**：用 `session.displayContent ?? session.content`，保留其他人的 @ 和位置，优先展示 `@群昵称`，其次是 `@昵称`，未知对象保留原始标记；只移除能确认是本机器人的提及。被 @ 者的群昵称可从 `session.mentions[].groupNickname` 单独读取。QQ 的编码表情会转为可读描述，坏数据显示 `[表情]`。`content` 仍用于去 @ 后的命令匹配；框架先依据原始收件人过滤命令和正则，发给别人或全体的消息仍会交给事件观察者。原始数据仍在 `raw`。
+- **展示或交给 AI 的正文**：用 `session.displayContent ?? session.content`，保留其他人的 @ 和位置，优先展示 `@群昵称`，其次是 `@昵称`，未知对象保留原始标记；只移除能确认是本机器人的提及。被 @ 者的群昵称可从 `session.mentions[].groupNickname` 单独读取。QQ 的编码表情会转为可读描述，坏数据显示 `[表情]`。`content` 仍用于去 @ 后的命令匹配；框架先依据原始收件人过滤命令、正则和卡片匹配，发给别人或全体的消息仍会交给事件观察者。原始数据仍在 `raw`。
 - **身份**：`userId`、`userName`（个人 QQ 昵称）、`groupNickname`（当前群昵称，平台未提供时为 `undefined`）、`memberRole`（群聊时的 owner/admin/member）、`isBotAdmin`（是不是 Bot 管理员，见上文权限）、`avatarUrl`（优先用 QQ 推送里的头像 URL，缺失时拼接 640 规格的 CDN 链接；指定尺寸用 `qqAvatar(botId, openid, 140)`，@ 人用 `qqAt(openid)`）、`botName` / `botAvatar`（机器人自己的资料）。插件可以用 `session.groupNickname ?? session.userName` 优先展示群昵称。
+- **分享卡片** `session.card` 的类型为 `Card | undefined`，字段见[卡片匹配器](#卡片匹配器)。
 - **事件与会话**：`event`、`scene`、`targetId`、`canReply`、`interaction`、`raw`（QQ 原始 `d`，标准化不够用时直接读它）
+
+### 卡片匹配器
+
+QFlareBot 0.10.0 起支持用 `cards` 处理结构化分享卡片，最低契约版本为 **8**。群里接收未 @ 机器人的分享，需要群主开启[获取群内全部消息](./deploy-qq.md#_5-在群里打开权限)。
+
+**匹配所有卡片**
+
+```ts
+import { definePlugin } from '@qqbot/sdk'
+
+export default definePlugin({
+  name: 'card-info',
+  apiVersion: 8,
+  cards: [{
+    handler: ({ card }) => card.name ?? card.type,
+  }],
+})
+```
+
+以下两种写法可分别替换上例中的 `cards`。
+
+**只匹配小程序卡片**
+
+```ts
+cards: [{
+  type: 'miniapp',
+  handler: ({ card }) => card.source,
+}],
+```
+
+**按群聊场景、卡片类型和标签组合匹配**
+
+```ts
+cards: [{
+  scenes: ['group'],
+  type: 'tuwen',
+  tag: '示例平台',
+  handler: ({ card }) => {
+    const title = card.fields.title
+    if (typeof title === 'string') return title
+  },
+}],
+```
+
+**匹配规则**
+
+- 只识别消息事件中顶层 `message_type === 3` 且 `ark_data` 为非数组对象的卡片。正文为空也能匹配。普通文本、引用和聊天记录中的嵌套卡片不会触发。
+- `type`、`tag`、`source` 分别按原字符串精确匹配，区分大小写。`tag` 和 `source` 独立判断。`scenes` 匹配列表中的任一场景。同一条规则的所有条件都要满足。
+- 多条规则可同时命中。用 `priority` 调整顺序，用 `block: true` 阻止后续处理器。`cards` 不支持 `permission`，需要鉴权时在处理器中调用 `meetsPermission()`。
+- 框架加载插件前按清单筛选卡片规则。只处理卡片时，声明 `cards` 即可。额外订阅普通消息事件会让插件也参与普通消息的分发。
+
+**处理器入参**
+
+`handler({ card, session, ctx })` 中的 `card` 与 `session.card` 是同一对象。`session.event` 保留原消息事件名。下表中的字段路径相对于 `ark_data`。
+
+| 属性 | 类型 | 来源 |
+| --- | --- | --- |
+| `card.type` | `string \| undefined` | `ark_type` |
+| `card.name` | `string \| undefined` | `ark_name` |
+| `card.prompt` | `string \| undefined` | `prompt` |
+| `card.tag` | `string \| undefined` | `fields.tag` |
+| `card.source` | `string \| undefined` | `fields.source` |
+| `card.fields` | `Readonly<Record<string, unknown>>` | 原始 `fields` 对象 |
+| `card.raw` | `Readonly<Record<string, unknown>>` | 完整的 `ark_data` 对象 |
+
+前五项的原值缺失或类型不符时返回 `undefined`。`fields` 缺失或格式异常时，`card.fields` 返回空对象，原值仍可从 `card.raw.fields` 查看。框架保留未知字段和完整链接参数。读取扩展字段前应检查类型。
+
+在处理器外，可用 `readCard(event, raw)` 读取卡片。`event` 传框架事件名（如 `qq.group.message`），`raw` 传 QQ 推送的 `d`。没有顶层卡片时返回 `undefined`。
 
 ## 4. 回复消息
 
@@ -400,7 +477,7 @@ const [, , balance] = await ctx.db.batch<{ coins: number }>([
 
 `batch` 省的是往返时间，不省额度：每条语句照样各算一次查询（免费版每次调用最多 50 条），写入行数也照算。它从契约版本 2 开始才有（见第 2 节的 `apiVersion`），用了它的插件装到 0.4 以前的机器人上会在安装时被拒装。`npm test` 里的 mock `ctx.db.batch` 同样先检查整批的表名，再交给你注入的替身；替身自己要实现 `batch`（比如 `node:sqlite` 在事务里逐条执行），没实现会直接报错，不会逐条假装执行——那样测不出线上的整批回滚。
 
-两个钩子都是**第一次用到这个插件时**才跑：一条事件只加载按清单可能命中它的插件（命令词对得上、正则或事件或按键命中，或者声明了中间件），加上它们依赖的服务提供者；HTTP 路由、定时任务同样只碰到它自己。别的插件的消息不会让你的插件被加载，所以别指望「随便来一条消息 onBoot 就跑了」——要在什么时机准备好，就在那个时机的入口里用得上它。
+两个钩子都在**首次用到插件时**运行。消息分发时，框架按清单加载可能命中命令、正则、卡片、事件或按键的插件，以及声明了中间件的插件和所需的服务提供者。HTTP 路由和定时任务按需加载对应插件。
 
 **建表和迁移放在 `onInstall` 里，升级时记得改插件版本号。** 框架在 KV 里记录上次成功执行 `onInstall` 的版本。首次使用时，如果没有标记或版本不同，就会执行这个钩子。同版本只换 Git 提交不会触发已有标记的迁移。框架没有单独的 `onUpgrade` 钩子。
 
@@ -571,7 +648,7 @@ Cron Triggers 免费版每账户只有 5 个——框架只注册一个每分钟
 据此有几条纪律：
 
 - **每条消息都要看一眼的插件，写入次数不能跟着消息数涨**。这是最容易把整台机器人拖垮的一条：框架自己每条消息只写 1 行 D1（事件去重），事件摘要进 Workers Logs、不进 D1；一个插件每条消息再写一次，全机器人能处理的消息量就直接打折，写 KV 更是一天 1,000 条消息就停摆。见下面「D1 写入怎么算」。
-- **CPU 是全家共用的 10 ms**。官方统计普通请求平均约 2.2 ms——验签、匹配、其他插件先分掉一波，留给你的是零头。CPU 或内存超限的表象都是整个 Worker 偶发 1102，砸的是所有人。框架只加载这条事件按清单可能命中的插件（冷启动的 isolate 里，加载一次就是一次模块求值加 onBoot），**中间件除外：声明了中间件的插件每个事件都要加载、都要跑**。能用命令、正则、事件解决的就别写中间件。别在 handler 里干重活：大 JSON 解析、长循环、密码学哈希、几 MB 媒体的 base64 编码。重活外移——t2i 把渲染扔给外部渲染服务就是这个模式，压缩、转码、OCR 同理；发媒体优先给 `image.url`，别在 Worker 里转 base64。
+- **CPU 是全家共用的 10 ms**。官方统计普通请求平均约 2.2 ms——验签、匹配、其他插件先分掉一波，留给你的是零头。CPU 或内存超限的表象都是整个 Worker 偶发 1102，砸的是所有人。框架只加载这条事件按清单可能命中的插件（冷启动的 isolate 里，加载一次就是一次模块求值加 onBoot），**中间件除外：声明了中间件的插件每个事件都要加载、都要跑**。能用命令、正则、卡片或事件匹配的场景优先使用对应的匹配器。别在 handler 里干重活：大 JSON 解析、长循环、密码学哈希、几 MB 媒体的 base64 编码。重活外移——t2i 把渲染扔给外部渲染服务就是这个模式，压缩、转码、OCR 同理；发媒体优先给 `image.url`，别在 Worker 里转 base64。
 - **一次事件只有 30 秒**。运行时先给 QQ 回 ACK，再在后台处理事件，平台只给后台 30 秒——这是这次事件里**所有插件**加起来的时间，不是每个插件一份。到点直接被平台掐断，事件摘要和插件后面的日志一行都不留；框架在 25 秒时会先打一条告警，日志里至少看得到是哪个事件卡住了。调慢接口、生成大图这类活要自己拆：先回一句「处理中」，重活交给外部服务（做完再用 `ctx.api.sendMessage` 主动推，或者回调插件的公开路由），或者交给 Durable Object 在 `alarm()` 里分批跑。
 - **子请求 50 是硬顶**。一次消息处理里，每次 KV / D1 / R2 / fetch 都计 1。循环里逐条 `kv.put` 的写法 50 次就断：热路径（计数器、排行榜）用 D1 一条 SQL 顶 N 次 KV：一条 SQL 改多少行都只算一次。`ctx.db.batch()` 省的是往返时间，里面每条语句照样各算一次。
 - **日配额是全机器人共享的**，不是每插件一份。"每条消息都写库"的设计（签到、积分）会把 KV 每天 1,000 次写几天内打满，同一 key 还限 1 次/秒，并发就报错——加去重、攒批、内存缓存 + 定时落盘（落盘那次的 CPU 依然在 10 ms 里）。请求 100,000 次/天看着多：一条群消息就是一次 webhook，几个活跃群加 cron 底座就能摸到，真到量就升级付费版——CPU 30 s、子请求 10,000，上面大半焦虑直接消失。

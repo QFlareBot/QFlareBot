@@ -1,3 +1,4 @@
+import type { Card } from './cards.js'
 import type { EventName } from './events.js'
 import type { Interaction, InteractionCode, OutgoingMessage, Scene, Session } from './session.js'
 import type { Awaitable, PluginContext } from './context.js'
@@ -19,11 +20,12 @@ import type { PluginTool } from './tools.js'
  * - 5：声明式 `tools`、框架保留服务 `core.tools`（可选接入的消费者仍可声明较低最低版本）
  * - 6：`ctx.email`（绑定缺失时是 undefined，能在缺少邮件时继续运行的插件可声明较低版本）
  * - 7：框架保留服务 `core.commands`（只读命令目录，按当前会话的启用状态、群范围、场景与权限过滤）；`ctx.ai`（Workers AI 绑定，绑定缺失时为 undefined，能在缺少 AI 绑定时继续运行的插件可声明较低版本）
+ * - 8：结构化卡片匹配器 `cards`、`session.card` 和 `readCard()`
  *
  * SDK 导出的函数也算：构建插件时 `@qqbot/sdk` 一律解析成**机器人仓库里**那一份（见 apps/seed/scripts/build-plugin.mjs），
  * 老机器人上没有这个导出，构建就失败。命令上的 `panelOnlyAdmin` 这类纯数据字段不算：老 SDK 抽清单时原样带过去、老面板忽略它
  */
-export const API_VERSION = 7 as const
+export const API_VERSION = 8 as const
 
 /** 声明式权限：同 isolate 下不是强制隔离，用于安装时知情同意与审核 */
 export type Permission = 'net' | 'proactive' | 'kv' | 'db' | 'durable' | 'admin' | 'group_manage' | 'recall'
@@ -71,6 +73,10 @@ export interface EventInput<C = unknown> {
   ctx: PluginContext<C>
 }
 
+export interface CardInput<C = unknown> extends EventInput<C> {
+  card: Card
+}
+
 export interface ButtonInput<C = unknown> {
   session: Session
   ctx: PluginContext<C>
@@ -112,6 +118,7 @@ export type HandlerResult = void | Reply | Iterable<Reply> | AsyncIterable<Reply
 
 export type CommandHandler<C = unknown> = (input: CommandInput<C>) => Awaitable<HandlerResult>
 export type RegexHandler<C = unknown> = (input: RegexInput<C>) => Awaitable<HandlerResult>
+export type CardHandler<C = unknown> = (input: CardInput<C>) => Awaitable<HandlerResult>
 export type EventHandler<C = unknown> = (input: EventInput<C>) => Awaitable<HandlerResult>
 /** 返回数字即回应平台的 code（0 成功 · 4 无权限 …）；返回消息则回复并自动以 0 回应 */
 export type ButtonHandler<C = unknown> = (input: ButtonInput<C>) => Awaitable<HandlerResult | InteractionCode | number>
@@ -150,6 +157,18 @@ export interface RegexSpec extends MatchOptions {
 export type RegexRule<C = unknown> = RegexSpec & { handler: RegexHandler<C> }
 /** 以模式为键：`{ '^ping$': fn }` 或带 flags 的 `{ '/^ping$/i': fn }` */
 export type RegexMap<C = unknown> = Record<string, RegexHandler<C> | (Omit<RegexSpec, 'pattern' | 'flags'> & { handler: RegexHandler<C> })>
+
+/** 各条件按原文精确匹配，需同时满足。不指定条件时匹配任意结构化卡片。 */
+export interface CardSpec extends MatchOptions {
+  /** ark_data.ark_type */
+  type?: string
+  /** ark_data.fields.tag */
+  tag?: string
+  /** ark_data.fields.source */
+  source?: string
+}
+
+export type CardRule<C = unknown> = CardSpec & { handler: CardHandler<C> }
 
 export interface EventSpec extends Pick<MatchOptions, 'priority' | 'block'> {
   event: EventName | EventName[]
@@ -249,6 +268,8 @@ export interface PluginDefinition<C = unknown> {
    */
   commands?: Record<string, Command<C>>
   regex?: RegexRule<C>[] | RegexMap<C>
+  /** 仅匹配当前消息的顶层卡片，要求 apiVersion 8。 */
+  cards?: CardRule<C>[]
   events?: EventRule<C>[] | EventMap<C>
   /** 回调按键（action.type = 1）；key 为发送时设置的按键 id */
   buttons?: Record<string, ButtonRule<C>>

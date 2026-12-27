@@ -7,6 +7,7 @@ import { toolSchemaError } from './tool-schema.js'
 import {
   API_VERSION,
   type ButtonSpec,
+  type CardSpec,
   type CommandSpec,
   type CronSpec,
   type JsonSchema,
@@ -36,6 +37,8 @@ export interface Manifest {
 
   commands: Array<CommandSpec & { name: string }>
   regex: RegexSpec[]
+  /** 旧清单及未声明卡片匹配器的插件省略此字段。 */
+  cards?: CardSpec[]
   events: Array<{ event: EventName[]; priority?: number; block?: boolean }>
   buttons: Array<ButtonSpec & { id: string }>
   cron: CronSpec[]
@@ -53,6 +56,12 @@ const DO_CLASS_PATTERN = /^[A-Za-z_$][\w$]*$/
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v)
+
+function validScenes(scenes: unknown): boolean {
+  return Array.isArray(scenes) && scenes.every(
+    (scene) => typeof scene === 'string' && ['group', 'c2c', 'guild', 'guild_dm', 'unknown'].includes(scene),
+  )
+}
 
 /** 去掉值为 undefined 的键，保证 JSON 序列化后的清单稳定 */
 function compact<T extends object>(obj: T): T {
@@ -109,6 +118,12 @@ export function extractManifest<C = unknown>(
     durableObjects: Object.keys(def.durableObjects ?? {}),
   }
 
+  if (n.cards.length) {
+    manifest.cards = n.cards.map(({ handler, ...spec }, index) => {
+      if (typeof handler !== 'function') throw new Error(`插件 ${def.name} 的 cards[${index}] 缺少 handler`)
+      return compact(spec)
+    })
+  }
   if (def.displayName !== undefined) manifest.displayName = def.displayName
   if (def.description !== undefined) manifest.description = def.description
   if (def.configSchema !== undefined) manifest.configSchema = def.configSchema
@@ -223,16 +238,7 @@ export function validateManifest(m: Manifest): string[] {
       errors.push(`工具 ${toolLabel} 的 timeoutMs 应在 1–30000 之间`)
     if (tool.version !== undefined && (!Number.isInteger(tool.version) || (tool.version as number) < 1))
       errors.push(`工具 ${toolLabel} 的 version 应为正整数`)
-    if (
-      tool.scenes !== undefined &&
-      (!Array.isArray(tool.scenes) ||
-        !tool.scenes.every(
-          (scene) =>
-            typeof scene === 'string' &&
-            ['group', 'c2c', 'guild', 'guild_dm', 'unknown'].includes(scene),
-        ))
-    )
-      errors.push(`工具 ${toolLabel} 的 scenes 非法`)
+    if (tool.scenes !== undefined && !validScenes(tool.scenes)) errors.push(`工具 ${toolLabel} 的 scenes 非法`)
     if (!isRecord(tool.inputSchema) || tool.inputSchema.type !== 'object')
       errors.push(`工具 ${toolLabel} 的 inputSchema 必须声明 type: object`)
     for (const schema of [tool.inputSchema, tool.outputSchema].filter((s) => s !== undefined)) {
@@ -282,6 +288,31 @@ export function validateManifest(m: Manifest): string[] {
       } catch {
         errors.push(`正则非法：/${r.pattern}/${r.flags ?? ''}`)
       }
+    }
+  }
+
+  if (m.cards !== undefined && !Array.isArray(m.cards)) errors.push('cards 必须是数组')
+  if (Array.isArray(m.cards) && m.cards.length) {
+    if (m.apiVersion < 8) errors.push('cards 要求 apiVersion >= 8')
+    for (const [index, rule] of m.cards.entries()) {
+      const label = `cards[${index}]`
+      if (!isRecord(rule)) {
+        errors.push(`${label} 必须是对象`)
+        continue
+      }
+      // 拼错条件名不能静默变成匹配所有卡片。
+      for (const key of Object.keys(rule)) {
+        if (!['type', 'tag', 'source', 'scenes', 'priority', 'block'].includes(key))
+          errors.push(`${label} 不支持字段 ${key}`)
+      }
+      for (const key of ['type', 'tag', 'source'] as const) {
+        const value = rule[key]
+        if (value !== undefined && (typeof value !== 'string' || !value.trim()))
+          errors.push(`${label}.${key} 必须是非空字符串`)
+      }
+      if (rule.scenes !== undefined && !validScenes(rule.scenes)) errors.push(`${label}.scenes 非法`)
+      if (rule.priority !== undefined && !Number.isFinite(rule.priority)) errors.push(`${label}.priority 必须是有限数值`)
+      if (rule.block !== undefined && typeof rule.block !== 'boolean') errors.push(`${label}.block 必须是布尔值`)
     }
   }
 

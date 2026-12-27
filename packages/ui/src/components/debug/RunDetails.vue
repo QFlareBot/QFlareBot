@@ -42,7 +42,7 @@ const ROLE: Record<string, string> = { owner: '群主', admin: '群管理员', m
         </div>
       </dl>
       <div class="flex flex-wrap gap-1">
-        <QBadge v-for="m in result.matched" :key="m.plugin + m.kind + m.name" tone="accent">{{ m.plugin }} · {{ m.kind }} · {{ m.name }}</QBadge>
+        <QBadge v-for="(m, i) in result.matched" :key="i" tone="accent">{{ m.plugin }} · {{ m.kind }} · {{ m.name }}</QBadge>
         <QBadge v-for="d in result.denied ?? []" :key="'denied-' + d.plugin + d.kind + d.name" tone="warning">
           权限拒绝 · {{ d.plugin }} · {{ d.name }}
         </QBadge>

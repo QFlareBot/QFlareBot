@@ -184,6 +184,7 @@ export async function handleStatus(scope: RequestScope, deps: AdminDeps): Promis
         /** 卸载它会断掉的插件：它们依赖的服务只有它提供 */
         dependents: dependentsOf(p.manifest.name, manifests),
         commands: p.manifest.commands,
+        ...(p.manifest.cards?.length ? { cards: p.manifest.cards } : {}),
         events: p.manifest.events.flatMap((e) => e.event),
         buttons: p.manifest.buttons.map((b) => b.id),
         cron: p.manifest.cron,

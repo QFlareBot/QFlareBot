@@ -39,6 +39,7 @@ export default definePlugin<{ greeting: string }>({
       },
     },
   },
+  cards: [{ type: 'tuwen', tag: '网易云音乐', handler: ({ card }) => card.prompt }],
   events: [{ event: 'qq.group.robot_added', handler: async () => {} }],
   durableObjects: { Counter },
 })
@@ -96,6 +97,7 @@ describe('buildPlugin', () => {
       description: '测试插件',
       defaultConfig: { greeting: '你好' },
       commands: [{ name: 'hello', description: '打招呼', aliases: ['hi'] }, { name: 'sock' }],
+      cards: [{ type: 'tuwen', tag: '网易云音乐' }],
       events: [{ event: ['qq.group.robot_added'] }],
       durableObjects: ['Counter'],
     })

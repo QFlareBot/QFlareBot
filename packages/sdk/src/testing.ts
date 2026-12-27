@@ -5,6 +5,7 @@
  * 线上会拒绝的写法，这里也拒绝：`ctx.db` 的 SQL 走同一套表名检查，`session.reply` 有同样的被动回复上限。
  * 否则本地测试全绿、装上机器人才报错，替身就失去了意义。
  */
+import { readCard } from './cards.js'
 import type { BotApi, DBStatement, GroupApi, Logger, PluginContext, PluginDB, ScopedDB, ScopedKV, ScopedR2, StoredObject } from './context.js'
 import type { ScopedDurableObjects } from './durable.js'
 import { EVENT_ID_REPLYABLE, QQ_EVENT_MAP, type EventName } from './events.js'
@@ -161,6 +162,7 @@ export function createMockSession(options: MockSessionOptions = {}): MockSession
     id: 'mock-event-id',
     timestamp: Date.now(),
     raw: options.raw ?? {},
+    card: readCard(event, options.raw),
     scene,
     targetId,
     userId: options.userId ?? 'mock-user',

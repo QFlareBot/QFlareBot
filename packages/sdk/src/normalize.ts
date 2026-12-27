@@ -7,6 +7,7 @@ import type {
   ButtonHandler,
   ButtonRule,
   ButtonSpec,
+  CardRule,
   Command,
   CommandHandler,
   CommandSpec,
@@ -44,6 +45,7 @@ export interface NormalizedCron<C = unknown> extends CronSpec {
 export interface NormalizedPlugin<C = unknown> {
   commands: NormalizedCommand<C>[]
   regex: NormalizedRegex<C>[]
+  cards: CardRule<C>[]
   events: NormalizedEvent<C>[]
   buttons: NormalizedButton<C>[]
   cron: NormalizedCron<C>[]
@@ -80,6 +82,8 @@ export function normalizePlugin<C>(def: PluginDefinition<C>): NormalizedPlugin<C
           return isFn(rule) ? { ...base, handler: rule as RegexHandler<C> } : { ...base, ...(rule as object) }
         }) as NormalizedRegex<C>[]
 
+  const cards = (def.cards ?? []).filter((rule) => rule !== undefined)
+
   const events: NormalizedEvent<C>[] = Array.isArray(def.events)
     ? (def.events as Array<EventRule<C> | undefined>)
         .filter((e): e is EventRule<C> => e !== undefined)
@@ -104,5 +108,5 @@ export function normalizePlugin<C>(def: PluginDefinition<C>): NormalizedPlugin<C
         .filter(([, job]) => job !== undefined)
         .map(([name, job]) => ({ name, ...job }))
 
-  return { commands, regex, events, buttons, cron }
+  return { commands, regex, cards, events, buttons, cron }
 }

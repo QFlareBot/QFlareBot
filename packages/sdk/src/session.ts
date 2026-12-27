@@ -1,3 +1,4 @@
+import type { Card } from './cards.js'
 import type { EventName } from './events.js'
 import type { Keyboard } from './keyboard.js'
 
@@ -180,6 +181,9 @@ export interface Session {
   readonly timestamp: number
   readonly raw: unknown
 
+  /** 当前消息顶层的结构化卡片（message_type 3），不从正文或引用推断。 */
+  readonly card?: Card | undefined
+
   readonly scene: Scene
   /** 回复目标：group_openid / user_openid / channel_id */
   readonly targetId: string
@@ -234,7 +238,7 @@ export interface Session {
   readonly atMe: boolean
   /**
    * 群/频道消息开头 @ 了别人，或 @ 全体，且没有单独 @ 本机器人。
-   * 此时不匹配命令/正则；聊天插件也应在前缀唤醒前跳过。引用内容不参与判断。
+   * 此时跳过命令、正则和卡片匹配。聊天插件也应在前缀唤醒前跳过。引用内容不参与判断。
    * 命令后面的 @群友仍可作为参数。旧运行时未提供此字段时为 undefined。
    */
   readonly addressedToOthers?: boolean
