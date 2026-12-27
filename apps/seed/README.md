@@ -7,7 +7,7 @@
 - `src/index.ts`：静态入口，直接 import 工作区插件，供 `wrangler dev` 与快速部署。
 - `dist/index.js`：由清单投影生成（本地 `pnpm project`，或构建机上的 `manifest:prepare`），用 `wrangler.generated.jsonc` 或自部署脚本部署。
 
-支持契约 v6 的种子配置在 `send_email` 中声明名为 `EMAIL` 的绑定，支持契约 v7 的配置同时在 `ai` 中声明名为 `AI` 的 Workers AI 绑定。普通 Workers Builds 部署会把它们交给运行时，插件分别通过 `ctx.email` 与 `ctx.ai` 调用。发件域名和已验证的收件地址由 Cloudflare Email Service 管理，Workers AI 为账户自带服务无需额外建资源。[启用邮件发送](../../docs/maintenance.md#启用邮件发送)
+支持契约 v6 的种子配置在 `send_email` 中声明名为 `EMAIL` 的绑定，支持契约 v7 的配置同时在 `ai` 中声明名为 `AI` 的 Workers AI 绑定。普通 Workers Builds 部署会把它们交给运行时，插件分别通过 `ctx.email` 与 `ctx.ai` 调用。发件域名和已验证的收件地址由 Cloudflare Email Service 管理，Workers AI 为账户自带服务无需额外建资源。[启用邮件发送](https://qflarebot.github.io/maintenance#启用邮件发送)
 
 ## 首次部署：引导工作流（推荐）
 
@@ -188,7 +188,7 @@ pnpm --filter @qqbot/seed run deploy:check      # = wrangler deploy --dry-run，
 | `GET /admin/storage` | 各插件占用的 KV 键数 / D1 表与行数 / R2 对象数与字节数，以及不属于任何已装插件的孤儿数据 |
 | `DELETE /admin/storage/orphans/:name` | 清掉某个已卸载插件的残留数据（对还装着的插件返回 409）。一次只删一批：`done` 为假时 `kvRemaining` 等字段是还剩多少，再调一次接着删 |
 
-面板 → 插件页可以直接粘贴仓库链接安装（自动解析最新 commit，先预检再确认）、「检查全部更新」后勾选批量更新（只构建一次）、在「未上线的改动」里卸载或撤销构建失败的条目，并查看构建记录；以上端点也可用 curl / 任意客户端调用。
+在面板「插件 → 添加插件 → 仓库链接」中粘贴公开仓库地址，预检后确认安装并构建。面板默认解析最新提交。在「插件」页可以检查并批量更新插件、查看构建记录，也可以在「未上线的改动」中卸载或撤销构建失败的条目。以上端点也可用 curl 或其他 HTTP 客户端调用。
 
 ## 本地清单格式
 

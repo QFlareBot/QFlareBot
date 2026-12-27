@@ -102,7 +102,7 @@ node scripts/check.mjs hello --build ../QFlareBot # 再加真构建
 
 | 字段 | 说明 |
 | --- | --- |
-| `installUrl` | 粘贴到面板「安装插件」的地址；子目录插件带上 `/tree/<默认分支>/<子目录>` |
+| `installUrl` | 在面板「插件 → 添加插件 → 仓库链接」中粘贴的地址。子目录插件带上 `/tree/<默认分支>/<子目录>` |
 | `depends` / `services` | 依赖与提供的服务名。面板批量安装时据此排顺序：提供服务的先写进清单 |
 | `author` | 仓库 owner |
 | `version` 等展示字段 | 来自最新提交的 `manifest.json`；`coreRange`、`subdir` 只在有的时候出现 |

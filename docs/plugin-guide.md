@@ -71,9 +71,17 @@ npm run sync             # 把 dist/manifest.json 复制到仓库根目录（声
 npm test                 # @qqbot/sdk/testing 提供 runCommand / createMockSession / createMockContext
 ```
 
-装到机器人：面板 → 插件 → 安装插件，粘贴仓库链接，先预检（权限、命令重名、依赖与警告一次列出来），确认后安装并就地触发构建——等价于 `POST /admin/manifest/plugins` 提交 `{"source": "git:<owner>/<repo>@<完整commit>"}`（也支持直接传 `owner/repo`、GitHub URL 或 `@latest`，加 `"dryRun": true` 只预检不写），或者用 `qqbot-plugin install . --wait` 一键安装并等构建上线（见[调试 API 与远程 CLI](./api.md)）。构建机拉源码编译，声明清单与源码不一致会直接失败。**只支持公开的 GitHub 仓库**：安装时匿名读仓库里的 `manifest.json`，构建机也是匿名下载源码，私有仓库两步都会 404。
+**从仓库安装**
 
-安装记录钉在具体 commit 上——推了新代码不会自动生效。更新就是换到上游默认分支的最新提交：面板「已装插件」里点「检查全部更新」，勾选要更新的，点「更新选中」——逐个写进清单、**只触发一次构建**（API 上是每个 `POST /admin/manifest/plugins` 带 `"build": false`，最后 `POST /admin/builds`）。单个插件的 `check-update` / `update` 端点照旧可用。
+1. 打开面板「插件 → 添加插件 → 仓库链接」，在「插件源码」中粘贴 GitHub 仓库地址或 `owner/repo`。
+2. 点击「预检」，检查权限、命令冲突、依赖和警告。
+3. 点击「确认安装并构建」。如需合并多次改动，可先选择「暂存，稍后构建」。
+
+**仅支持公开的 GitHub 仓库**。面板匿名读取 `manifest.json`，构建机匿名下载源码并编译。声明清单与源码不一致时，构建会失败。
+
+也可以用 `qqbot-plugin install . --wait` 安装并等待构建上线，或向 `POST /admin/manifest/plugins` 提交 `{"source":"git:<owner>/<repo>@<完整commit>"}`。接口也支持 `owner/repo`、GitHub URL 和 `@latest`。加上 `"dryRun": true` 可只做预检。详见[调试 API 与远程 CLI](./api.md)。
+
+安装记录固定到具体提交。推送新代码后，在面板「插件」页点击「检查全部更新」，勾选要更新的插件，点击「更新选中」。如有待构建的改动，按钮会显示「更新并一并构建」。批量更新只触发一次构建，对应的 API 操作是逐个调用 `POST /admin/manifest/plugins` 并传入 `"build": false`，最后调用 `POST /admin/builds`。
 
 构建失败时线上保持上一次成功的版本，失败原因回报到面板：插件页「未上线的改动」列出所有写进了清单、却还没在线上生效的安装 / 升级 / 卸载，从没装上的可以直接卸载，升级失败的可以改回线上那一版。
 

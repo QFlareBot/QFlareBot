@@ -18,10 +18,10 @@
 
 - **零服务器**：走 QQ 开放平台 Webhook，一个 Worker 就是一个常驻在线的机器人，免费版 Cloudflare 账号就能跑。
 - **Fork 即部署**：运行仓库里的 Bootstrap 工作流，跟着网页向导建好 KV / D1 / R2 并完成首次部署。
-- **面板装插件**：在「添加插件」里粘贴仓库链接，或从插件市场勾选几个一起装；插件在 Workers Builds 上从源码构建，构建失败时线上保持原版本。
-- **插件开发** 支持命令、正则、事件、按键回调和定时任务。KV / D1 / R2 按插件隔离，插件可以自带 Web 页面。内置 `sid`、`t2i` 和 `help`（`/helps`）。
-- **[卡片匹配](docs/plugin-guide.md#卡片匹配器)** 从 SDK 契约 v8 起，插件可用 `cards` 按类型、标签、来源和场景筛选分享卡片，通过 `card.raw` 读取原始 `ark_data`。
-- **原生 Cloudflare 绑定** 支持 `ctx.images`（图片处理）、`ctx.browser`（浏览器渲染）、`ctx.email`（[启用邮件发送](docs/maintenance.md#启用邮件发送) · [邮件插件](https://github.com/clown145/qflarebot-plugin-email)）和 `ctx.ai`（Workers AI，SDK 契约 v7 起）。
+- **面板装插件** 在「插件 → 添加插件 → 仓库链接」中粘贴公开仓库地址，或从「插件市场」勾选插件。预检并确认后，Workers Builds 从源码构建，构建失败时线上保持原版本。
+- **插件开发** 支持命令、正则、卡片匹配、事件、按键回调和定时任务。KV / D1 / R2 按插件隔离，插件可以自带 Web 页面。内置 `sid`、`t2i` 和 `help`（`/helps`）。
+- **[卡片匹配](https://qflarebot.github.io/plugin-guide#卡片匹配器)** 从 SDK 契约 v8 起，插件可用 `cards` 按类型、标签、来源和场景筛选分享卡片，通过 `card.raw` 读取原始 `ark_data`。
+- **原生 Cloudflare 绑定** 支持 `ctx.images`（图片处理）、`ctx.browser`（浏览器渲染）、`ctx.email`（[启用邮件发送](https://qflarebot.github.io/maintenance#启用邮件发送) · [邮件插件](https://github.com/clown145/qflarebot-plugin-email)）和 `ctx.ai`（Workers AI，SDK 契约 v7 起）。
 - **AI 能力走插件，核心不接模型**：装 [LLM 接口](https://qflarebot.github.io/ai)或 Workers AI 插件，任何插件都能通过服务调用模型；Agent 插件是现成的消费方，也可以自己照接口写一个。
 - **升级就是同步上游**：在你的 Fork 上点 Sync fork，机器人自动重建，面板里装的插件都还在。
 
@@ -39,7 +39,7 @@
 | --- | --- |
 | [快速部署](https://qflarebot.github.io/deploy) | Fork、引导工作流、绑域名、配置 QQ 开放平台 |
 | [升级与运维](https://qflarebot.github.io/maintenance) | 同步上游、回滚、换密钥、看构建日志 |
-| [插件市场](https://qflarebot.github.io/market) | 已登记的插件，一键装到你的机器人 |
+| [插件市场](https://qflarebot.github.io/market) | 浏览已登记的插件，在面板预检并确认安装 |
 | [AI 能力](https://qflarebot.github.io/ai) | 装 LLM 接口插件，让自己的插件用上大模型；Agent 是现成的消费方 |
 | [插件开发指南](https://qflarebot.github.io/plugin-guide) | 从零写一个插件 |
 | [参与开发](https://qflarebot.github.io/development) | 本地开发框架本身 |
