@@ -2,11 +2,28 @@
  * 表名占位展开、越界表名拦截与 exec 压行。
  */
 import { describe, expect, it } from 'vitest'
-import { flattenForExec, scopeSql, tablePrefix } from './sqlScope.js'
+import { flattenForExec, ReadOnlySqlError, scopeSql, tablePrefix } from './sqlScope.js'
 
 const P = tablePrefix('hello')
 const scope = (sql: string) => scopeSql(sql, P)
 const squash = (sql: string) => sql.replace(/\s+/g, ' ').trim()
+
+describe('只读 SQL', () => {
+  it('保留查询、注释和字符串里的写入关键字', () => {
+    const sql = "/* DELETE */ WITH items AS (SELECT value FROM {notes}) SELECT replace(value, ';UPDATE', '') FROM items"
+    expect(scopeSql(sql, P, true)).toBe(scope(sql))
+  })
+
+  it.each([
+    'UPDATE {notes} SET value = 1 RETURNING id',
+    'SELECT 1; -- 下一条语句\n DROP TABLE {notes}',
+    'WITH ids AS (SELECT id FROM {notes}) DELETE FROM {notes} WHERE id IN (SELECT id FROM ids)',
+    'WITH ids AS (SELECT 1) REPLACE INTO {notes} SELECT * FROM ids',
+  ])('拒绝 %s', (sql) => {
+    expect(() => scopeSql(sql, P, true)).toThrow(ReadOnlySqlError)
+    expect(scope(sql)).toContain('p_hello_notes')
+  })
+})
 
 describe('tablePrefix 与占位符展开', () => {
   it('将插件名规范化为裸标识符前缀并展开常见 DDL/DML/索引/UPSERT 占位符', () => {

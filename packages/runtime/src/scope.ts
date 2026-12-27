@@ -69,6 +69,7 @@ export class RequestScope {
   /** 为干跑调试构造隔离的 ContextFactory：替换 ctx.api 与 logger，不向真实 QQ 发请求 */
   createDryRunContexts(opts: {
     api: BotApi
+    readOnlyDb?: boolean
     loggerFactory: (scope: string) => Logger
     execCtx?: ExecutionContext
     botAdminsOverride?: readonly string[]
@@ -81,6 +82,7 @@ export class RequestScope {
       refreshSnapshot: () => readSnapshot(this.env, true),
       botId: this.botId,
       api: opts.api,
+      readOnlyDb: opts.readOnlyDb ?? false,
       publicUrl: this.publicUrl,
       commandPrefixes: this.options.commandPrefixes,
       loggerFactory: opts.loggerFactory,

@@ -151,12 +151,15 @@ function nextSignificantChar(sql: string, pos: number): string {
   return ''
 }
 
+export class ReadOnlySqlError extends Error {}
+
 /**
  * @param sql 插件写的 SQL，可含多条语句（`exec` 会用到）
  * @param prefix `tablePrefix()` 的结果
+ * @param readOnly 仅允许查询，每条语句单独检查
  * @returns 占位符已展开的 SQL
  */
-export function scopeSql(sql: string, prefix: string): string {
+export function scopeSql(sql: string, prefix: string, readOnly = false): string {
   const lowerPrefix = prefix.toLowerCase()
   let out = ''
   let stmt = newStmt()
@@ -248,6 +251,11 @@ export function scopeSql(sql: string, prefix: string): string {
       }
 
       if (BANNED.has(up)) throw new Error(`插件 SQL 不允许使用 ${up}`)
+
+      // WITH 后也可以接写操作。检查 INTO 能拦住 REPLACE INTO，同时保留 replace() 函数。
+      if (readOnly && ((!prev && !SUBQUERY_STARTS.has(up)) || NON_SELECT_STARTS.has(up) || up === 'INTO')) {
+        throw new ReadOnlySqlError('本次调试中 ctx.db 只读，已阻止 D1 写入')
+      }
 
       if (cur.afterFromParen) {
         cur.afterFromParen = false

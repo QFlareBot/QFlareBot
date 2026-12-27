@@ -1,4 +1,5 @@
 import type { Logger, PluginDefinition } from '@qqbot/sdk'
+import { ReadOnlySqlError } from '@qqbot/sdk/sqlScope'
 import type { ContextFactory, PrepareOptions } from './context.js'
 import { errorInfo } from './logger.js'
 import type { RegisteredPlugin } from './registry.js'
@@ -101,6 +102,8 @@ async function runHooks(
           await (prepareOptions ? contexts.prepare(plugin, prepareOptions) : contexts.prepare(plugin)),
         )
       } catch (err) {
+        // 调试限制只影响本次请求，不能让真实调度进入初始化失败退避。
+        if (err instanceof ReadOnlySqlError) throw err
         error = `插件 ${name} 初始化失败：${err instanceof Error ? err.message : String(err)}`
         recordFailure(name, error)
         logger.error('插件 onInstall 失败', { plugin: name, ...errorInfo(err) })
@@ -122,6 +125,7 @@ async function runHooks(
         await (prepareOptions ? contexts.prepare(plugin, prepareOptions) : contexts.prepare(plugin)),
       )
     } catch (err) {
+      if (err instanceof ReadOnlySqlError) throw err
       error ??= `插件 ${name} 启动失败：${err instanceof Error ? err.message : String(err)}`
       recordFailure(name, error)
       logger.error('插件 onBoot 失败', { plugin: name, ...errorInfo(err) })

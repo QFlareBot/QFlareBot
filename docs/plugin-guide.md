@@ -85,7 +85,7 @@ npm test                 # @qqbot/sdk/testing 提供 runCommand / createMockSess
 
 构建失败时线上保持上一次成功的版本，失败原因回报到面板：插件页「未上线的改动」列出所有写进了清单、却还没在线上生效的安装 / 升级 / 卸载，从没装上的可以直接卸载，升级失败的可以改回线上那一版。
 
-调试分两步：逻辑先用 `npm test` 在本地测（不需要机器人）——测试替身守线上的规矩，`ctx.db` 的 SQL 过同一套表名检查（见第 6 节），`session.reply` 超过被动回复上限同样返回失败、不记进 `replies`（默认 5 条，`createMockSession({ maxPassiveReplies })` 可调），线上会报的错本地就能看到；装上之后用面板「调试」页的事件模拟器，或通过 `qqbot-plugin debug` / `cron` / `tool call` 远程干跑（见[调试 API 与远程 CLI](./api.md)），看命中了哪个插件、回了什么与执行日志。干跑会同时拦截回复和 `ctx.api` 调用，不发给 QQ，但插件里的存储读写是真的。
+调试分两步：逻辑先用 `npm test` 在本地测（不需要机器人）——测试替身守线上的规矩，`ctx.db` 的 SQL 过同一套表名检查（见第 6 节），`session.reply` 超过被动回复上限同样返回失败、不记进 `replies`（默认 5 条，`createMockSession({ maxPassiveReplies })` 可调），线上会报的错本地就能看到；装上之后用面板「调试」页的事件模拟器，或通过 `qqbot-plugin debug` / `cron` / `tool call` 远程干跑（见[调试 API 与远程 CLI](./api.md)），看命中了哪个插件、回了什么与执行日志。干跑会拦截回复和 `ctx.api` 调用，不发给 QQ。模拟 Cron 时 `ctx.db` 只读，其他存储操作仍会真实执行。
 
 面板插件页的「添加插件 → 插件市场」列出[插件目录](./market.md)里的插件，勾选几个一起装：逐个预检，按依赖顺序写进清单，最后只构建一次。写好了想让别人用：见[发布插件](./publish.md)，向插件目录提一个 PR。
 

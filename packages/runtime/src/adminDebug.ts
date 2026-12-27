@@ -201,6 +201,8 @@ export async function handleDebugCron(request: Request, scope: RequestScope, dep
   const startedAt = Date.now()
   const harness = createDryRunHarness(scope)
   const dryRunContexts = scope.createDryRunContexts({
+    // 模拟撤回等操作也会返回成功，不能让任务据此领取或删除真实队列。
+    readOnlyDb: true,
     api: harness.api,
     loggerFactory: harness.loggerFactory,
     execCtx: harness.execCtx,

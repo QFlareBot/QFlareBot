@@ -513,6 +513,55 @@ describe('增强模拟调试 POST /admin/test-event', () => {
 })
 
 describe('手动触发 Cron POST /admin/debug/cron', () => {
+  it('模拟 Cron 整批拒绝领取任务的写入，随后真实调度仍能提交', async () => {
+    const plugin = definePlugin({
+      name: 'queue',
+      cron: {
+        sweep: {
+          cron: '* * * * *',
+          async handler({ ctx }) {
+            await ctx.db.batch([
+              { sql: 'SELECT id FROM {pending}' },
+              { sql: 'UPDATE {pending} SET claimed = 1 RETURNING id' },
+            ])
+          },
+        },
+      },
+    })
+    const runtime = createRuntime({ plugins: [plugin] })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN })
+    const batch = vi.spyOn(env.DB, 'batch').mockResolvedValue([])
+    const body = JSON.stringify({ plugin: 'queue', force: true })
+    const res = await runtime.fetch!(adminReq('/admin/debug/cron', { method: 'POST', body }), env, createExecutionContext())
+    expect(await res.json()).toMatchObject({
+      ok: false,
+      errors: [{ stage: 'cron:sweep', message: expect.stringContaining('只读') }],
+    })
+    expect(batch).not.toHaveBeenCalled()
+    await runtime.scheduled!({ scheduledTime: Date.now() } as ScheduledController, env, createExecutionContext())
+    expect(batch).toHaveBeenCalledOnce()
+  })
+
+  it('首次模拟时拦下建表，不影响紧接着的真实初始化', async () => {
+    const tick = vi.fn()
+    const plugin = definePlugin({
+      name: 'queue',
+      hooks: { onInstall: ({ db }) => db.exec('CREATE TABLE IF NOT EXISTS {pending} (id TEXT)') },
+      cron: { sweep: { cron: '* * * * *', handler: tick } },
+    })
+    const runtime = createRuntime({ plugins: [plugin] })
+    const env = createEnv({ ADMIN_TOKEN: ADMIN })
+    const exec = vi.spyOn(env.DB, 'exec')
+    const body = JSON.stringify({ plugin: 'queue' })
+    const res = await runtime.fetch!(adminReq('/admin/debug/cron', { method: 'POST', body }), env, createExecutionContext())
+    expect(await res.json()).toMatchObject({ ok: false, errors: [{ stage: 'prepare', message: expect.stringContaining('只读') }] })
+    expect(exec).not.toHaveBeenCalled()
+    expect(tick).not.toHaveBeenCalled()
+    await runtime.scheduled!({ scheduledTime: Date.now() } as ScheduledController, env, createExecutionContext())
+    expect(exec).toHaveBeenCalledWith('CREATE TABLE IF NOT EXISTS p_queue_pending (id TEXT)')
+    expect(tick).toHaveBeenCalledOnce()
+  })
+
   it('旧清单只有一个同名任务时，调试和自动调度都优先匹配相同表达式', async () => {
     const ran: number[] = []
     const plugin = definePlugin({

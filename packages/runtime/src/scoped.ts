@@ -99,7 +99,7 @@ export function createScopedR2(bucket: R2Bucket | undefined, name: string): Scop
   }
 }
 
-export function createScopedDB(db: D1Database | undefined, name: string): PluginDB {
+export function createScopedDB(db: D1Database | undefined, name: string, readOnly = false): PluginDB {
   const prefix = tablePrefix(name)
   if (!db) {
     const missing = async () => {
@@ -108,7 +108,7 @@ export function createScopedDB(db: D1Database | undefined, name: string): Plugin
     return { table: (n) => prefix + n, exec: missing, run: missing, all: missing, first: missing, batch: missing }
   }
   // 展开 {表名} 占位并拦下指向别处的表；见 sqlScope.ts
-  const scope = (sql: string): string => scopeSql(sql, prefix)
+  const scope = (sql: string): string => scopeSql(sql, prefix, readOnly)
   return {
     table: (n) => prefix + n,
     async exec(sql) {

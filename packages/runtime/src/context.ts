@@ -24,6 +24,8 @@ import type { RuntimeEnv, Snapshot } from './types.js'
 
 export interface ContextFactoryOptions {
   env: RuntimeEnv
+  /** 模拟 Cron 时，任务和它调用的插件服务共用只读 D1。 */
+  readOnlyDb?: boolean
   execCtx: ExecutionContext
   registry: PluginRegistry
   snapshot: Snapshot
@@ -286,7 +288,7 @@ export class ContextFactory {
       config: this.pluginConfig(plugin, snapshot),
       logger: this.makeLogger(`plugin:${name}`),
       kv: createScopedKV(env.KV, name),
-      db: createScopedDB(env.DB, name),
+      db: createScopedDB(env.DB, name, this.options.readOnlyDb),
       r2: createScopedR2(env.R2, name),
       ...(env.IMAGES ? { images: env.IMAGES } : {}),
       ...(env.BROWSER ? { browser: env.BROWSER } : {}),

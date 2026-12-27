@@ -41,7 +41,7 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 以下端点在干跑期间**同时拦截 `session` 回复与 `ctx.api` 调用**（不向真实 QQ 发请求，未配置机器人凭证时也能本地或线上调试），隔离内存引用索引，并捕获插件 `ctx.logger` 日志及 `ctx.waitUntil` 后台任务输出。
 
 ::: warning 干跑副作用边界
-插件自身的 **KV / D1 / R2 存储读写**、**Durable Object 内部 `this.plugin.api`** 以及 **`ctx.email` / `ctx.ai` / `ctx.browser` / `ctx.images`** 仍会真实执行或消耗账户额度。测试带 DO 或邮件能力的插件时，请使用测试 `targetId` / `userId`（勿传入真实群聊或用户 ID）。
+模拟 Cron 时 **`ctx.db` 只读**。模拟事件和工具调用仍会读写真实 D1。所有干跑端点的 **KV / R2 存储读写**、**Durable Object 内部调用** 以及 **`ctx.email` / `ctx.ai` / `ctx.browser` / `ctx.images`** 仍会真实执行或消耗账户额度。测试时请使用测试 `targetId` / `userId`。
 :::
 
 `GET /admin/status` 的可选字段 `frameworkBuild` 记录框架构建时间 `builtAt`（毫秒时间戳），以及构建机能确认的 `commit` 和 `repository`。可以通过 `qqbot-plugin status --compact --json` 查看。公开的 `/healthz` 不返回仓库信息。
@@ -81,7 +81,8 @@ curl -H "Authorization: Bearer $QFLAREBOT_TOKEN" https://你的域名/admin/toke
 
 - 插件只有 1 个定时任务时可省略 `job`；有多个时需指定 `job` 或传 `all: true`。
 - 同名任务按 `job` 调试时仍选第一项，`all: true` 会逐项执行。建议给各任务起不同的名称。
-- 可选传 `scheduledAt`（ISO 字符串或毫秒时间戳，默认当前时间）；**生产环境切勿传入未来的 `scheduledAt`**，以免写时间游标或调度表的插件将真实 D1 游标推到未来导致后续线上轮询暂停。
+- 可选传 `scheduledAt`（ISO 字符串或毫秒时间戳，默认当前时间）。
+- `ctx.db` 可查询真实数据，写入会抛出只读错误。`batch` 含写入时整批拒绝。需要建表、领取任务或更新游标的完整流程请使用隔离的测试环境验证。
 - 安全模式开启或插件停用时默认拒绝，传 `force: true` 可强制调试。
 
 ### 直接调用插件工具：`POST /admin/tools/:id/call`
@@ -181,7 +182,7 @@ qqbot-plugin debug "/admin-cmd" --admin --role owner --json
 qqbot-plugin debug "裸命令" --no-at --quote "被引用的内容"
 qqbot-plugin debug --button confirm --button-data "id=1"
 
-# 手动跑 Cron（默认当前时间；生产环境切勿传未来 --at 以免推高真实 D1 游标）、调 Tool、调插件路由、改配置、查日志
+# 手动跑 Cron（ctx.db 只读）、调 Tool、调插件路由、改配置、查日志
 qqbot-plugin cron myplugin morning
 qqbot-plugin tool list
 qqbot-plugin tool call myplugin.query --input '{"q":"test"}' --json
