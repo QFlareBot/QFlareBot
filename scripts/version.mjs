@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * 框架版本号：根 package.json、packages/*、apps/seed、运行时的 RUNTIME_VERSION、
+ * 框架版本号：README.md、根 package.json、packages/*、apps/seed、运行时的 RUNTIME_VERSION、
  * qqbot.manifest.json 的 core / ui 必须是同一个值（面板显示的是 RUNTIME_VERSION）。
  * plugins/* 各自有版本，不在此列。
  *
@@ -25,6 +25,7 @@ const packageJsons = [
 // 每一处：文件 + 匹配版本号的正则（第 1 组是版本号前面的部分）
 const sites = [
   ...packageJsons.map((file) => ({ file, label: file, re: /^(\s*"version":\s*")[^"]+/m })),
+  { file: 'README.md', label: 'README.md', re: /^(当前源码版本 `v)[^`\r\n]+(?=`)/m },
   { file: 'packages/runtime/src/runtime.ts', label: 'RUNTIME_VERSION', re: /(export const RUNTIME_VERSION = ')[^']+/ },
   { file: 'apps/seed/qqbot.manifest.json', label: 'qqbot.manifest.json core', re: /("core":\s*\{\s*"version":\s*")[^"]+/ },
   { file: 'apps/seed/qqbot.manifest.json', label: 'qqbot.manifest.json ui', re: /("ui":\s*\{\s*"version":\s*")[^"]+/ },

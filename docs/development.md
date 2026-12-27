@@ -73,10 +73,13 @@ pnpm dev
 
 ## 发版
 
-框架只有一个版本号，写在根 `package.json`、`packages/*`、`apps/seed`、运行时的 `RUNTIME_VERSION` 与 `qqbot.manifest.json` 的 `core` / `ui` 里（面板显示的是 `RUNTIME_VERSION`）。内置插件各有各的版本，不跟着变。
+`scripts/version.mjs` 统一更新和校验根目录 README 的源码版本、根包与 `packages/*`、`apps/seed` 的包版本、面板显示的 `RUNTIME_VERSION` 以及 `qqbot.manifest.json` 中的 `core` 和 `ui` 版本。内置插件独立发版。
+
+先提交本次功能改动和新增文件，再单独提交版本号变更。
 
 ```bash
-node scripts/version.mjs set 0.2.0          # 一次改齐，node scripts/version.mjs 核对
+node scripts/version.mjs set 0.2.0
+node scripts/version.mjs check v0.2.0
 git commit -am "chore: 0.2.0" && git push
 git tag -a v0.2.0 -m "这一版的主要变化"      # 附注会写进 Release 说明
 git push origin v0.2.0

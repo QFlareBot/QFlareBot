@@ -19,8 +19,9 @@
 - **零服务器**：走 QQ 开放平台 Webhook，一个 Worker 就是一个常驻在线的机器人，免费版 Cloudflare 账号就能跑。
 - **Fork 即部署**：运行仓库里的 Bootstrap 工作流，跟着网页向导建好 KV / D1 / R2 并完成首次部署。
 - **面板装插件**：在「添加插件」里粘贴仓库链接，或从插件市场勾选几个一起装；插件在 Workers Builds 上从源码构建，构建失败时线上保持原版本。
-- **插件能力完整**：命令、正则、事件、按键回调、定时任务、按插件隔离的 KV / D1 / R2，内置 `sid` / `t2i` / `help`（`/helps`）插件，插件还可以自带 Web 页面。
-- **原生 Cloudflare 绑定**：除 KV / D1 / R2 外，支持 `ctx.images`（图片处理）、`ctx.browser`（浏览器渲染）、`ctx.email`（[启用邮件发送](docs/maintenance.md#启用邮件发送) · [邮件插件](https://github.com/clown145/qflarebot-plugin-email)）与 SDK 契约 v7 的 `ctx.ai`（Workers AI）。
+- **插件开发** 支持命令、正则、事件、按键回调和定时任务。KV / D1 / R2 按插件隔离，插件可以自带 Web 页面。内置 `sid`、`t2i` 和 `help`（`/helps`）。
+- **[卡片匹配](docs/plugin-guide.md#卡片匹配器)** 从 SDK 契约 v8 起，插件可用 `cards` 按类型、标签、来源和场景筛选分享卡片，通过 `card.raw` 读取原始 `ark_data`。
+- **原生 Cloudflare 绑定** 支持 `ctx.images`（图片处理）、`ctx.browser`（浏览器渲染）、`ctx.email`（[启用邮件发送](docs/maintenance.md#启用邮件发送) · [邮件插件](https://github.com/clown145/qflarebot-plugin-email)）和 `ctx.ai`（Workers AI，SDK 契约 v7 起）。
 - **AI 能力走插件，核心不接模型**：装 [LLM 接口](https://qflarebot.github.io/ai)或 Workers AI 插件，任何插件都能通过服务调用模型；Agent 插件是现成的消费方，也可以自己照接口写一个。
 - **升级就是同步上游**：在你的 Fork 上点 Sync fork，机器人自动重建，面板里装的插件都还在。
 
@@ -45,7 +46,9 @@
 
 ## 状态
 
-早期版本（0.x）。自部署链路已在线上验证，但目前只在**个人使用**的场景下测过：一个人部署、机器人进自己的群。各版本的改动见 [Releases](https://github.com/QFlareBot/QFlareBot/releases)。
+当前源码版本 `v0.10.0`。各版本的改动见 [Releases](https://github.com/QFlareBot/QFlareBot/releases)。
+
+项目仍处于早期阶段。自部署流程已在线上验证，目前仅测试过个人部署、机器人加入自己群聊的场景。
 
 ## 参与贡献
 
