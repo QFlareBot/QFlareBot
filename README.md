@@ -5,10 +5,10 @@
 
 # QFlareBot
 
-[![Release](https://img.shields.io/github/v/release/QFlareBot/QFlareBot?sort=semver&include_prereleases)](https://github.com/QFlareBot/QFlareBot/releases)
+[![Release](.github/badges/release.svg)](https://github.com/QFlareBot/QFlareBot/releases)
 [![CI](https://github.com/QFlareBot/QFlareBot/actions/workflows/ci.yml/badge.svg)](https://github.com/QFlareBot/QFlareBot/actions/workflows/ci.yml)
-[![Docs](https://img.shields.io/badge/docs-qflarebot.github.io-blue)](https://qflarebot.github.io)
-[![License](https://img.shields.io/github/license/QFlareBot/QFlareBot)](LICENSE)
+[![Docs](.github/badges/docs.svg)](https://qflarebot.github.io)
+[![License](.github/badges/license.svg)](LICENSE)
 
 运行在 Cloudflare Workers 上的 QQ 官方机器人插件框架：零服务器、Fork 即部署、面板装插件。
 
