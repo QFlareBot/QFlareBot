@@ -22,7 +22,8 @@
     "@qqbot/ui": "workspace:*",
     "qflarebot-plugin-help": "workspace:*",
     "qflarebot-plugin-sid": "workspace:*",
-    "qflarebot-plugin-t2i": "workspace:*"
+    "qflarebot-plugin-t2i": "workspace:*",
+    "qflarebot-plugin-agent": "git:clown145/qflarebot-plugin-agent@d0a52600490ab7cdbc054ea32c37b7a4b0514c79"
   },
   "devDependencies": {
     "@qqbot/plugin-cli": "workspace:*",
